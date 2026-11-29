@@ -1,16 +1,34 @@
-__pycache__/*
-.agents/*
+# Python bytecode
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
 
-project01/*
-project01_gcode/*
-project02/*
-project02_gcode/*
-project03/*
-project03_gcode/*
+# Virtual environments & IDE
+pcb_env/
+.venv/
+.vscode/
+.agents/
 
-Bed_mods_gcode/*
+# Sample / generated project artifacts
+project01/
+project01_gcode/
+project02/
+project02_gcode/
+project03/
+project03_gcode/
+Bed_mods_gcode/
+manufacture_gcode/
+manufacture_guides/
+manufacture_svg/
+.config_backups/
 
-manufacture_gcode/*
-manufacture_guides/*
-manufacture_svg/*
-.config_backups/*
+# Runtime storage (buckets & local DB data)
+storage/buckets/*
+!storage/buckets/.gitkeep
+storage/data/*.json
+!storage/data/.gitkeep
+
+# Logs & OS junk
+*.log
+.DS_Store

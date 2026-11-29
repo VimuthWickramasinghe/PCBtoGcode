@@ -1,0 +1,17 @@
+annotated-types==0.8.0
+attrs==26.1.0
+cattrs==26.2.1
+click==8.5.1
+drawsvg==2.4.2
+numpy==2.5.4
+pillow==13.0.0
+pydantic==2.14.3
+pydantic_core==2.50.4
+pygerber==2.4.3
+pyparsing==3.3.3
+scipy==1.18.1
+shapely==2.2.0
+svgpathtools==1.8.0
+svgwrite==1.4.3
+pyserial==3.5
+

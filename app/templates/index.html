@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en" class="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>KiBlocks PCBFab — Gerber to G-Code CAM Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/static/img/logo-mark.svg">
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/notion.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar" aria-label="Primary Navigation">
+      <div>
+        <div class="brand-header">
+          <div class="brand-mark">
+            <img src="/static/img/logo-mark.svg" alt="KiBlocks PCBFab logo" class="brand-logo-img">
+          </div>
+          <div>
+            <div class="brand-title">KiBlocks PCBFab</div>
+            <div class="brand-sub">Gerber &amp; CNC Studio</div>
+          </div>
+        </div>
+
+        <nav id="sidebar-nav">
+          <div class="nav-section-label">Workspace</div>
+          <button type="button" class="nav-item" id="nav-dashboard" onclick="App.switchView('dashboard')">
+            <span class="nav-item-left"><span data-icon="dashboard"></span><span>Dashboard</span></span>
+          </button>
+          <button type="button" class="nav-item active" id="nav-orders" onclick="App.switchView('orders')">
+            <span class="nav-item-left"><span data-icon="orders"></span><span>Orders</span></span>
+            <span class="nav-count" id="nav-orders-count">0</span>
+          </button>
+          <button type="button" class="nav-item" id="nav-jobs" onclick="App.switchView('jobs')">
+            <span class="nav-item-left"><span data-icon="jobs"></span><span>Jobs</span></span>
+            <span class="nav-count" id="nav-jobs-count">0</span>
+          </button>
+
+          <div class="nav-section-label">Configuration</div>
+          <button type="button" class="nav-item" id="nav-quotation" onclick="App.switchView('quotation')">
+            <span class="nav-item-left"><span data-icon="cost"></span><span>Cost &amp; Quotation</span></span>
+          </button>
+          <button type="button" class="nav-item" id="nav-account" onclick="App.switchView('account')">
+            <span class="nav-item-left"><span data-icon="account"></span><span>Account Config</span></span>
+          </button>
+          <button type="button" class="nav-item" id="nav-backup" onclick="App.switchView('backup')">
+            <span class="nav-item-left"><span data-icon="backup"></span><span>System Backup</span></span>
+          </button>
+          <button type="button" class="nav-item" id="nav-personalization" onclick="App.switchView('personalization')">
+            <span class="nav-item-left"><span data-icon="palette"></span><span>Personalize</span></span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="sidebar-footer">
+        <span id="sidebar-theme-label">Light Mode</span>
+        <span class="pill pill-design_verified" style="font-size:10.5px;">LocalDB Ready</span>
+      </div>
+    </aside>
+
+    <!-- Main Workspace Pane -->
+    <main class="main-pane">
+      <header class="topbar">
+        <div class="topbar-title-group">
+          <h2 class="topbar-title" id="top-title">Orders</h2>
+        </div>
+        <div class="topbar-actions" id="top-action-bar"></div>
+      </header>
+
+      <div class="viewport" id="app-viewport"></div>
+    </main>
+  </div>
+
+  <!-- Detail / Inspection Modal -->
+  <div id="app-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="app-modal-title">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 id="app-modal-title" style="margin:0; font-size:15px; font-weight:600;">Details</h3>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="App.closeModal()" aria-label="Close modal">
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <div id="app-modal-body" class="modal-body"></div>
+      <div id="app-modal-footer" class="modal-footer hidden"></div>
+    </div>
+  </div>
+
+  <script src="/static/js/icons.js"></script>
+  <script src="/static/js/app.js"></script>
+  <script src="/static/js/gerber_canvas.js"></script>
+  <script src="/static/js/orders.js"></script>
+  <script src="/static/js/order_wizard.js"></script>
+  <script src="/static/js/jobs_raceline.js"></script>
+  <script src="/static/js/quotation.js"></script>
+  <script src="/static/js/personalization.js"></script>
+  <script src="/static/js/account_backup.js"></script>
+</body>
+</html>

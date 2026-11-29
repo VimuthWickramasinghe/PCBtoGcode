@@ -6,7 +6,11 @@
     "plunge_rate": 80.0,
     "spindle_speed": 10000,
     "passes": 1,
-    "stepover": 0.7,
+    "stepover": 0.55,
+    "clear_copper": true,
+    "clear_tool_dia": 1.0,
+    "clear_stepover": 0.55,
+    "clear_feed_rate": 450.0,
     "safe_z": 5.0,
     "engrave_edge": true
   },

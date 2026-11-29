@@ -240,6 +240,8 @@ class ProjectInfo:
         self.height = float(dims.get("height", 50.0))
         self.thickness = float(dims.get("thickness", 1.6))
         self.shape = phy.get("shape", "rectangular").lower()
+        self.auto_dims = bool(phy.get("auto_dims", True))
+        self._prefetched_outline_gp = None
 
         # Visual specs (Solder mask color priority)
         vis = metadata.get("visual_specs", {})
@@ -276,6 +278,41 @@ class ProjectInfo:
         
         # Drills
         self.drill_files = self._find_drill_files(local_dir, layers)
+
+        # Allocate exact width and length directly from the Gerber outline / copper bounds
+        if self.auto_dims:
+            self._allocate_dims_from_gerbers()
+
+    def _allocate_dims_from_gerbers(self):
+        try:
+            import gerber_to_gcode
+            if self.outline_file and os.path.exists(self.outline_file):
+                gp = gerber_to_gcode.GerberParser(self.outline_file)
+                gp.parse()
+                self._prefetched_outline_gp = gp
+                if gp.raw_bounds:
+                    gw = round(float(gp.raw_bounds[2] - gp.raw_bounds[0]), 2)
+                    gh = round(float(gp.raw_bounds[3] - gp.raw_bounds[1]), 2)
+                    if gw > 0.5 and gh > 0.5:
+                        self.width = gw
+                        self.height = gh
+                        return
+            xs, ys = [], []
+            for fp in (self.copper_top, self.copper_bottom, self.mask_top, self.silkscreen_top):
+                if fp and os.path.exists(fp):
+                    gp = gerber_to_gcode.GerberParser(fp)
+                    gp.parse()
+                    if gp.raw_bounds:
+                        xs.extend((float(gp.raw_bounds[0]), float(gp.raw_bounds[2])))
+                        ys.extend((float(gp.raw_bounds[1]), float(gp.raw_bounds[3])))
+            if xs and ys:
+                gw = round(max(xs) - min(xs), 2)
+                gh = round(max(ys) - min(ys), 2)
+                if gw > 0.5 and gh > 0.5:
+                    self.width = gw
+                    self.height = gh
+        except Exception as e:
+            print(f"[WARN] Gerber dimension allocation fallback ({self.pcb_id}): {e}")
         
     def _resolve_layer(self, base_dir, declared_name, patterns):
         if declared_name:
@@ -552,25 +589,81 @@ class LayerGeometryCache:
         self.cache = {}
         self.toolpath_cache = {}
 
-    def get_toolpaths(self, project: ProjectInfo, layer_key: str, tool_dia: float = 0.2, passes: int = 1):
-        """Cache isolation/clearing polylines per project+layer+tool to avoid redundant Shapely runs."""
-        key = (project.pcb_id, layer_key, round(float(tool_dia), 3), int(passes))
+    def get_clearing_toolpaths(
+        self,
+        project: ProjectInfo,
+        layer_key: str,
+        tool_dia: float = 0.2,
+        passes: int = 1,
+        stepover: float = 0.55,
+        clear_copper: bool = True,
+        clear_tool_dia: float = 1.0,
+        clear_stepover: float = 0.55,
+        inside_only: bool = False,
+    ) -> Dict[str, List[List[Tuple[float, float]]]]:
+        """Cache hybrid bulk+fine copper clearing or inside-pad pocket polylines per project+layer+params."""
+        key = (
+            project.pcb_id,
+            layer_key,
+            round(float(tool_dia), 3),
+            int(passes),
+            round(float(stepover), 3),
+            bool(clear_copper),
+            round(float(clear_tool_dia), 3),
+            round(float(clear_stepover), 3),
+            bool(inside_only),
+        )
         if key in self.toolpath_cache:
             return self.toolpath_cache[key]
         import gerber_to_gcode
         u_data = self.get_project_layers(project)
         geom = u_data.get(layer_key)
-        paths = []
+        result = {"bulk_loops": [], "fine_loops": []}
         if geom is not None:
             try:
                 mb = (0.0, 0.0, u_data["width"], u_data["height"])
-                gen = gerber_to_gcode.ToolpathGenerator(geom, master_bounds=mb, tool_dia=tool_dia, passes=passes)
-                iso_paths, _, _ = gen.generate()
-                paths = iso_paths or []
+                gen = gerber_to_gcode.ToolpathGenerator(
+                    geom,
+                    master_bounds=mb,
+                    tool_dia=tool_dia,
+                    passes=passes,
+                    stepover=stepover,
+                    clear_copper=clear_copper,
+                    clear_tool_dia=clear_tool_dia,
+                    clear_stepover=clear_stepover,
+                    board_boundary_geom=u_data.get("board_poly"),
+                    inside_only=inside_only,
+                )
+                res = gen.generate_clearing()
+                result = {
+                    "bulk_loops": res.get("bulk_loops") or [],
+                    "fine_loops": res.get("fine_loops") or [],
+                }
             except Exception as e:
                 print(f"[WARN] Toolpath generation error ({project.pcb_id} {layer_key}): {e}")
-        self.toolpath_cache[key] = paths
-        return paths
+        self.toolpath_cache[key] = result
+        return result
+
+    def get_toolpaths(
+        self,
+        project: ProjectInfo,
+        layer_key: str,
+        tool_dia: float = 0.2,
+        passes: int = 1,
+        clear_copper: bool = False,
+        inside_only: bool = False,
+    ):
+        """Return polylines for a layer/tool configuration (backward-compatible helper)."""
+        res = self.get_clearing_toolpaths(
+            project,
+            layer_key,
+            tool_dia=tool_dia,
+            passes=passes,
+            clear_copper=clear_copper,
+            clear_tool_dia=0.0,
+            inside_only=inside_only,
+        )
+        return res["fine_loops"]
 
     def get_project_layers(self, project: ProjectInfo):
         if project.pcb_id in self.cache:
@@ -590,20 +683,28 @@ class LayerGeometryCache:
             "silkscreen_top": None,
             "silkscreen_bottom": None,
             "outline": None,
+            "board_poly": None,
             "drills": {},  # {dia_mm: [(x, y), ...]}
         }
 
         # 1. Parse Outline to find canonical origin (lower-left zeroing)
         ox, oy = 0.0, 0.0
+        has_outline_origin = False
         if project.outline_file and os.path.exists(project.outline_file):
             try:
-                gp = gerber_to_gcode.GerberParser(project.outline_file)
-                gp.parse()
+                gp = getattr(project, "_prefetched_outline_gp", None)
+                if gp is None:
+                    gp = gerber_to_gcode.GerberParser(project.outline_file)
+                    gp.parse()
                 if gp.raw_bounds:
                     ox, oy = gp.raw_bounds[0], gp.raw_bounds[1]
                     data["width"] = gp.raw_bounds[2] - gp.raw_bounds[0]
                     data["height"] = gp.raw_bounds[3] - gp.raw_bounds[1]
+                    has_outline_origin = True
                 data["outline"] = gp.copper
+                data["board_poly"] = gerber_to_gcode.build_board_polygon(
+                    gp.raw_paths, fallback_bounds=gp.raw_bounds
+                )
             except Exception as e:
                 print(f"[WARN] Outline parse error {project.outline_file}: {e}")
 
@@ -613,6 +714,11 @@ class LayerGeometryCache:
                 gp = gerber_to_gcode.GerberParser(project.copper_top)
                 gp.parse()
                 data["copper_top"] = gp.copper
+                if not has_outline_origin and gp.raw_bounds:
+                    ox, oy = gp.raw_bounds[0], gp.raw_bounds[1]
+                    data["width"] = gp.raw_bounds[2] - gp.raw_bounds[0]
+                    data["height"] = gp.raw_bounds[3] - gp.raw_bounds[1]
+                    has_outline_origin = True
             except Exception as e:
                 print(f"[WARN] Top Copper parse error {project.copper_top}: {e}")
 
@@ -683,9 +789,12 @@ class LayerGeometryCache:
 
         # 7. Normalize all Shapely geometries to canonical (0, 0) origin
         if ox != 0.0 or oy != 0.0:
-            for k in ["outline", "copper_top", "copper_bottom", "mask_top", "mask_bottom", "silkscreen_top", "silkscreen_bottom"]:
+            for k in ["outline", "board_poly", "copper_top", "copper_bottom", "mask_top", "mask_bottom", "silkscreen_top", "silkscreen_bottom"]:
                 if data.get(k) is not None:
                     data[k] = translate(data[k], xoff=-ox, yoff=-oy)
+
+        if data.get("board_poly") is None and data["width"] > 0 and data["height"] > 0:
+            data["board_poly"] = box(0.0, 0.0, data["width"], data["height"])
 
         data["raw_origin_offset"] = (ox, oy)
         data["origin_offset"] = (0.0, 0.0)
@@ -1540,7 +1649,8 @@ def _svg_rect_bounds(x0: float, y0: float, x1: float, y1: float, tr_fn) -> Tuple
 class CircuitSvgBuilder:
     """Generates high-resolution vector SVGs for each manufacturing step of a circuit."""
     def __init__(self, project: ProjectInfo, p_data: Dict, scale: float = 4.5, margin: float = 21.0,
-                 tab_w: float = 5.0, breakaway_cfg: Optional[BreakawayConfig] = None):
+                 tab_w: float = 5.0, breakaway_cfg: Optional[BreakawayConfig] = None,
+                 layer_cache: Optional[LayerGeometryCache] = None, iso_cfg: Optional[Dict[str, Any]] = None):
         self.project = project
         self.p_data = p_data
         self.w = float(project.width)
@@ -1549,6 +1659,8 @@ class CircuitSvgBuilder:
         self.margin = float(margin)
         self.scale = float(scale)
         self.breakaway_cfg = breakaway_cfg or BreakawayConfig()
+        self.layer_cache = layer_cache
+        self.iso_cfg = iso_cfg or {}
 
         # Attach stepping tag strictly along the SHORTEST edge of the PCB
         self.attach_side = "bottom" if self.w <= self.h else "left"
@@ -1585,6 +1697,11 @@ class CircuitSvgBuilder:
     def _geom_to_path_d(self, geom, mirror_x: bool = False):
         return _shapely_geom_to_svg_path_d(
             geom, lambda px, py: self._tr(px + self.pcb_x_off, py + self.pcb_y_off, mirror_x=mirror_x)
+        )
+
+    def _polylines_to_path_d(self, polylines, mirror_x: bool = False):
+        return _polylines_to_svg_path_d(
+            polylines, lambda px, py: self._tr(px + self.pcb_x_off, py + self.pcb_y_off, mirror_x=mirror_x)
         )
 
     def draw_background(self):
@@ -1788,38 +1905,75 @@ class CircuitSvgBuilder:
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="38" fill="#94a3b8" font-family="monospace" font-size="11">{sub}</text>')
         return self._wrap_svg(elems)
 
-    def build_step3_top_copper_svg(self, mirror_x: bool = False):
+    def _build_copper_clearing_svg(self, step_num: int, layer_key: str, side_name: str, cu_fill: str, cu_stroke: str, mirror_x: bool):
+        """Render Top/Bottom Copper layer together with bulk endmill & fine V-bit clearing toolpaths."""
         elems = [
             self.draw_background(), self.draw_grid(), self.draw_substrate(mirror_x=mirror_x),
             self.draw_snap_tab(mirror_x=mirror_x), self.draw_dimensions(mirror_x=mirror_x)
         ]
-        d_cu = self._geom_to_path_d(self.norm_layers.get("copper_top"), mirror_x=mirror_x)
+        tool_dia = float(self.iso_cfg.get("tool_dia", 0.2))
+        clear_copper = bool(self.iso_cfg.get("clear_copper", True))
+        clear_tool_dia = float(self.iso_cfg.get("clear_tool_dia", 1.0))
+        clear_stepover = float(self.iso_cfg.get("clear_stepover", 0.55))
+        stepover = float(self.iso_cfg.get("stepover", 0.55))
+        passes = int(self.iso_cfg.get("passes", 1))
+        cut_depth = float(self.iso_cfg.get("cut_depth", -0.04))
+
+        if self.layer_cache is not None and self.norm_layers.get(layer_key) is not None:
+            clearing = self.layer_cache.get_clearing_toolpaths(
+                self.project,
+                layer_key,
+                tool_dia=tool_dia,
+                passes=passes,
+                stepover=stepover,
+                clear_copper=clear_copper,
+                clear_tool_dia=clear_tool_dia,
+                clear_stepover=clear_stepover,
+                inside_only=False,
+            )
+            d_bulk = self._polylines_to_path_d(clearing.get("bulk_loops", []), mirror_x=mirror_x)
+            if d_bulk:
+                bw_px = max(1.2, clear_tool_dia * self.scale)
+                elems.append(
+                    f'<path d="{d_bulk}" fill="none" stroke="#a855f7" stroke-width="{bw_px:.1f}" '
+                    f'stroke-linecap="round" stroke-linejoin="round" opacity="0.28"/>'
+                )
+            d_fine = self._polylines_to_path_d(clearing.get("fine_loops", []), mirror_x=mirror_x)
+            if d_fine:
+                fw_px = max(0.8, tool_dia * self.scale * 0.95)
+                elems.append(
+                    f'<path d="{d_fine}" fill="none" stroke="#22d3ee" stroke-width="{fw_px:.1f}" '
+                    f'stroke-linecap="round" stroke-linejoin="round" opacity="0.68"/>'
+                )
+
+        d_cu = self._geom_to_path_d(self.norm_layers.get(layer_key), mirror_x=mirror_x)
         if d_cu:
-            elems.append(f'<path d="{d_cu}" fill="#eab308" fill-rule="evenodd" opacity="0.92" stroke="#ca8a04" stroke-width="0.5"/>')
+            elems.append(f'<path d="{d_cu}" fill="{cu_fill}" fill-rule="evenodd" opacity="0.92" stroke="{cu_stroke}" stroke-width="0.5"/>')
         elems.append(self.draw_drills_layer(mirror_x=mirror_x))
-        m_tag = " (MIRRORED VIEW)" if mirror_x else " (FRONT SIDE)"
-        hdr = svg_escape(f"STEP 3: TOP COPPER ISOLATION ENGRAVING{m_tag}")
-        sub = svg_escape("Tool: 30° / 0.1mm V-Bit | Cut Depth: -0.04mm | Front Copper Layer")
-        elems.append(f'<text x="{self.margin*self.scale:.1f}" y="22" fill="#eab308" font-family="monospace" font-weight="bold" font-size="14">{hdr}</text>')
+
+        if mirror_x:
+            m_tag = " · MIRRORED VIEW (Y-AXIS FLIP)" if step_num == 4 else " (MIRRORED VIEW)"
+        else:
+            m_tag = " · UNMIRRORED TOP-DOWN X-RAY" if step_num == 4 else " (FRONT SIDE)"
+        action_lbl = "ISOLATION + FULL COPPER CLEARING" if clear_copper else "ISOLATION ENGRAVING"
+        hdr = svg_escape(f"STEP {step_num}: {side_name.upper()} COPPER {action_lbl}{m_tag}")
+        if clear_copper and clear_tool_dia > tool_dia:
+            tool_txt = f"{tool_dia:.1f}mm V-Bit (Cyan) + {clear_tool_dia:.1f}mm Flat Endmill Bulk Clear (Purple)"
+        elif clear_copper:
+            tool_txt = f"{tool_dia:.1f}mm V-Bit Full Non-Copper Clear"
+        else:
+            tool_txt = f"30° / {tool_dia:.1f}mm V-Bit"
+        sub = svg_escape(f"Tool: {tool_txt} | Cut Depth: {cut_depth:.2f}mm | {side_name} Copper Layer")
+        elems.append(f'<text x="{self.margin*self.scale:.1f}" y="22" fill="{cu_fill}" font-family="monospace" font-weight="bold" font-size="14">{hdr}</text>')
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="38" fill="#94a3b8" font-family="monospace" font-size="11">{sub}</text>')
         return self._wrap_svg(elems)
 
+    def build_step3_top_copper_svg(self, mirror_x: bool = False):
+        return self._build_copper_clearing_svg(3, "copper_top", "Top", "#eab308", "#ca8a04", mirror_x=mirror_x)
+
     def build_step4_bottom_copper_svg(self, mirror_x: bool = True):
         """Render Bottom Copper (mirrored horizontally along Y-axis by default, or unmirrored if mirror_x=False)."""
-        elems = [
-            self.draw_background(), self.draw_grid(), self.draw_substrate(mirror_x=mirror_x),
-            self.draw_snap_tab(mirror_x=mirror_x), self.draw_dimensions(mirror_x=mirror_x)
-        ]
-        d_cu = self._geom_to_path_d(self.norm_layers.get("copper_bottom"), mirror_x=mirror_x)
-        if d_cu:
-            elems.append(f'<path d="{d_cu}" fill="#f59e0b" fill-rule="evenodd" opacity="0.92" stroke="#b45309" stroke-width="0.5"/>')
-        elems.append(self.draw_drills_layer(mirror_x=mirror_x))
-        m_tag = "MIRRORED VIEW (Y-AXIS FLIP)" if mirror_x else "UNMIRRORED TOP-DOWN X-RAY"
-        hdr = svg_escape(f"STEP 4: BOTTOM COPPER ISOLATION ENGRAVING · {m_tag}")
-        sub = svg_escape("Back Copper Layer | Tool: 30° V-Bit (-0.04mm)")
-        elems.append(f'<text x="{self.margin*self.scale:.1f}" y="22" fill="#f59e0b" font-family="monospace" font-weight="bold" font-size="14">{hdr}</text>')
-        elems.append(f'<text x="{self.margin*self.scale:.1f}" y="38" fill="#94a3b8" font-family="monospace" font-size="11">{sub}</text>')
-        return self._wrap_svg(elems)
+        return self._build_copper_clearing_svg(4, "copper_bottom", "Bottom", "#f59e0b", "#b45309", mirror_x=mirror_x)
 
     def build_step5_solder_mask_svg(self, side: str = "front", mirror_x: bool = False):
         """Render Front Side (`mask_top`) or Back Side (`mask_bottom`) Solder Mask openings with optional X-mirror."""
@@ -1841,6 +1995,18 @@ class CircuitSvgBuilder:
         d_mask = self._geom_to_path_d(self.norm_layers.get(layer_key), mirror_x=mirror_x)
         if d_mask:
             elems.append(f'<path d="{d_mask}" fill="#fbbf24" fill-rule="evenodd" stroke="#f59e0b" stroke-width="0.8"/>')
+            if self.layer_cache is not None:
+                m_paths = self.layer_cache.get_clearing_toolpaths(
+                    self.project, layer_key, tool_dia=0.4, passes=1, stepover=0.50,
+                    clear_copper=True, clear_tool_dia=0.0, inside_only=True,
+                ).get("fine_loops", [])
+                d_mp = self._polylines_to_path_d(m_paths, mirror_x=mirror_x)
+                if d_mp:
+                    mw_px = max(0.8, 0.4 * self.scale * 0.75)
+                    elems.append(
+                        f'<path d="{d_mp}" fill="none" stroke="#34d399" stroke-width="{mw_px:.1f}" '
+                        f'stroke-linecap="round" stroke-linejoin="round" opacity="0.78"/>'
+                    )
         else:
             elems.append(
                 f'<text x="{x0 + w_px/2:.1f}" y="{y1 + h_px/2:.1f}" fill="#86efac" '
@@ -1850,7 +2016,7 @@ class CircuitSvgBuilder:
         side_txt = "BACK SIDE" if is_back else "FRONT SIDE"
         m_txt = " · MIRRORED" if mirror_x else " · UNMIRRORED"
         hdr = svg_escape(f"STEP 5: SOLDER MASK PAD CLEARING ({side_txt}{m_txt})")
-        sub = svg_escape(f"Layer: {layer_key} | Z-Height Compensation: +35µm | M0 Pause for surface re-touch")
+        sub = svg_escape(f"Layer: {layer_key} | Inside-Pad Pocket Clearing (0.4mm Endmill, Z=-0.06mm) | M0 Pause")
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="22" fill="#22c55e" font-family="monospace" font-weight="bold" font-size="14">{hdr}</text>')
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="38" fill="#94a3b8" font-family="monospace" font-size="11">{sub}</text>')
         return self._wrap_svg(elems)
@@ -2959,7 +3125,7 @@ class ManufacturingPipeline:
     def __init__(self, sheets: List[List[PlacedUnit]], layer_cache: LayerGeometryCache,
                  holders_mgr: HolderManager, config: Dict,
                  out_gcode_dir="manufacture_gcode", out_svg_dir="manufacture_svg",
-                 out_guides_dir="manufacture_guides"):
+                 out_guides_dir="manufacture_guides", tool_config_path: Optional[str] = None):
         self.sheets = sheets
         self.layer_cache = layer_cache
         self.holders_mgr = holders_mgr
@@ -2968,6 +3134,28 @@ class ManufacturingPipeline:
         self.out_svg_dir = out_svg_dir
         self.out_guides_dir = out_guides_dir
         self.breakaway_cfg = BreakawayConfig.from_config(config)
+
+        import gerber_to_gcode
+        tool_params, _ = gerber_to_gcode.load_tool_config(tool_config_path)
+        self.iso_tool_dia = float(tool_params.get("tool_dia", 0.2))
+        self.iso_cut_depth = float(tool_params.get("cut_depth", -0.04))
+        self.iso_feed_rate = float(tool_params.get("feed_rate", 300.0))
+        self.iso_spindle_rpm = int(tool_params.get("spindle_speed", 10000))
+        self.iso_passes = int(tool_params.get("passes", 1))
+        self.iso_stepover = float(tool_params.get("stepover", 0.55))
+        self.clear_copper = bool(tool_params.get("clear_copper", True))
+        self.clear_tool_dia = float(tool_params.get("clear_tool_dia", 1.0))
+        self.clear_stepover = float(tool_params.get("clear_stepover", 0.55))
+        self.clear_feed_rate = float(tool_params.get("clear_feed_rate", 450.0))
+        self.iso_cfg = {
+            "tool_dia": self.iso_tool_dia,
+            "cut_depth": self.iso_cut_depth,
+            "passes": self.iso_passes,
+            "stepover": self.iso_stepover,
+            "clear_copper": self.clear_copper,
+            "clear_tool_dia": self.clear_tool_dia,
+            "clear_stepover": self.clear_stepover,
+        }
 
         self.sheet_w = float(config.get("copper_sheet", {}).get("sheet_width_mm", 210.0))
         self.sheet_h = float(config.get("copper_sheet", {}).get("sheet_height_mm", 297.0))
@@ -3224,7 +3412,8 @@ class ManufacturingPipeline:
                 seen.add(p.pcb_id)
                 p_data = self.layer_cache.get_project_layers(p)
                 builder = CircuitSvgBuilder(
-                    p, p_data, tab_w=u.tab_w, breakaway_cfg=self.breakaway_cfg
+                    p, p_data, tab_w=u.tab_w, breakaway_cfg=self.breakaway_cfg,
+                    layer_cache=self.layer_cache, iso_cfg=self.iso_cfg,
                 )
 
                 step_svgs = [
@@ -3926,82 +4115,139 @@ class ManufacturingPipeline:
             polyline_width=polyline_width, polyline_dash=polyline_dash,
         )
 
-    def _generate_step3_top_isolation(self, sheet_num, units):
-        front_polylines: List[List[Tuple[float, float]]] = []
-        back_polylines: List[List[Tuple[float, float]]] = []
+    def _generate_copper_side_jobs(
+        self,
+        sheet_num: int,
+        units: List[PlacedUnit],
+        step_num: int,
+        layer_key: str,
+        side_cap: str,
+        board_side: str,
+        mirror_x: bool,
+        fine_color: str,
+        bulk_color: str,
+    ):
+        """Generate V-bit isolation/crevice clearing and optional flat-endmill bulk clearing jobs."""
+        fine_front: List[List[Tuple[float, float]]] = []
+        fine_back: List[List[Tuple[float, float]]] = []
+        bulk_front: List[List[Tuple[float, float]]] = []
+        bulk_back: List[List[Tuple[float, float]]] = []
+
+        def _transform_poly(u: Optional[PlacedUnit], poly: List[Tuple[float, float]]):
+            pts = [u.to_sheet_coords(p[0], p[1]) for p in poly] if u else poly
+            return [(self.sheet_w - pt[0], pt[1]) for pt in pts] if mirror_x else pts
 
         cut_lines = _collect_pcb_cut_lines(units, self.layer_cache)
-        self._route_polylines_by_half(cut_lines, front_polylines, back_polylines)
+        self._route_polylines_by_half([_transform_poly(None, seg) for seg in cut_lines], fine_front, fine_back)
 
         for u in units:
-            self._route_polylines_by_half(u.arrow_lines + u.id_text_lines, front_polylines, back_polylines)
-            iso_paths = self.layer_cache.get_toolpaths(u.project, "copper_top", tool_dia=0.2, passes=1)
-            if iso_paths:
-                shifted = [[u.to_sheet_coords(p[0], p[1]) for p in poly] for poly in iso_paths]
-                self._route_polylines_by_half(shifted, front_polylines, back_polylines)
+            if (not mirror_x) or u.engrave_both_sides:
+                self._route_polylines_by_half(
+                    [_transform_poly(None, s) for s in (u.arrow_lines + u.id_text_lines)],
+                    fine_front, fine_back,
+                )
+            clearing = self.layer_cache.get_clearing_toolpaths(
+                u.project,
+                layer_key,
+                tool_dia=self.iso_tool_dia,
+                passes=self.iso_passes,
+                stepover=self.iso_stepover,
+                clear_copper=self.clear_copper,
+                clear_tool_dia=self.clear_tool_dia,
+                clear_stepover=self.clear_stepover,
+                inside_only=False,
+            )
+            if clearing["fine_loops"]:
+                self._route_polylines_by_half(
+                    [_transform_poly(u, poly) for poly in clearing["fine_loops"]],
+                    fine_front, fine_back,
+                )
+            if clearing["bulk_loops"]:
+                self._route_polylines_by_half(
+                    [_transform_poly(u, poly) for poly in clearing["bulk_loops"]],
+                    bulk_front, bulk_back,
+                )
+
+        flip_note = ["Board Orientation: FLIPPED horizontally along Y-axis"] if mirror_x else []
+        front_mount = (
+            "FLIP board horizontally along Y-axis (Left <-> Right) -> FRONT HALF"
+            if mirror_x else
+            "Mount sheet Top-Side Up at G54 (0,0) FRONT HALF"
+        )
+        back_shift = (
+            f"Slide flipped sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF"
+            if mirror_x else
+            f"Slide sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF"
+        )
+        fine_title_suffix = f"{side_cap} Copper {'Iso + Crevice Clear' if self.clear_copper else 'Isolation'}"
+        fine_tool_lbl = f"30° / {self.iso_tool_dia:.1f}mm V-Bit"
 
         self._emit_polyline_job(
-            sheet_num, units, front_polylines, "Step3A", "Step 3A: Top Copper Isolation",
-            "Top Isolation", "30° / 0.2mm V-Bit", 0.2, "top", "front",
-            f"Sheet{sheet_num:02d}_Step3A_Front_Top_Copper_Isolation.gcode",
-            f"Sheet {sheet_num} - Step 3A Front Top Copper Isolation",
-            ["Step 3A: FRONT HALF Top Copper Layer Isolation Routing", "Tool: 30 deg / 0.1mm V-Bit"],
-            "Mount sheet Top-Side Up at G54 (0,0) FRONT HALF",
-            cut_z=-0.04, feed=300.0, polyline_color="#fbbf24", polyline_width=0.9,
+            sheet_num, units, fine_front, f"Step{step_num}A", f"Step {step_num}A: {fine_title_suffix}",
+            f"{side_cap} Isolation", fine_tool_lbl, self.iso_tool_dia, board_side, "front",
+            f"Sheet{sheet_num:02d}_Step{step_num}A_Front_{side_cap}_Copper_Isolation.gcode",
+            f"Sheet {sheet_num} - Step {step_num}A Front {fine_title_suffix}",
+            [f"Step {step_num}A: FRONT HALF {fine_title_suffix}", *flip_note, f"Tool: {fine_tool_lbl}"],
+            front_mount,
+            cut_z=self.iso_cut_depth, feed=self.iso_feed_rate, spindle_rpm=self.iso_spindle_rpm,
+            polyline_color=fine_color, polyline_width=0.9,
         )
         self._emit_polyline_job(
-            sheet_num, units, back_polylines, "Step3B", "Step 3B: Top Copper Isolation",
-            "Top Isolation", "30° / 0.2mm V-Bit", 0.2, "top", "back",
-            f"Sheet{sheet_num:02d}_Step3B_Back_Top_Copper_Isolation.gcode",
-            f"Sheet {sheet_num} - Step 3B Back Top Copper Isolation",
-            ["Step 3B: BACK HALF Top Copper Layer Isolation Routing",
-             f"*** ACTION: Slide sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
-            f"Slide sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF",
-            cut_z=-0.04, feed=300.0, polyline_color="#fbbf24", polyline_width=0.9,
+            sheet_num, units, fine_back, f"Step{step_num}B", f"Step {step_num}B: {fine_title_suffix}",
+            f"{side_cap} Isolation", fine_tool_lbl, self.iso_tool_dia, board_side, "back",
+            f"Sheet{sheet_num:02d}_Step{step_num}B_Back_{side_cap}_Copper_Isolation.gcode",
+            f"Sheet {sheet_num} - Step {step_num}B Back {fine_title_suffix}",
+            [f"Step {step_num}B: BACK HALF {fine_title_suffix}", *flip_note,
+             f"*** ACTION: Slide {'flipped ' if mirror_x else ''}sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
+            back_shift,
+            cut_z=self.iso_cut_depth, feed=self.iso_feed_rate, spindle_rpm=self.iso_spindle_rpm,
+            polyline_color=fine_color, polyline_width=0.9,
         )
-        print("  [+] Step 3: Top isolation routing generated.")
+
+        if bulk_front or bulk_back:
+            bulk_tool_lbl = f"{self.clear_tool_dia:.1f}mm Flat Endmill"
+            bulk_w_px = round(max(1.2, self.clear_tool_dia * 2.2), 2)
+            bulk_front_act = (
+                f"{'Keep FLIPPED board' if mirror_x else 'Keep sheet'} at FRONT HALF, mount {bulk_tool_lbl} & re-zero Z (M0)"
+            )
+            self._emit_polyline_job(
+                sheet_num, units, bulk_front, f"Step{step_num}C", f"Step {step_num}C: {side_cap} Bulk Clear",
+                f"{side_cap} Bulk Clear", bulk_tool_lbl, self.clear_tool_dia, board_side, "front",
+                f"Sheet{sheet_num:02d}_Step{step_num}C_Front_{side_cap}_Copper_BulkClear.gcode",
+                f"Sheet {sheet_num} - Step {step_num}C Front {side_cap} Copper Bulk Clear",
+                [f"Step {step_num}C: FRONT HALF {side_cap} Copper Open-Area Clearing", *flip_note,
+                 f"Tool: {bulk_tool_lbl}", "M0 (PAUSE: Change bit & re-zero Z0 on copper surface)"],
+                bulk_front_act,
+                cut_z=self.iso_cut_depth, feed=self.clear_feed_rate, spindle_rpm=self.iso_spindle_rpm,
+                polyline_color=bulk_color, polyline_width=bulk_w_px, m0_pause=True,
+            )
+            self._emit_polyline_job(
+                sheet_num, units, bulk_back, f"Step{step_num}D", f"Step {step_num}D: {side_cap} Bulk Clear",
+                f"{side_cap} Bulk Clear", bulk_tool_lbl, self.clear_tool_dia, board_side, "back",
+                f"Sheet{sheet_num:02d}_Step{step_num}D_Back_{side_cap}_Copper_BulkClear.gcode",
+                f"Sheet {sheet_num} - Step {step_num}D Back {side_cap} Copper Bulk Clear",
+                [f"Step {step_num}D: BACK HALF {side_cap} Copper Open-Area Clearing", *flip_note,
+                 f"*** ACTION: Slide {'flipped ' if mirror_x else ''}sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
+                back_shift,
+                cut_z=self.iso_cut_depth, feed=self.clear_feed_rate, spindle_rpm=self.iso_spindle_rpm,
+                polyline_color=bulk_color, polyline_width=bulk_w_px, m0_pause=(not bool(bulk_front)),
+            )
+
+    def _generate_step3_top_isolation(self, sheet_num, units):
+        self._generate_copper_side_jobs(
+            sheet_num, units, step_num=3, layer_key="copper_top",
+            side_cap="Top", board_side="top", mirror_x=False,
+            fine_color="#fbbf24", bulk_color="#c084fc",
+        )
+        print("  [+] Step 3: Top isolation & full copper clearing generated.")
 
     def _generate_step4_bottom_isolation(self, sheet_num, units):
-        front_polylines: List[List[Tuple[float, float]]] = []
-        back_polylines: List[List[Tuple[float, float]]] = []
-
-        cut_lines = _collect_pcb_cut_lines(units, self.layer_cache)
-        mirrored_cut_lines = [[(self.sheet_w - pt[0], pt[1]) for pt in seg] for seg in cut_lines]
-        self._route_polylines_by_half(mirrored_cut_lines, front_polylines, back_polylines)
-
-        for u in units:
-            if u.engrave_both_sides:
-                flipped_strokes = [[(self.sheet_w - p[0], p[1]) for p in s] for s in (u.arrow_lines + u.id_text_lines)]
-                self._route_polylines_by_half(flipped_strokes, front_polylines, back_polylines)
-
-            iso_paths = self.layer_cache.get_toolpaths(u.project, "copper_bottom", tool_dia=0.2, passes=1)
-            if iso_paths:
-                shifted = [
-                    [(self.sheet_w - pt[0], pt[1]) for pt in [u.to_sheet_coords(p[0], p[1]) for p in poly]]
-                    for poly in iso_paths
-                ]
-                self._route_polylines_by_half(shifted, front_polylines, back_polylines)
-
-        self._emit_polyline_job(
-            sheet_num, units, front_polylines, "Step4A", "Step 4A: Bottom Copper Isolation",
-            "Bottom Isolation", "30° / 0.2mm V-Bit", 0.2, "bottom", "front",
-            f"Sheet{sheet_num:02d}_Step4A_Front_Bottom_Copper_Isolation.gcode",
-            f"Sheet {sheet_num} - Step 4A Front Bottom Copper Isolation",
-            ["Step 4A: FRONT HALF Bottom Copper Isolation", "Board Orientation: FLIPPED horizontally along Y-axis"],
-            "FLIP board horizontally along Y-axis (Left <-> Right) -> FRONT HALF",
-            cut_z=-0.04, feed=300.0, polyline_color="#fb923c", polyline_width=0.9,
+        self._generate_copper_side_jobs(
+            sheet_num, units, step_num=4, layer_key="copper_bottom",
+            side_cap="Bottom", board_side="bottom", mirror_x=True,
+            fine_color="#fb923c", bulk_color="#e879f9",
         )
-        self._emit_polyline_job(
-            sheet_num, units, back_polylines, "Step4B", "Step 4B: Bottom Copper Isolation",
-            "Bottom Isolation", "30° / 0.2mm V-Bit", 0.2, "bottom", "back",
-            f"Sheet{sheet_num:02d}_Step4B_Back_Bottom_Copper_Isolation.gcode",
-            f"Sheet {sheet_num} - Step 4B Back Bottom Copper Isolation",
-            ["Step 4B: BACK HALF Bottom Copper Isolation",
-             f"*** ACTION: Slide flipped sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
-            f"Slide flipped sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF",
-            cut_z=-0.04, feed=300.0, polyline_color="#fb923c", polyline_width=0.9,
-        )
-        print("  [+] Step 4: Bottom isolation routing generated.")
+        print("  [+] Step 4: Bottom isolation & full copper clearing generated.")
 
     def _generate_step5_solder_mask(self, sheet_num, units):
         front_top_pads: List[List[Tuple[float, float]]] = []
@@ -4015,12 +4261,16 @@ class ManufacturingPipeline:
         self._route_polylines_by_half(mirrored_cut_lines, front_bot_pads, back_bot_pads)
 
         for u in units:
-            t_paths = self.layer_cache.get_toolpaths(u.project, "mask_top", tool_dia=0.2, passes=1)
+            t_paths = self.layer_cache.get_toolpaths(
+                u.project, "mask_top", tool_dia=0.4, passes=1, clear_copper=True, inside_only=True
+            )
             if t_paths:
                 shifted = [[u.to_sheet_coords(p[0], p[1]) for p in poly] for poly in t_paths]
                 self._route_polylines_by_half(shifted, front_top_pads, back_top_pads)
 
-            b_paths = self.layer_cache.get_toolpaths(u.project, "mask_bottom", tool_dia=0.2, passes=1)
+            b_paths = self.layer_cache.get_toolpaths(
+                u.project, "mask_bottom", tool_dia=0.4, passes=1, clear_copper=True, inside_only=True
+            )
             if b_paths:
                 shifted = [
                     [(self.sheet_w - pt[0], pt[1]) for pt in [u.to_sheet_coords(p[0], p[1]) for p in poly]]
@@ -5515,6 +5765,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       else dispatchDoneSet.delete(gcodeFile);
       try {{ localStorage.setItem('pcb_dispatch_done', JSON.stringify([...dispatchDoneSet])); }} catch (e) {{}}
       renderFluidNCDispatcher();
+    }}
+
+    function setAllDispatchDone(checked) {{
+      const ops = getFilteredDispatcherOps();
+      if (!ops.length) return [];
+      const files = ops.map(op => op.gcode_file).filter(Boolean);
+      files.forEach(gf => {{
+        if (checked) dispatchDoneSet.add(gf);
+        else dispatchDoneSet.delete(gf);
+      }});
+      try {{ localStorage.setItem('pcb_dispatch_done', JSON.stringify([...dispatchDoneSet])); }} catch (e) {{}}
+      renderFluidNCDispatcher();
+      if (typeof syncLiveDoneButton === 'function') syncLiveDoneButton();
+      return files;
     }}
 
     function initFloatingTooltips() {{
@@ -7733,10 +7997,26 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (!container) return;
 
       const ops = getFilteredDispatcherOps();
+      const doneCount = ops.filter(op => dispatchDoneSet.has(op.gcode_file)).length;
       const doneBadge = document.getElementById('dispatch-done-badge');
       if (doneBadge) {{
-        const doneCount = ops.filter(op => dispatchDoneSet.has(op.gcode_file)).length;
         doneBadge.innerText = `${{doneCount}} / ${{ops.length}} Done`;
+      }}
+      const tickAllBtn = document.getElementById('btn-dispatch-tick-all');
+      const untickAllBtn = document.getElementById('btn-dispatch-untick-all');
+      if (tickAllBtn) {{
+        const canTick = ops.length > 0 && doneCount < ops.length;
+        tickAllBtn.disabled = !canTick;
+        tickAllBtn.classList.toggle('opacity-40', !canTick);
+        tickAllBtn.classList.toggle('cursor-not-allowed', !canTick);
+        tickAllBtn.classList.toggle('cursor-pointer', canTick);
+      }}
+      if (untickAllBtn) {{
+        const canUntick = ops.length > 0 && doneCount > 0;
+        untickAllBtn.disabled = !canUntick;
+        untickAllBtn.classList.toggle('opacity-40', !canUntick);
+        untickAllBtn.classList.toggle('cursor-not-allowed', !canUntick);
+        untickAllBtn.classList.toggle('cursor-pointer', canUntick);
       }}
       if (!ops.length) {{
         container.innerHTML = `<div class="p-8 text-center text-slate-500 text-xs">No matching G-code operations found for current filters.</div>`;
@@ -9100,14 +9380,17 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   <header class="sticky top-0 z-30 border-b border-slate-800/80 bg-[#090b10]/95 backdrop-blur-md">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
       <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-blue-500 to-cyan-500 flex items-center justify-center shadow-sm" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <rect x="4" y="4" width="16" height="16" rx="2"/><circle cx="9" cy="9" r="1.5"/><circle cx="15" cy="15" r="1.5"/>
-            <path d="M9 10.5V15h4.5"/>
+        <div class="w-8 h-8 rounded-full bg-black border border-slate-600/80 flex items-center justify-center shadow-sm overflow-hidden" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 124 124" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M62 124C96.2417 124 124 96.2417 124 62C124 27.7583 96.2417 0 62 0C27.7583 0 0 27.7583 0 62C0 96.2417 27.7583 124 62 124Z" fill="black"/>
+            <path d="M69.6709 24.0399C69.6709 29.5848 65.1759 34.0798 59.631 34.0798C54.0861 34.0798 49.5911 29.5848 49.5911 24.0399C49.5911 18.495 54.0861 14 59.631 14C65.1759 14 69.6709 18.495 69.6709 24.0399Z" fill="white"/>
+            <path d="M35.3178 72.0256C43.0677 72.0547 47.565 63.0056 43.9977 56.1121C42.0278 52.3056 40.5675 48.5484 40.5675 45.7749C40.5675 43.0013 42.0278 39.2551 43.9977 35.4634C47.565 28.5967 43.0677 19.5138 35.3178 19.4846C30.1717 19.4653 26 23.6213 26 28.7675V45.7201V62.6726C26 67.8188 30.1717 72.0062 35.3178 72.0256Z" fill="white"/>
+            <path d="M61.8121 108.621L55.0372 98.9451C52.231 94.9374 53.205 89.4136 57.2127 86.6074C61.2204 83.8011 66.7443 84.7751 69.5505 88.7829L76.3254 98.4584C79.1316 102.466 78.1576 107.99 74.1499 110.796C70.1422 113.602 64.6184 112.628 61.8121 108.621Z" fill="white"/>
+            <path d="M79.3837 97.0543L47.5418 51.5794C44.7356 47.5717 45.7096 42.0479 49.7173 39.2417C53.725 36.4354 59.2488 37.4094 62.0551 41.4172L93.8969 86.892C96.7031 90.8998 95.7292 96.4236 91.7214 99.2298C87.7137 102.036 82.1899 101.062 79.3837 97.0543Z" fill="white"/>
           </svg>
         </div>
         <div>
-          <h1 class="text-sm font-bold tracking-tight text-slate-100">PCB CAM Studio</h1>
+          <h1 class="text-sm font-bold tracking-tight text-slate-100">KiBlocks PCBFab &middot; CAM Studio</h1>
           <div class="text-[11px] font-mono text-slate-400">{len(sheets)}S &middot; {total_units}U &middot; {bed_x:.0f}&times;{bed_y:.0f}mm</div>
         </div>
       </div>
@@ -9181,9 +9464,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     <!-- TAB 1: FLUIDNC DISPATCHER -->
     <section id="section-fluidnc-upload" class="dash-section glass-panel p-4 sm:p-5 rounded-2xl border border-slate-800/90">
       <div class="flex flex-wrap items-center justify-between pb-3 mb-4 border-b border-slate-800/80 gap-3">
-        <div class="flex items-center gap-3">
+        <div class="flex flex-wrap items-center gap-2.5">
           <h2 class="text-base font-semibold text-slate-100">G-Code Dispatch</h2>
           <span id="dispatch-done-badge" class="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[11px]" data-tip="Completed steps in current view">0 / 0 Done</span>
+          <div class="inline-flex items-center gap-1" role="group" aria-label="Dispatch Bulk Selection">
+            <button type="button" id="btn-dispatch-tick-all" onclick="setAllDispatchDone(true)"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 font-mono text-[11px] font-semibold transition cursor-pointer"
+                    data-tip="Tick all G-code steps in the current view">
+              <span>Tick All</span>
+            </button>
+            <button type="button" id="btn-dispatch-untick-all" onclick="setAllDispatchDone(false)"
+                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-rose-600 text-slate-300 hover:text-white border border-slate-700/80 hover:border-rose-500/40 font-mono text-[11px] font-semibold transition cursor-pointer"
+                    data-tip="Untick all G-code steps in the current view">
+              <span>Untick All</span>
+            </button>
+          </div>
           <span id="dispatch-align-badge" class="hidden px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[11px]" data-tip="Active 4-Point Edge Alignment compensation">Align Off</span>
           <div id="fluidnc-status-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-300">
             <span id="fluidnc-status-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
@@ -13060,7 +13355,7 @@ def main():
     pipeline = ManufacturingPipeline(
         sheets=sheets, layer_cache=layer_cache, holders_mgr=holder_mgr,
         config=cfg, out_gcode_dir=args.out_gcode, out_svg_dir=args.out_svg,
-        out_guides_dir=args.out_guides
+        out_guides_dir=args.out_guides, tool_config_path=args.tool_config,
     )
     generated_files = pipeline.run()
 

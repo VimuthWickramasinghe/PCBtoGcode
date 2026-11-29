@@ -1,0 +1,578 @@
+"""
+Job Creation & Multi-Sheet G-Code Bucket Generation Service.
+Converts selected Verified Orders into a Manufacturing Job containing 1 or more
+A4 Sheets, generates full G-code + SVG + CAM Dashboard packages via
+gcode_paralel_manufacture.py into storage/buckets/gcode_packages/<job_id>/,
+and removes the legacy Checklist tab while keeping Gerber Inspection.
+"""
+import os
+import re
+import sys
+import json
+import time
+import shutil
+import subprocess
+from typing import Dict, Any, List, Tuple
+
+from app.config import BASE_DIR
+from app.services.quotation_service import QuotationService
+
+
+class JobPanelizerService:
+    @staticmethod
+    def _build_project_metadata(order: Dict[str, Any], order_id: str) -> Dict[str, Any]:
+        pcb_info = order.get("pcb_info", {})
+        phys = order.get("physical_specs", {})
+        vis = order.get("visual_specs", {})
+        files = order.get("pcb_files", {})
+        layers_in = files.get("layers", {})
+        drills_in = files.get("drills", {})
+
+        def _layer_entry(key: str, role: str):
+            ent = layers_in.get(key) or {}
+            fn = ent.get("file")
+            return {"file": fn, "type": "gerber", "role": role, "present": bool(fn)}
+
+        drills_out = {}
+        for dk, dv in drills_in.items():
+            if isinstance(dv, dict) and dv.get("file"):
+                drills_out[dk] = {
+                    "file": dv["file"],
+                    "type": "excellon",
+                    "plated": bool(dv.get("plated", True)),
+                    "present": True,
+                }
+
+        qty = int(pcb_info.get("batch", {}).get("quantity", 1))
+        pcb_id = pcb_info.get("pcb_id", order_id)
+        dims = phys.get("dimensions_mm", {"width": 50.0, "height": 50.0})
+        sm_color = vis.get("solder_mask_color", "green")
+        if sm_color == "none":
+            sm_color = "green"
+        silk_color = vis.get("silkscreen_color", "white")
+
+        return {
+            "$schema_version": "1.0.0",
+            "pcb_info": {
+                "pcb_id": pcb_id,
+                "project_name": order.get("project_name", pcb_id),
+                "revision": "v1.0",
+                "ecad_software": pcb_info.get("tool_used", "KiCad"),
+                "batch": {
+                    "quantity": qty,
+                    "unit_id_format": "{pcb_id}-{index:03d}",
+                    "pcb_unit_ids": [f"{pcb_id}-{i + 1:03d}" for i in range(qty)],
+                },
+            },
+            "physical_specs": {
+                "dimensions_mm": {
+                    "width": float(dims.get("width", 50.0)),
+                    "height": float(dims.get("height", 50.0)),
+                    "thickness": float(phys.get("thickness_mm", 1.6)),
+                },
+                "auto_dims": bool(phys.get("auto_dims", True)),
+                "shape": "rectangular",
+                "layer_count": int(phys.get("layer_count", 2)),
+            },
+            "visual_specs": {
+                "solder_mask": {"top_color": sm_color, "bottom_color": sm_color},
+                "silkscreen": {"top_color": silk_color, "bottom_color": silk_color},
+            },
+            "pcb_files": {
+                "local_dir": "./",
+                "layers": {
+                    "outline": _layer_entry("outline", "edge_cuts"),
+                    "copper_top": _layer_entry("copper_top", "f_cu"),
+                    "copper_bottom": _layer_entry("copper_bottom", "b_cu"),
+                    "mask_top": _layer_entry("mask_top", "f_mask"),
+                    "mask_bottom": _layer_entry("mask_bottom", "b_mask"),
+                    "silkscreen_top": _layer_entry("silkscreen_top", "f_silkscreen"),
+                    "silkscreen_bottom": _layer_entry("silkscreen_bottom", "b_silkscreen"),
+                },
+                "drills": drills_out,
+            },
+        }
+
+    @staticmethod
+    def _patch_job_dashboard_html(html_path: str, job_id: str):
+        """Adapt generated gcode_paralel_manufacture.py dashboard for bucket serving & Job Race-Line sync."""
+        if not os.path.isfile(html_path):
+            return
+        with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+            html = f.read()
+
+        # 1. Rewrite relative SVG/G-code paths to bucket routes
+        html = html.replace("../manufacture_svg/", f"/bucket/job/{job_id}/svg/")
+        html = html.replace("../manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
+        html = html.replace("manufacture_svg/", f"/bucket/job/{job_id}/svg/")
+        html = html.replace("manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
+
+        # 2. Remove Checklist tab button & Checklist section completely (per problems.md)
+        html = re.sub(
+            r'<button[^>]*data-tab="section-checklist"[^>]*>.*?</button>',
+            "",
+            html,
+            flags=re.DOTALL,
+        )
+        html = re.sub(
+            r'<!--\s*TAB 6:\s*CHECKLIST\s*-->.*?(?=<!--\s*TAB 7:)',
+            "",
+            html,
+            flags=re.DOTALL,
+        )
+
+        # 3. Inject Job-scoped Dispatch <-> Race-Line sync hook
+        hook_script = f"""
+<script>
+(function() {{
+  const JOB_ID = {json.dumps(job_id)};
+  async function syncInitialDone() {{
+    try {{
+      const res = await fetch('/api/jobs/' + encodeURIComponent(JOB_ID));
+      const data = await res.json();
+      const job = data.job;
+      if (!job) return;
+      dispatchDoneSet.clear();
+      (job.sheets || []).forEach(sh => {{
+        (sh.operations || []).forEach(op => {{
+          if (op.completed && op.gcode_file) dispatchDoneSet.add(op.gcode_file);
+        }});
+      }});
+      if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+    }} catch (e) {{}}
+  }}
+  const origToggle = window.toggleDispatchDone;
+  window.toggleDispatchDone = async function(gcodeFile, checked) {{
+    if (typeof origToggle === 'function') origToggle(gcodeFile, checked);
+    try {{
+      await fetch('/api/jobs/toggle_op', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ job_id: JOB_ID, gcode_file: gcodeFile, completed: !!checked }})
+      }});
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage({{ type: 'job_progress_updated', job_id: JOB_ID }}, '*');
+      }}
+    }} catch (e) {{}}
+  }};
+  const origSetAll = window.setAllDispatchDone;
+  window.setAllDispatchDone = async function(checked) {{
+    const files = (typeof origSetAll === 'function') ? origSetAll(checked) : [];
+    if (!files || !files.length) return files;
+    try {{
+      await fetch('/api/jobs/toggle_op', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ job_id: JOB_ID, gcode_files: files, completed: !!checked }})
+      }});
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage({{ type: 'job_progress_updated', job_id: JOB_ID }}, '*');
+      }}
+    }} catch (e) {{}}
+    return files;
+  }};
+  window.addEventListener('DOMContentLoaded', syncInitialDone);
+}})();
+</script>
+"""
+        html = html.replace("</body>", hook_script + "\n</body>")
+        with open(html_path, "w", encoding="utf-8") as f:
+            f.write(html)
+
+    @staticmethod
+    def ensure_dispatch_bulk_controls(html_path: str, job_id: str):
+        """Upgrade any existing Job dashboard HTML in-place if Tick All / Untick All controls are absent."""
+        if not html_path or not os.path.isfile(html_path):
+            return
+        try:
+            with open(html_path, "r", encoding="utf-8", errors="replace") as f:
+                html = f.read()
+            if "btn-dispatch-tick-all" in html and "gcode_files: files" in html:
+                return
+            changed = False
+            if "btn-dispatch-tick-all" not in html and 'id="dispatch-done-badge"' in html:
+                bulk_btns = (
+                    '<div class="inline-flex items-center gap-1" role="group" aria-label="Dispatch Bulk Selection">'
+                    '<button type="button" id="btn-dispatch-tick-all" onclick="setAllDispatchDone(true)" '
+                    'class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 font-mono text-[11px] font-semibold transition cursor-pointer" '
+                    'data-tip="Tick all G-code steps in the current view"><span>Tick All</span></button>'
+                    '<button type="button" id="btn-dispatch-untick-all" onclick="setAllDispatchDone(false)" '
+                    'class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-rose-600 text-slate-300 hover:text-white border border-slate-700/80 hover:border-rose-500/40 font-mono text-[11px] font-semibold transition cursor-pointer" '
+                    'data-tip="Untick all G-code steps in the current view"><span>Untick All</span></button>'
+                    '</div>'
+                )
+                html = re.sub(
+                    r'(<span[^>]*id="dispatch-done-badge"[^>]*>.*?</span>)',
+                    r'\1' + bulk_btns,
+                    html,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                changed = True
+            if "gcode_files: files" not in html and "</body>" in html:
+                extra_script = f"""
+<script>
+(function() {{
+  const JOB_ID = {json.dumps(job_id)};
+  window.setAllDispatchDone = async function(checked) {{
+    if (typeof getFilteredDispatcherOps !== 'function') return [];
+    const ops = getFilteredDispatcherOps();
+    const files = ops.map(op => op.gcode_file).filter(Boolean);
+    if (!files.length) return files;
+    files.forEach(gf => {{ if (checked) dispatchDoneSet.add(gf); else dispatchDoneSet.delete(gf); }});
+    try {{ localStorage.setItem('pcb_dispatch_done', JSON.stringify([...dispatchDoneSet])); }} catch (e) {{}}
+    if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+    if (typeof syncLiveDoneButton === 'function') syncLiveDoneButton();
+    try {{
+      await fetch('/api/jobs/toggle_op', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ job_id: JOB_ID, gcode_files: files, completed: !!checked }})
+      }});
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage({{ type: 'job_progress_updated', job_id: JOB_ID }}, '*');
+      }}
+    }} catch (e) {{}}
+    return files;
+  }};
+}})();
+</script>
+"""
+                html = html.replace("</body>", extra_script + "\n</body>")
+                changed = True
+            if changed:
+                with open(html_path, "w", encoding="utf-8") as f:
+                    f.write(html)
+        except Exception:
+            pass
+
+    @staticmethod
+    def create_job_and_generate(
+        job_id: str,
+        orders: List[Dict[str, Any]],
+        bucket_fs,
+        currency_code: str = "LKR",
+        machine_hourly_rate: float = 4500.0,
+        raw_a4_material_cost: float = 1500.0,
+        tool_change_fee: float = 150.0,
+        hole_wear_fee: float = 2.0,
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        job_dir = bucket_fs.create_job_package_dir(job_id)
+        staging_dir = os.path.join(job_dir, "_staging")
+        os.makedirs(staging_dir, exist_ok=True)
+
+        pcb_to_order: Dict[str, str] = {}
+        order_ids: List[str] = []
+        proj_folders: List[str] = []
+
+        for ord_doc in orders:
+            oid = ord_doc["_id"]
+            order_ids.append(oid)
+            pcb_id = ord_doc.get("pcb_info", {}).get("pcb_id", oid)
+            pcb_to_order[pcb_id] = oid
+            proj_folders.append(oid)
+
+            src_dir = bucket_fs.create_order_folder(oid)
+            dst_dir = os.path.join(staging_dir, oid)
+            os.makedirs(dst_dir, exist_ok=True)
+            for root, _, files in os.walk(src_dir):
+                for fn in files:
+                    shutil.copy2(os.path.join(root, fn), os.path.join(dst_dir, fn))
+
+            meta = JobPanelizerService._build_project_metadata(ord_doc, oid)
+            with open(os.path.join(dst_dir, "project_metadata.json"), "w", encoding="utf-8") as mf:
+                json.dump(meta, mf, indent=2)
+
+        # Load base manufacture_config.json if available
+        base_cfg_p = os.path.join(BASE_DIR, "manufacture_config.json")
+        if os.path.isfile(base_cfg_p):
+            with open(base_cfg_p, "r", encoding="utf-8") as cf:
+                cfg = json.load(cf)
+        else:
+            cfg = {"copper_sheet": {"sheet_width_mm": 206.0, "sheet_height_mm": 300.0}, "cnc_limits": {"y_split_threshold_mm": 165.0}}
+
+        gcode_dir = os.path.join(job_dir, "gcode")
+        svg_dir = os.path.join(job_dir, "svg")
+        guides_dir = os.path.join(job_dir, "guides")
+        meta_out_p = os.path.join(job_dir, "manufacture_metadata.json")
+
+        cfg["selected_projects"] = proj_folders
+        cfg["output_paths"] = {
+            "gcode_dir": gcode_dir,
+            "svg_dir": svg_dir,
+            "guides_dir": guides_dir,
+            "metadata_json": meta_out_p,
+            "checklist_json": os.path.join(guides_dir, "checklist_state.json"),
+            "html_dashboard": os.path.join(guides_dir, "index.html"),
+        }
+        job_cfg_p = os.path.join(job_dir, "manufacture_config.json")
+        with open(job_cfg_p, "w", encoding="utf-8") as jcf:
+            json.dump(cfg, jcf, indent=2)
+
+        script_path = os.path.join(BASE_DIR, "gcode_paralel_manufacture.py")
+        holders_path = os.path.join(BASE_DIR, "pcb_holders.json")
+        tool_cfg_path = os.path.join(BASE_DIR, "tool_config.json")
+
+        cmd = [
+            sys.executable, "-B", script_path,
+            "--config", job_cfg_p,
+            "--projects-dir", staging_dir,
+            "--projects", *proj_folders,
+            "--out-gcode", gcode_dir,
+            "--out-svg", svg_dir,
+            "--out-guides", guides_dir,
+        ]
+        if os.path.isfile(holders_path):
+            cmd.extend(["--holders", holders_path])
+        if os.path.isfile(tool_cfg_path):
+            cmd.extend(["--tool-config", tool_cfg_path])
+
+        proc = subprocess.run(cmd, cwd=BASE_DIR, capture_output=True, text=True)
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+        sheets_out: List[Dict[str, Any]] = []
+        total_holes = 0
+        total_path_len = 0.0
+        total_ops = 0
+
+        if proc.returncode == 0 and os.path.isfile(meta_out_p):
+            JobPanelizerService._patch_job_dashboard_html(os.path.join(guides_dir, "index.html"), job_id)
+            with open(meta_out_p, "r", encoding="utf-8") as mf:
+                mdata = json.load(mf)
+
+            for s in mdata.get("sheets", []):
+                snum = int(s.get("sheet_number", 1))
+                sid = f"S{snum:02d}"
+                packed_units = []
+                for u in s.get("units", []):
+                    pid = u.get("pcb_id", "")
+                    oid = pcb_to_order.get(pid, "")
+                    bb = u.get("bounding_box_on_sheet", {})
+                    dims = u.get("pcb_dimensions_mm", {})
+                    total_holes += int(u.get("drill_holes_count", 0))
+                    total_path_len += 2.0 * (float(dims.get("width", 50)) + float(dims.get("height", 50))) * 4.0
+                    packed_units.append({
+                        "unit_id": u.get("unit_id"),
+                        "order_id": oid,
+                        "pcb_id": pid,
+                        "project_name": u.get("project_name", pid),
+                        "x_mm": round(float(bb.get("x_min", 0)), 2),
+                        "y_mm": round(float(bb.get("y_min", 0)), 2),
+                        "width_mm": round(float(dims.get("width", 50)), 2),
+                        "height_mm": round(float(dims.get("height", 50)), 2),
+                        "half": u.get("half", "front"),
+                        "unit_status": "waiting_list",
+                    })
+
+                ops_out = []
+                for op in s.get("cnc_bed_operations", []):
+                    total_ops += 1
+                    ops_out.append({
+                        "op_id": op.get("op_id"),
+                        "seq": op.get("seq"),
+                        "step_code": op.get("step_code"),
+                        "step_title": op.get("step_title"),
+                        "work_type": op.get("work_type"),
+                        "tool_name": op.get("tool_name"),
+                        "gcode_file": op.get("gcode_file"),
+                        "svg_file": op.get("svg_file"),
+                        "bed_half": op.get("bed_half"),
+                        "completed": False,
+                    })
+
+                sheets_out.append({
+                    "sheet_id": sid,
+                    "sheet_num": snum,
+                    "title": f"Sheet {snum:02d}",
+                    "status": "waiting_list",
+                    "progress_percent": 0,
+                    "total_units": len(packed_units),
+                    "packed_units": packed_units,
+                    "operations": ops_out,
+                })
+
+        # Fallback if orders had synthetic/empty Gerbers
+        if not sheets_out:
+            sheets_out, total_holes, total_path_len, total_ops = JobPanelizerService._fallback_pack(
+                job_id, orders, gcode_dir, guides_dir
+            )
+
+        final_cost = QuotationService.calculate_final_machining_cost(
+            toolpath_length_mm=max(total_path_len, 450.0),
+            holes_count=max(total_holes, 12),
+            tool_changes_count=max(total_ops, 6),
+            material_cost_lkr=float(raw_a4_material_cost) * len(sheets_out),
+            machine_hourly_rate=machine_hourly_rate,
+            currency_code=currency_code,
+            tool_change_fee=tool_change_fee,
+            hole_wear_fee=hole_wear_fee,
+        )
+
+        # Build order traceability summaries
+        updated_orders: List[Dict[str, Any]] = []
+        for ord_doc in orders:
+            oid = ord_doc["_id"]
+            assigned_sheets = []
+            unit_ids = []
+            for sh in sheets_out:
+                sh_units = [u["unit_id"] for u in sh["packed_units"] if u.get("order_id") == oid]
+                if sh_units:
+                    assigned_sheets.append(sh["sheet_id"])
+                    unit_ids.extend(sh_units)
+            updated_orders.append({
+                "order_id": oid,
+                "assigned_job_id": job_id,
+                "assigned_sheets": assigned_sheets,
+                "unit_ids": unit_ids,
+            })
+
+        total_units = sum(sh["total_units"] for sh in sheets_out)
+        job_doc: Dict[str, Any] = {
+            "_id": job_id,
+            "job_id": job_id,
+            "title": f"Production Job {job_id}",
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+            "status": "waiting_list",
+            "progress_percent": 0,
+            "total_units": total_units,
+            "sheets_count": len(sheets_out),
+            "order_ids": order_ids,
+            "sheets": sheets_out,
+            "final_costing": final_cost,
+            "gcode_zip_url": f"/bucket/download/gcode/{job_id}",
+            "dashboard_url": f"/bucket/job/{job_id}/guides/index.html",
+            "pipeline_exit_code": proc.returncode,
+        }
+        return job_doc, updated_orders
+
+    @staticmethod
+    def _fallback_pack(
+        job_id: str,
+        orders: List[Dict[str, Any]],
+        gcode_dir: str,
+        guides_dir: str,
+    ) -> Tuple[List[Dict[str, Any]], int, float, int]:
+        """Fallback packer & placeholder G-code/UI if an order lacks valid Gerber edges."""
+        os.makedirs(gcode_dir, exist_ok=True)
+        os.makedirs(guides_dir, exist_ok=True)
+
+        sheets: List[Dict[str, Any]] = []
+        curr_units: List[Dict[str, Any]] = []
+        cx, cy, row_h = 18.0, 8.5, 0.0
+        sheet_w, sheet_h, y_split = 206.0, 300.0, 165.0
+        total_holes = 0
+        total_len = 0.0
+
+        def _flush_sheet(snum: int, units: List[Dict[str, Any]]):
+            sid = f"S{snum:02d}"
+            ops = []
+            for idx, (sc, st) in enumerate([
+                ("Step1", "Peck Drilling Holes"),
+                ("Step3A", "Top Copper Isolation"),
+                ("Step4A", "Bottom Copper Isolation"),
+                ("Step7A", "Perimeter Cutout"),
+            ], 1):
+                gf = f"Sheet{snum:02d}_{sc}.gcode"
+                with open(os.path.join(gcode_dir, gf), "w", encoding="utf-8") as f:
+                    f.write(f"; {job_id} {sid} {st}\nG21\nG90\nG0 Z5.0\nM30\n")
+                ops.append({
+                    "op_id": f"{sid}-OP{idx:02d}",
+                    "seq": idx,
+                    "step_code": sc,
+                    "step_title": st,
+                    "work_type": st,
+                    "tool_name": "CNC Tool",
+                    "gcode_file": gf,
+                    "svg_file": None,
+                    "bed_half": "front",
+                    "completed": False,
+                })
+            sheets.append({
+                "sheet_id": sid,
+                "sheet_num": snum,
+                "title": f"Sheet {snum:02d}",
+                "status": "waiting_list",
+                "progress_percent": 0,
+                "total_units": len(units),
+                "packed_units": units,
+                "operations": ops,
+            })
+
+        snum = 1
+        for ord_doc in orders:
+            oid = ord_doc["_id"]
+            pcb_id = ord_doc.get("pcb_info", {}).get("pcb_id", oid)
+            dims = ord_doc.get("physical_specs", {}).get("dimensions_mm", {"width": 50.0, "height": 50.0})
+            jw, jh = float(dims.get("width", 50.0)), float(dims.get("height", 50.0))
+            qty = int(ord_doc.get("pcb_info", {}).get("batch", {}).get("quantity", 1))
+            total_holes += int((ord_doc.get("dfm") or {}).get("metrics", {}).get("total_holes", 10)) * qty
+
+            for i in range(qty):
+                if cx + jw > sheet_w - 5.0:
+                    cx = 18.0
+                    cy += row_h + 2.5
+                    row_h = 0.0
+                if cy + jh > sheet_h - 8.0 and curr_units:
+                    _flush_sheet(snum, curr_units)
+                    snum += 1
+                    curr_units = []
+                    cx, cy, row_h = 18.0, 8.5, 0.0
+
+                curr_units.append({
+                    "unit_id": f"{pcb_id}-{i + 1:03d}",
+                    "order_id": oid,
+                    "pcb_id": pcb_id,
+                    "project_name": ord_doc.get("project_name", pcb_id),
+                    "x_mm": round(cx, 2),
+                    "y_mm": round(cy, 2),
+                    "width_mm": jw,
+                    "height_mm": jh,
+                    "half": "front" if (cy + jh) <= y_split else "back",
+                    "unit_status": "waiting_list",
+                })
+                cx += jw + 2.5
+                row_h = max(row_h, jh)
+                total_len += 2.0 * (jw + jh) * 4.0
+
+        if curr_units:
+            _flush_sheet(snum, curr_units)
+
+        fallback_html = f"""<!DOCTYPE html><html><body style="font-family:sans-serif;background:#0f172a;color:#e2e8f0;padding:24px;">
+<h2>Job {job_id} G-Code Dispatch (Fallback Mode)</h2>
+<p>Generated {len(sheets)} sheet(s) in bucket.</p>
+<div style="display:flex; gap:8px; margin-bottom:12px;">
+  <button type="button" id="btn-dispatch-tick-all" onclick="setAllDispatchDone(true)" style="padding:6px 12px; background:#059669; color:#fff; border:none; border-radius:6px; cursor:pointer;">Tick All</button>
+  <button type="button" id="btn-dispatch-untick-all" onclick="setAllDispatchDone(false)" style="padding:6px 12px; background:#334155; color:#fff; border:none; border-radius:6px; cursor:pointer;">Untick All</button>
+</div>
+<div id="ops"></div>
+<script>
+const sheets = {json.dumps(sheets)};
+const host = document.getElementById('ops');
+sheets.forEach(sh => {{
+  const h = document.createElement('h3'); h.textContent = sh.title; host.appendChild(h);
+  sh.operations.forEach(op => {{
+    const lbl = document.createElement('label'); lbl.style.display='block'; lbl.style.margin='6px 0';
+    const cb = document.createElement('input'); cb.type='checkbox'; cb.checked = !!op.completed; cb.setAttribute('data-gcode-file', op.gcode_file);
+    cb.onchange = async () => {{
+      await fetch('/api/jobs/toggle_op', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{job_id:'{job_id}', gcode_file:op.gcode_file, completed:cb.checked}})}});
+      if (window.parent && window.parent !== window) window.parent.postMessage({{type:'job_progress_updated', job_id:'{job_id}'}}, '*');
+    }};
+    lbl.appendChild(cb); lbl.appendChild(document.createTextNode(' ' + op.step_title + ' (' + op.gcode_file + ')'));
+    host.appendChild(lbl);
+  }});
+}});
+async function setAllDispatchDone(checked) {{
+  const files = [];
+  document.querySelectorAll('#ops input[type="checkbox"][data-gcode-file]').forEach(cb => {{
+    cb.checked = !!checked;
+    files.push(cb.getAttribute('data-gcode-file'));
+  }});
+  if (!files.length) return;
+  await fetch('/api/jobs/toggle_op', {{method:'POST', headers:{{'Content-Type':'application/json'}}, body:JSON.stringify({{job_id:'{job_id}', gcode_files:files, completed:!!checked}})}});
+  if (window.parent && window.parent !== window) window.parent.postMessage({{type:'job_progress_updated', job_id:'{job_id}'}}, '*');
+}}
+</script></body></html>"""
+        with open(os.path.join(guides_dir, "index.html"), "w", encoding="utf-8") as hf:
+            hf.write(fallback_html)
+
+        return sheets, total_holes, total_len, sum(len(s["operations"]) for s in sheets)
