@@ -1,0 +1,31 @@
+services:
+  kiblocks-pcbfab:
+    image: kiblocks-pcbfab:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: kiblocks_pcbfab
+    ports:
+      - "9750:9750"  # KiBlocks PCBFab Web Studio
+      - "8090:8090"  # Standalone Config Studio (if started)
+      - "8088:8088"  # Standalone CNC Dashboard (if started)
+    volumes:
+      - kiblocks_storage:/app/storage
+      # Optional: mount host configs to customize CAM/tool behavior without rebuilding:
+      # - ./tool_config.json:/app/tool_config.json
+      # - ./manufacture_config.json:/app/manufacture_config.json
+      # - ./pcb_holders.json:/app/pcb_holders.json
+      # - ./quotation_config.json:/app/quotation_config.json
+      # - ./ui_config.json:/app/ui_config.json
+    # Uncomment for USB serial CNC controller passthrough (GRBL / FluidNC):
+    # devices:
+    #   - /dev/ttyUSB0:/dev/ttyUSB0
+    environment:
+      - PORT=9750
+      - HOST=0.0.0.0
+      - PYTHONDONTWRITEBYTECODE=1
+    restart: unless-stopped
+
+volumes:
+  kiblocks_storage:
+
