@@ -41,8 +41,8 @@ import glob
 import json
 import argparse
 import shapely
-from shapely.geometry import Point, LineString, Polygon, MultiPolygon, box
-from shapely.ops import unary_union
+from shapely.geometry import Point, LineString, MultiLineString, Polygon, MultiPolygon, box
+from shapely.ops import unary_union, polygonize
 import shapely.affinity
 
 
@@ -104,6 +104,10 @@ def load_tool_config(config_path=None, input_path=None, default_name="tool_confi
         if "spindle_speed" in iso: params["spindle_speed"] = int(iso["spindle_speed"])
         if "passes" in iso: params["passes"] = int(iso["passes"])
         if "stepover" in iso: params["stepover"] = float(iso["stepover"])
+        if "clear_copper" in iso: params["clear_copper"] = bool(iso["clear_copper"])
+        if "clear_tool_dia" in iso: params["clear_tool_dia"] = float(iso["clear_tool_dia"])
+        if "clear_stepover" in iso: params["clear_stepover"] = float(iso["clear_stepover"])
+        if "clear_feed_rate" in iso: params["clear_feed_rate"] = float(iso["clear_feed_rate"])
         if "safe_z" in iso: params["safe_z"] = float(iso["safe_z"])
         if "engrave_edge" in iso: params["no_engrave_edge"] = not bool(iso["engrave_edge"])
 
@@ -168,6 +172,29 @@ def clean_geometry(geom):
         else:
             geom = geom.buffer(0)
     return geom if (geom and not geom.is_empty) else None
+
+
+def build_board_polygon(edge_paths=None, fallback_bounds=None):
+    """Reconstruct closed PCB outline polygon(s) from Edge_Cuts centerline paths."""
+    if edge_paths:
+        lines = [LineString(p) for p in edge_paths if p and len(p) >= 2]
+        if lines:
+            try:
+                polys = [
+                    Polygon(p.exterior) for p in polygonize(unary_union(lines))
+                    if p.is_valid and p.area > 1.0
+                ]
+                if polys:
+                    merged = clean_geometry(unary_union(polys))
+                    if merged and not merged.is_empty:
+                        return merged
+            except Exception:
+                pass
+    if fallback_bounds and len(fallback_bounds) == 4:
+        minx, miny, maxx, maxy = fallback_bounds
+        if maxx > minx and maxy > miny:
+            return box(minx, miny, maxx, maxy)
+    return None
 
 
 def eval_macro_expr(expr, params):
@@ -387,7 +414,7 @@ class GerberParser:
                 continue
 
             cmd = norm.strip()
-            if not cmd:
+            if not cmd or cmd.upper().startswith("G04"):
                 continue
 
             g_matches = re_g.findall(cmd)
@@ -518,7 +545,11 @@ class GerberParser:
 
         self.copper = copper_geom
 
-        # Record bounds: prefer centerline path coordinates, fallback to copper bounds
+        # Record bounds: prefer centerline path + arc coordinates, fallback to copper bounds
+        for stroke in self.raw_paths:
+            for px, py in stroke:
+                all_coords_x.append(px)
+                all_coords_y.append(py)
         if all_coords_x and all_coords_y:
             self.raw_bounds = (min(all_coords_x), min(all_coords_y), max(all_coords_x), max(all_coords_y))
         elif self.copper and not self.copper.is_empty:
@@ -696,22 +727,43 @@ def transform_shapely_geometry(geom, master_bounds, margin=0.0, mirror_x=False):
 # -----------------------------------------------------------------------------
 
 class ToolpathGenerator:
+    """Generates copper isolation, full non-copper clearing (hybrid or single-tool), and pocket clearing paths."""
+
     def __init__(self, copper_geom, master_bounds=None, tool_dia=0.2, passes=1,
-                 stepover=0.7, mirror_x=False, zero_origin=True, margin=0.0,
-                 edge_engrave_paths=None):
+                 stepover=0.55, mirror_x=False, zero_origin=True, margin=0.0,
+                 edge_engrave_paths=None, clear_copper=True, clear_tool_dia=1.0,
+                 clear_stepover=0.55, board_boundary_geom=None, inside_only=False):
         self.copper = copper_geom
         self.master_bounds = master_bounds or copper_geom.bounds
-        self.tool_dia = tool_dia
-        self.tool_rad = tool_dia / 2.0
-        self.passes = max(1, passes)
-        self.stepover = stepover
+        self.tool_dia = float(tool_dia)
+        self.tool_rad = self.tool_dia / 2.0
+        self.passes = max(1, int(passes))
+        self.stepover = float(stepover)
         self.mirror_x = mirror_x
         self.zero_origin = zero_origin
-        self.margin = margin
+        self.margin = float(margin)
         self.edge_engrave_paths = edge_engrave_paths or []
+        self.clear_copper = bool(clear_copper)
+        self.clear_tool_dia = float(clear_tool_dia) if clear_tool_dia is not None else 0.0
+        self.clear_stepover = float(clear_stepover) if clear_stepover is not None else 0.55
+        self.board_boundary_geom = board_boundary_geom
+        self.inside_only = bool(inside_only)
         self.transformed_copper = None
         self.transformed_edge_paths = []
         self.bounds = None
+
+    def _transform_geom(self, geom):
+        """Transform a Shapely geometry into normalized output coordinates matching self.bounds."""
+        if geom is None or geom.is_empty:
+            return None
+        minx, miny, maxx, maxy = self.master_bounds
+        if self.zero_origin:
+            return clean_geometry(transform_shapely_geometry(geom, self.master_bounds, self.margin, self.mirror_x))
+        if self.mirror_x:
+            geom = shapely.affinity.affine_transform(
+                geom, [-1.0, 0.0, 0.0, 1.0, maxx + minx, 0.0]
+            )
+        return clean_geometry(geom)
 
     def _extract_rings(self, geom):
         rings = []
@@ -731,56 +783,189 @@ class ToolpathGenerator:
                 rings.extend(self._extract_rings(item))
         return rings
 
+    def _pocket_rings(self, domain, tool_dia, stepover):
+        """Fill `domain` (tool-center safe region) with inward concentric offset rings."""
+        cur = clean_geometry(domain)
+        if cur is None or cur.is_empty:
+            return []
+        rings = self._extract_rings(cur)
+        eff_stepover = max(0.2, min(float(stepover), 0.55))
+        step = float(tool_dia) * eff_stepover
+        if step <= 1e-6:
+            return rings
+        b = cur.bounds
+        max_span = (max(b[2] - b[0], b[3] - b[1]) + tool_dia) if (b and len(b) == 4) else 500.0
+        d = step
+        while d <= max_span:
+            nxt = clean_geometry(domain.buffer(-d))
+            if nxt is None or nxt.is_empty:
+                break
+            rings.extend(self._extract_rings(nxt))
+            d += step
+        return rings
+
+    def _prepare_transformed_state(self):
+        """Transform copper geometry, bounds, board boundary, and edge paths once."""
+        minx, miny, maxx, maxy = self.master_bounds
+        geom = self._transform_geom(self.copper)
+        if self.zero_origin:
+            self.bounds = (self.margin, self.margin, self.margin + (maxx - minx), self.margin + (maxy - miny))
+        else:
+            self.bounds = geom.bounds if geom else self.master_bounds
+
+        self.transformed_copper = geom
+        self.transformed_edge_paths = [
+            transform_pts_list(ep, self.master_bounds, self.margin, self.mirror_x)
+            for ep in self.edge_engrave_paths
+        ]
+        board_poly = self._transform_geom(self.board_boundary_geom)
+        if (board_poly is None or board_poly.is_empty) and self.bounds and len(self.bounds) == 4:
+            bx0, by0, bx1, by1 = self.bounds
+            if bx1 > bx0 and by1 > by0:
+                board_poly = box(bx0, by0, bx1, by1)
+        return geom, board_poly
+
+    def _compute_clearing_rings(self, geom, board_poly, use_bulk=True):
+        """Compute raw (bulk_rings, fine_rings) clearing all non-copper or mask pockets."""
+        if self.inside_only:
+            # Pocket clear strictly inside pad/mask polygons; fall back to smaller inward inset for tiny pads
+            safe_domain = clean_geometry(geom.buffer(-self.tool_rad * 0.98))
+            fine_rings = self._pocket_rings(safe_domain, self.tool_dia, self.stepover)
+            geom_polys = list(geom.geoms) if hasattr(geom, "geoms") else [geom]
+            for gp in geom_polys:
+                if gp.geom_type != "Polygon" or gp.is_empty or gp.area < 0.01:
+                    continue
+                if clean_geometry(gp.buffer(-self.tool_rad * 0.98)):
+                    continue
+                for frac in (0.65, 0.35, 0.15):
+                    eroded = clean_geometry(gp.buffer(-self.tool_rad * frac))
+                    if eroded and not eroded.is_empty:
+                        fine_rings.extend(self._extract_rings(eroded))
+                        break
+            return [], fine_rings
+
+        bulk_rings = []
+        bulk_swept = None
+        if use_bulk and self.clear_tool_dia > self.tool_dia + 1e-6:
+            big_r = self.clear_tool_dia / 2.0
+            bulk_safe = clean_geometry(
+                board_poly.buffer(-big_r * 0.99).difference(geom.buffer(big_r * 0.99))
+            )
+            if bulk_safe and not bulk_safe.is_empty:
+                bulk_rings = self._pocket_rings(bulk_safe, self.clear_tool_dia, self.clear_stepover)
+                valid_bulk = [r for r in bulk_rings if len(r) >= 2]
+                if valid_bulk:
+                    bulk_swept = clean_geometry(MultiLineString(valid_bulk).buffer(big_r * 0.99))
+
+        vbit_safe = clean_geometry(
+            board_poly.buffer(-self.tool_rad * 0.98).difference(geom.buffer(self.tool_rad * 0.98))
+        )
+        if not vbit_safe or vbit_safe.is_empty:
+            # Extremely narrow board where traces touch edge; fallback to direct trace perimeter isolation
+            fine_rings = self._extract_rings(clean_geometry(geom.buffer(self.tool_rad)))
+            return bulk_rings, fine_rings
+
+        if bulk_swept and not bulk_swept.is_empty:
+            bulk_core = clean_geometry(bulk_swept.buffer(-self.tool_rad * 0.45))
+            pocket_zone = clean_geometry(vbit_safe.difference(bulk_core)) if bulk_core else vbit_safe
+        else:
+            pocket_zone = vbit_safe
+
+        fine_rings = self._pocket_rings(pocket_zone, self.tool_dia, self.stepover)
+        return bulk_rings, fine_rings
+
     def generate(self):
-        """Generate isolation milling loops and edge engrave paths."""
+        """Generate single-tool isolation/clearing loops and edge engrave paths."""
         if self.copper is None or self.copper.is_empty:
             return [], [], 0.0
 
-        minx, miny, maxx, maxy = self.master_bounds
-        if self.zero_origin:
-            geom = transform_shapely_geometry(self.copper, self.master_bounds, self.margin, self.mirror_x)
-            self.bounds = (self.margin, self.margin, self.margin + (maxx - minx), self.margin + (maxy - miny))
+        geom, board_poly = self._prepare_transformed_state()
+        if geom is None or geom.is_empty:
+            return [], self.transformed_edge_paths, 0.0
+
+        if self.clear_copper and (board_poly is not None or self.inside_only):
+            _, raw_rings = self._compute_clearing_rings(geom, board_poly, use_bulk=False)
         else:
-            geom = self.copper
-            if self.mirror_x:
-                geom = shapely.affinity.affine_transform(
-                    geom, [-1.0, 0.0, 0.0, 1.0, maxx + minx, 0.0]
-                )
-            self.bounds = geom.bounds
-
-        # Persist transformed copper geometry for SVG preview
-        self.transformed_copper = geom
-
-        # Multi-pass isolation
-        raw_rings = []
-        for pass_idx in range(self.passes):
-            offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
-            iso_geom = geom.buffer(offset)
-            iso_geom = clean_geometry(iso_geom)
-            if iso_geom:
-                raw_rings.extend(self._extract_rings(iso_geom))
-
-        # Transform edge engrave paths
-        for ep in self.edge_engrave_paths:
-            t_ep = transform_pts_list(ep, self.master_bounds, self.margin, self.mirror_x)
-            self.transformed_edge_paths.append(t_ep)
+            raw_rings = []
+            for pass_idx in range(self.passes):
+                offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
+                iso_geom = clean_geometry(geom.buffer(offset))
+                if iso_geom:
+                    raw_rings.extend(self._extract_rings(iso_geom))
 
         optimized_loops, total_rapid = self._optimize_paths(raw_rings)
         return optimized_loops, self.transformed_edge_paths, total_rapid
 
+    def generate_clearing(self):
+        """Generate hybrid bulk-endmill + fine-V-bit copper clearing paths."""
+        empty_res = {
+            "bulk_loops": [],
+            "bulk_rapid": 0.0,
+            "fine_loops": [],
+            "fine_rapid": 0.0,
+            "edge_paths": [],
+        }
+        if self.copper is None or self.copper.is_empty:
+            return empty_res
+
+        geom, board_poly = self._prepare_transformed_state()
+        if geom is None or geom.is_empty:
+            empty_res["edge_paths"] = self.transformed_edge_paths
+            return empty_res
+
+        if self.clear_copper and (board_poly is not None or self.inside_only):
+            raw_bulk, raw_fine = self._compute_clearing_rings(geom, board_poly, use_bulk=True)
+        else:
+            raw_bulk = []
+            raw_fine = []
+            for pass_idx in range(self.passes):
+                offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
+                iso_geom = clean_geometry(geom.buffer(offset))
+                if iso_geom:
+                    raw_fine.extend(self._extract_rings(iso_geom))
+
+        bulk_loops, bulk_rapid = self._optimize_paths(raw_bulk)
+        fine_loops, fine_rapid = self._optimize_paths(raw_fine)
+        return {
+            "bulk_loops": bulk_loops,
+            "bulk_rapid": bulk_rapid,
+            "fine_loops": fine_loops,
+            "fine_rapid": fine_rapid,
+            "edge_paths": self.transformed_edge_paths,
+        }
+
     def _optimize_paths(self, rings, start_pos=(0.0, 0.0)):
-        unvisited = [r for r in rings if len(r) >= 3]
+        """Nearest-neighbor ring ordering with bounding-box pruning for large clearing sets."""
+        items = []
+        for r in rings:
+            if len(r) < 3:
+                continue
+            pts = r[:-1] if r[0] == r[-1] else r
+            if len(pts) < 2:
+                continue
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            items.append((pts, min(xs), min(ys), max(xs), max(ys)))
+
         ordered = []
         cur_x, cur_y = start_pos
         total_rapid = 0.0
+        alive = [True] * len(items)
+        remaining = len(items)
 
-        while unvisited:
+        while remaining > 0:
             best_idx = -1
             best_dist_sq = float("inf")
-            best_rot_ring = None
+            best_v_idx = 0
 
-            for i, ring in enumerate(unvisited):
-                pts = ring[:-1] if ring[0] == ring[-1] else ring
+            for i in range(len(items)):
+                if not alive[i]:
+                    continue
+                pts, rminx, rminy, rmaxx, rmaxy = items[i]
+                dx = rminx - cur_x if cur_x < rminx else (cur_x - rmaxx if cur_x > rmaxx else 0.0)
+                dy = rminy - cur_y if cur_y < rminy else (cur_y - rmaxy if cur_y > rmaxy else 0.0)
+                if dx * dx + dy * dy >= best_dist_sq:
+                    continue
                 step = max(1, len(pts) // 30)
                 for v_idx in range(0, len(pts), step):
                     vx, vy = pts[v_idx]
@@ -788,12 +973,17 @@ class ToolpathGenerator:
                     if d_sq < best_dist_sq:
                         best_dist_sq = d_sq
                         best_idx = i
-                        best_rot_ring = pts[v_idx:] + pts[:v_idx] + [pts[v_idx]]
+                        best_v_idx = v_idx
 
+            if best_idx < 0:
+                break
+            pts = items[best_idx][0]
+            rot_ring = pts[best_v_idx:] + pts[:best_v_idx] + [pts[best_v_idx]]
             total_rapid += math.sqrt(best_dist_sq)
-            ordered.append(best_rot_ring)
-            cur_x, cur_y = best_rot_ring[-1]
-            unvisited.pop(best_idx)
+            ordered.append(rot_ring)
+            cur_x, cur_y = rot_ring[-1]
+            alive[best_idx] = False
+            remaining -= 1
 
         return ordered, total_rapid
 
@@ -1451,7 +1641,8 @@ class CutoutGcodeWriter:
 
 def export_svg_preview(svg_path, master_bounds, margin=0.0, title="",
                        copper_geom=None, milling_loops=None, edge_loops=None,
-                       holes=None, slots=None, mirrored=False):
+                       holes=None, slots=None, mirrored=False,
+                       clearing_loops=None, clearing_tool_dia=1.0):
     """Generate high-contrast visual SVG diagram for every G-code file."""
     minx, miny, maxx, maxy = master_bounds
     width = maxx - minx
@@ -1494,6 +1685,15 @@ def export_svg_preview(svg_path, master_bounds, margin=0.0, title="",
             for p in copper_geom.geoms:
                 d_str = poly_to_svg_path(p)
                 svg.append(f'  <path d="{d_str}" fill="#d97706" fill-rule="evenodd" opacity="0.88" />')
+
+    # Bulk Copper Clearing Toolpaths
+    if clearing_loops:
+        for loop in clearing_loops:
+            if len(loop) < 2:
+                continue
+            d = "M " + " L ".join(f"{x:.3f},{-y:.3f}" for x, y in loop)
+            svg.append(f'  <path d="{d}" fill="none" stroke="#c084fc" stroke-width="{clearing_tool_dia:.2f}" stroke-linecap="round" stroke-linejoin="round" opacity="0.28" />')
+            svg.append(f'  <path d="{d}" fill="none" stroke="#e879f9" stroke-width="0.22" opacity="0.75" />')
 
     # Isolation Toolpaths
     if milling_loops:
@@ -1573,6 +1773,112 @@ def detect_layer_type(filename):
     if ext == ".gbr":
         return "gerber_generic"
     return "other"
+
+
+def _generate_copper_outputs(
+    copper_geom, master_bounds, mirror_x, zero_origin, margin, board_boundary_geom,
+    engrave_loops, svg_edge_loops, out_gcode, out_svg, source_filename,
+    title, side_label, args
+):
+    """Run hybrid or single-tool clearing and emit G-code + SVG outputs for one copper layer."""
+    clear_copper = not getattr(args, "no_clear_copper", False)
+    clear_tool_dia = float(getattr(args, "clear_tool_dia", 1.0))
+    clear_stepover = float(getattr(args, "clear_stepover", 0.55))
+    clear_feed_rate = float(getattr(args, "clear_feed_rate", 450.0))
+
+    tg = ToolpathGenerator(
+        copper_geom=copper_geom,
+        master_bounds=master_bounds,
+        tool_dia=args.tool_dia,
+        passes=args.passes,
+        stepover=args.stepover,
+        mirror_x=mirror_x,
+        zero_origin=zero_origin,
+        margin=margin,
+        clear_copper=clear_copper,
+        clear_tool_dia=clear_tool_dia,
+        clear_stepover=clear_stepover,
+        board_boundary_geom=board_boundary_geom,
+    )
+    res = tg.generate_clearing()
+    fine_loops = res["fine_loops"]
+    bulk_loops = res["bulk_loops"]
+
+    gw = GcodeWriter(
+        output_path=out_gcode,
+        loops=fine_loops,
+        total_rapid_dist=res["fine_rapid"],
+        bounds=tg.bounds,
+        tool_dia=args.tool_dia,
+        cut_depth=args.cut_depth,
+        safe_z=args.safe_z,
+        feed_rate=args.feed_rate,
+        plunge_rate=args.plunge_rate,
+        spindle_speed=args.spindle_speed,
+        source_filename=source_filename,
+        mirrored=mirror_x,
+        zeroed=zero_origin,
+        edge_engrave_loops=engrave_loops,
+    )
+    stats = gw.write()
+
+    export_svg_preview(
+        svg_path=out_svg,
+        master_bounds=tg.master_bounds,
+        margin=margin,
+        title=title,
+        copper_geom=tg.transformed_copper,
+        milling_loops=fine_loops,
+        edge_loops=svg_edge_loops,
+        mirrored=mirror_x,
+        clearing_loops=bulk_loops,
+        clearing_tool_dia=clear_tool_dia,
+    )
+
+    op_prefix = "Clearing + Iso" if clear_copper else "Isolation"
+    op_desc = f"{op_prefix} + Edge ({side_label})" if engrave_loops else f"{op_prefix} ({side_label})"
+    emitted = [(os.path.basename(out_gcode), op_desc, stats["contours"], stats["cut_dist_mm"], stats["est_time_min"])]
+
+    if bulk_loops:
+        stem, ext = os.path.splitext(out_gcode)
+        bulk_gcode = f"{stem}_clear_{clear_tool_dia:.1f}mm{ext or '.gcode'}"
+        bulk_svg = f"{stem}_clear_{clear_tool_dia:.1f}mm.svg"
+        gw_bulk = GcodeWriter(
+            output_path=bulk_gcode,
+            loops=bulk_loops,
+            total_rapid_dist=res["bulk_rapid"],
+            bounds=tg.bounds,
+            tool_dia=clear_tool_dia,
+            cut_depth=args.cut_depth,
+            safe_z=args.safe_z,
+            feed_rate=clear_feed_rate,
+            plunge_rate=args.plunge_rate,
+            spindle_speed=args.spindle_speed,
+            source_filename=f"{source_filename} (Bulk Clear {clear_tool_dia:.1f}mm)",
+            mirrored=mirror_x,
+            zeroed=zero_origin,
+            edge_engrave_loops=None,
+        )
+        bstats = gw_bulk.write()
+        export_svg_preview(
+            svg_path=bulk_svg,
+            master_bounds=tg.master_bounds,
+            margin=margin,
+            title=f"{os.path.basename(stem)} (Bulk Clear {clear_tool_dia:.1f}mm - {side_label})",
+            copper_geom=tg.transformed_copper,
+            clearing_loops=bulk_loops,
+            clearing_tool_dia=clear_tool_dia,
+            edge_loops=svg_edge_loops,
+            mirrored=mirror_x,
+        )
+        emitted.append((
+            os.path.basename(bulk_gcode),
+            f"Bulk Clear {clear_tool_dia:.1f}mm ({side_label})",
+            bstats["contours"],
+            bstats["cut_dist_mm"],
+            bstats["est_time_min"],
+        ))
+    return emitted
 
 
 def process_folder(input_folder, output_folder, args):
@@ -1667,6 +1973,7 @@ def process_folder(input_folder, output_folder, args):
         minx, miny, maxx, maxy = master_bounds
         edge_cut_raw_paths = [[(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy), (minx, miny)]]
 
+    board_poly_raw = build_board_polygon(edge_cut_raw_paths, fallback_bounds=master_bounds)
     top_edge_loops = [transform_pts_list(ep, master_bounds, args.margin, mirror_x=False) for ep in edge_cut_raw_paths]
     bot_edge_loops = [transform_pts_list(ep, master_bounds, args.margin, mirror_x=True) for ep in edge_cut_raw_paths]
 
@@ -1679,53 +1986,24 @@ def process_folder(input_folder, output_folder, args):
         out_svg = os.path.join(output_folder, f"{bname}.svg")
         print(f"\n[Layer] Bottom Copper: {os.path.basename(bf)}")
 
-        gp = GerberParser(bf)
-        copper = gp.parse()
+        copper = GerberParser(bf).parse()
         engrave_loops = bot_edge_loops if not args.no_engrave_edge else []
-
-        tg = ToolpathGenerator(
+        results.extend(_generate_copper_outputs(
             copper_geom=copper,
             master_bounds=master_bounds,
-            tool_dia=args.tool_dia,
-            passes=args.passes,
-            stepover=args.stepover,
             mirror_x=True,
             zero_origin=True,
-            margin=args.margin
-        )
-        loops, _, rapid = tg.generate()
-
-        gw = GcodeWriter(
-            output_path=out_gcode,
-            loops=loops,
-            total_rapid_dist=rapid,
-            bounds=tg.bounds,
-            tool_dia=args.tool_dia,
-            cut_depth=args.cut_depth,
-            safe_z=args.safe_z,
-            feed_rate=args.feed_rate,
-            plunge_rate=args.plunge_rate,
-            spindle_speed=args.spindle_speed,
-            source_filename=os.path.basename(bf),
-            mirrored=True,
-            zeroed=True,
-            edge_engrave_loops=engrave_loops
-        )
-        stats = gw.write()
-
-        export_svg_preview(
-            svg_path=out_svg,
-            master_bounds=master_bounds,
             margin=args.margin,
+            board_boundary_geom=board_poly_raw,
+            engrave_loops=engrave_loops,
+            svg_edge_loops=bot_edge_loops,
+            out_gcode=out_gcode,
+            out_svg=out_svg,
+            source_filename=os.path.basename(bf),
             title=f"{bname} (Bottom Copper - Mirrored)",
-            copper_geom=tg.transformed_copper,
-            milling_loops=loops,
-            edge_loops=bot_edge_loops,
-            mirrored=True
-        )
-
-        op_desc = "Isolation + Edge Engrave (Bottom)" if engrave_loops else "Isolation (Bottom)"
-        results.append((f"{bname}.gcode", op_desc, stats["contours"], stats["cut_dist_mm"], stats["est_time_min"]))
+            side_label="Bottom",
+            args=args,
+        ))
 
     # 3. Process Top Copper (Front Copper - Unmirrored)
     for tf in categorized["top_copper"]:
@@ -1734,53 +2012,24 @@ def process_folder(input_folder, output_folder, args):
         out_svg = os.path.join(output_folder, f"{bname}.svg")
         print(f"\n[Layer] Top Copper: {os.path.basename(tf)}")
 
-        gp = GerberParser(tf)
-        copper = gp.parse()
+        copper = GerberParser(tf).parse()
         engrave_loops = top_edge_loops if not args.no_engrave_edge else []
-
-        tg = ToolpathGenerator(
+        results.extend(_generate_copper_outputs(
             copper_geom=copper,
             master_bounds=master_bounds,
-            tool_dia=args.tool_dia,
-            passes=args.passes,
-            stepover=args.stepover,
             mirror_x=False,
             zero_origin=True,
-            margin=args.margin
-        )
-        loops, _, rapid = tg.generate()
-
-        gw = GcodeWriter(
-            output_path=out_gcode,
-            loops=loops,
-            total_rapid_dist=rapid,
-            bounds=tg.bounds,
-            tool_dia=args.tool_dia,
-            cut_depth=args.cut_depth,
-            safe_z=args.safe_z,
-            feed_rate=args.feed_rate,
-            plunge_rate=args.plunge_rate,
-            spindle_speed=args.spindle_speed,
-            source_filename=os.path.basename(tf),
-            mirrored=False,
-            zeroed=True,
-            edge_engrave_loops=engrave_loops
-        )
-        stats = gw.write()
-
-        export_svg_preview(
-            svg_path=out_svg,
-            master_bounds=master_bounds,
             margin=args.margin,
+            board_boundary_geom=board_poly_raw,
+            engrave_loops=engrave_loops,
+            svg_edge_loops=top_edge_loops,
+            out_gcode=out_gcode,
+            out_svg=out_svg,
+            source_filename=os.path.basename(tf),
             title=f"{bname} (Top Copper)",
-            copper_geom=tg.transformed_copper,
-            milling_loops=loops,
-            edge_loops=top_edge_loops,
-            mirrored=False
-        )
-
-        op_desc = "Isolation + Edge Engrave (Top)" if engrave_loops else "Isolation (Top)"
-        results.append((f"{bname}.gcode", op_desc, stats["contours"], stats["cut_dist_mm"], stats["est_time_min"]))
+            side_label="Top",
+            args=args,
+        ))
 
     # 4. Process Drill Files (Unified Deduplicated Programs per Bit Diameter)
 
@@ -2155,44 +2404,24 @@ def process_single_file(input_file, output_file, args):
             print("Error: No copper geometry found.", file=sys.stderr)
             sys.exit(1)
 
-        tg = ToolpathGenerator(
+        emitted = _generate_copper_outputs(
             copper_geom=copper,
-            tool_dia=args.tool_dia,
-            passes=args.passes,
-            stepover=args.stepover,
+            master_bounds=copper.bounds,
             mirror_x=mirror,
             zero_origin=(not args.preserve_origin),
-            margin=args.margin
-        )
-        loops, _, rapid = tg.generate()
-
-        gw = GcodeWriter(
-            output_path=output_file,
-            loops=loops,
-            total_rapid_dist=rapid,
-            bounds=tg.bounds,
-            tool_dia=args.tool_dia,
-            cut_depth=args.cut_depth,
-            safe_z=args.safe_z,
-            feed_rate=args.feed_rate,
-            plunge_rate=args.plunge_rate,
-            spindle_speed=args.spindle_speed,
-            source_filename=os.path.basename(input_file),
-            mirrored=mirror,
-            zeroed=(not args.preserve_origin)
-        )
-        stats = gw.write()
-
-        export_svg_preview(
-            svg_path=out_svg,
-            master_bounds=tg.master_bounds,
             margin=args.margin,
+            board_boundary_geom=None,
+            engrave_loops=[],
+            svg_edge_loops=None,
+            out_gcode=output_file,
+            out_svg=out_svg,
+            source_filename=os.path.basename(input_file),
             title=os.path.basename(input_file),
-            copper_geom=tg.transformed_copper,
-            milling_loops=loops,
-            mirrored=mirror
+            side_label="Bottom" if mirror else "Top",
+            args=args,
         )
-        print(f"G-code written : {stats['contours']} contours, {stats['cut_dist_mm']:.1f} mm cut length, est. time {stats['est_time_min']:.1f} min.")
+        for gname, op_desc, contours, cut_dist, t_est in emitted:
+            print(f"G-code written ({op_desc}): {gname} -> {contours} contours, {cut_dist:.1f} mm cut length, est. time {t_est:.1f} min.")
         print(f"SVG preview written : {out_svg}")
 
 
@@ -2236,9 +2465,18 @@ def main():
     parser.add_argument("-s", "--spindle-speed", type=int, default=cfg_params.get("spindle_speed", 10000),
                         help="Spindle speed in RPM")
     parser.add_argument("-p", "--passes", type=int, default=cfg_params.get("passes", 1),
-                        help="Number of isolation passes")
-    parser.add_argument("--stepover", type=float, default=cfg_params.get("stepover", 0.7),
-                        help="Stepover ratio for multi-pass isolation")
+                        help="Number of isolation passes (used with --no-clear-copper)")
+    parser.add_argument("--stepover", type=float, default=cfg_params.get("stepover", 0.55),
+                        help="Stepover ratio for multi-pass isolation / fine clearing")
+    parser.add_argument("--no-clear-copper", action="store_true",
+                        default=(not cfg_params.get("clear_copper", True)),
+                        help="Only route perimeter isolation loops instead of clearing all unwanted copper")
+    parser.add_argument("--clear-tool-dia", type=float, default=cfg_params.get("clear_tool_dia", 1.0),
+                        help="Flat endmill diameter in mm for bulk copper clearing (<= tool-dia for single-tool)")
+    parser.add_argument("--clear-stepover", type=float, default=cfg_params.get("clear_stepover", 0.55),
+                        help="Stepover ratio for bulk endmill copper clearing")
+    parser.add_argument("--clear-feed-rate", type=float, default=cfg_params.get("clear_feed_rate", 450.0),
+                        help="XY feed rate in mm/min for bulk endmill copper clearing")
 
     # Board Edge Engraving
     parser.add_argument("--no-engrave-edge", action="store_true", default=cfg_params.get("no_engrave_edge", False),
