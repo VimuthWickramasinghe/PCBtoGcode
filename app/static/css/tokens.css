@@ -1,0 +1,126 @@
+/* ==========================================================================
+   Three-Layer Design Token Architecture
+   1. Primitive Tokens -> 2. Semantic Tokens -> 3. Component Tokens
+   ========================================================================== */
+
+:root {
+  /* Layer 1: Primitive Scale */
+  --font-sans: "Plus Jakarta Sans", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-pill: 9999px;
+
+  /* Layer 2: Semantic Tokens (Notion Light Default - >= 4.5:1 Contrast) */
+  --bg-canvas: #ffffff;
+  --bg-sidebar: #f7f7f5;
+  --bg-surface: #ffffff;
+  --bg-elevated: #fbfbfa;
+  --bg-hover: #efefed;
+  --bg-active: #e8e8e5;
+
+  --border-hairline: #e9e9e7;
+  --border-strong: #d3d3cf;
+
+  --text-primary: #37352f;
+  --text-secondary: #5f5e59;
+  --text-muted: #787774;
+
+  --accent: #2383e2;
+  --accent-hover: #1a6fc4;
+  --accent-soft: #e8f2fc;
+  --accent-fg: #ffffff;
+
+  /* Status Semantics (Notion Pill Palette) */
+  --status-draft-bg: #f1f1ef;
+  --status-draft-fg: #55544f;
+  --status-verified-bg: #e6f4ea;
+  --status-verified-fg: #0f7b6c;
+  --status-prod-bg: #e7f3f8;
+  --status-prod-fg: #0b6e99;
+  --status-testing-bg: #f4eef8;
+  --status-testing-fg: #6940a5;
+  --status-shipping-bg: #faebdd;
+  --status-shipping-fg: #d9730d;
+  --status-done-bg: #dbeddb;
+  --status-done-fg: #1c6b48;
+  --status-cancel-bg: #fbe4e4;
+  --status-cancel-fg: #c43131;
+
+  --danger-bg: #fbe4e4;
+  --danger-fg: #b91c1c;
+  --danger-border: #f3c1c1;
+  --warn-bg: #fef3c7;
+  --warn-fg: #92400e;
+  --warn-border: #fde68a;
+  --ok-bg: #e6f4ea;
+  --ok-fg: #0f7b6c;
+  --ok-border: #bce3c5;
+
+  /* Layer 3: Component Tokens */
+  --sidebar-width: 248px;
+  --topbar-height: 52px;
+  --shadow-card: 0 1px 2px rgba(15, 15, 15, 0.05);
+  --shadow-modal: 0 12px 36px rgba(15, 15, 15, 0.16);
+  --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+}
+
+html.dark {
+  --bg-canvas: #191919;
+  --bg-sidebar: #202020;
+  --bg-surface: #252525;
+  --bg-elevated: #2c2c2c;
+  --bg-hover: #2f2f2f;
+  --bg-active: #383838;
+
+  --border-hairline: #323232;
+  --border-strong: #464646;
+
+  --text-primary: #ebebea;
+  --text-secondary: #b5b5b3;
+  --text-muted: #8c8c89;
+
+  --accent: #3b95f5;
+  --accent-hover: #5ca8f8;
+  --accent-soft: #1a2f46;
+  --accent-fg: #ffffff;
+
+  --status-draft-bg: #2e2e2d;
+  --status-draft-fg: #c7c7c4;
+  --status-verified-bg: #14382c;
+  --status-verified-fg: #6ee7b7;
+  --status-prod-bg: #143245;
+  --status-prod-fg: #7dd3fc;
+  --status-testing-bg: #2e2140;
+  --status-testing-fg: #d8b4fe;
+  --status-shipping-bg: #3b2615;
+  --status-shipping-fg: #fdba74;
+  --status-done-bg: #153b27;
+  --status-done-fg: #86efac;
+  --status-cancel-bg: #3d1c1c;
+  --status-cancel-fg: #fca5a5;
+
+  --danger-bg: #3d1c1c;
+  --danger-fg: #fca5a5;
+  --danger-border: #6b2929;
+  --warn-bg: #3b2c13;
+  --warn-fg: #fcd34d;
+  --warn-border: #684c1d;
+  --ok-bg: #14382c;
+  --ok-fg: #6ee7b7;
+  --ok-border: #205c47;
+
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-modal: 0 16px 44px rgba(0, 0, 0, 0.55);
+}
+
