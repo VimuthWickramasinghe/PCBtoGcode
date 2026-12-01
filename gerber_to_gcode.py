@@ -111,13 +111,27 @@ def load_tool_config(config_path=None, input_path=None, default_name="tool_confi
         if "safe_z" in iso: params["safe_z"] = float(iso["safe_z"])
         if "engrave_edge" in iso: params["no_engrave_edge"] = not bool(iso["engrave_edge"])
 
+    # 1b. Clearing section (optional overrides beyond isolation.clear_*)
+    clr = raw.get("clearing", {})
+    if isinstance(clr, dict):
+        if "tool_dia" in clr: params["clear_tool_dia"] = float(clr["tool_dia"])
+        if "cut_depth" in clr: params["clear_cut_depth"] = float(clr["cut_depth"])
+        if "feed_rate" in clr: params["clear_feed_rate"] = float(clr["feed_rate"])
+        if "plunge_rate" in clr: params["clear_plunge_rate"] = float(clr["plunge_rate"])
+        if "safe_z" in clr: params["clear_safe_z"] = float(clr["safe_z"])
+        if "spindle_speed" in clr: params["clear_spindle_speed"] = int(clr["spindle_speed"])
+        if "stepover" in clr: params["clear_stepover"] = float(clr["stepover"])
+
     # 2. Drilling section
     drl = raw.get("drilling", {})
     if isinstance(drl, dict):
         if "drill_depth" in drl: params["drill_depth"] = float(drl["drill_depth"])
         if "drill_feed" in drl: params["drill_feed"] = float(drl["drill_feed"])
+        if "plunge_rate" in drl: params["drill_plunge_rate"] = float(drl["plunge_rate"])
+        if "peck_step" in drl: params["drill_peck_step"] = float(drl["peck_step"])
         if "tool_change_z" in drl: params["tool_change_z"] = float(drl["tool_change_z"])
         if "spindle_speed" in drl: params["drill_spindle_speed"] = int(drl["spindle_speed"])
+        if "safe_z" in drl: params["drill_safe_z"] = float(drl["safe_z"])
         if "safe_z" in drl and "safe_z" not in params: params["safe_z"] = float(drl["safe_z"])
 
     # 3. Slot milling section
@@ -140,7 +154,18 @@ def load_tool_config(config_path=None, input_path=None, default_name="tool_confi
         if "cutout_passes" in cut: params["cutout_passes"] = int(cut["cutout_passes"])
         if "cutout_feed" in cut: params["cutout_feed"] = float(cut["cutout_feed"])
         if "plunge_rate" in cut: params["cutout_plunge_rate"] = float(cut["plunge_rate"])
+        if "safe_z" in cut: params["cutout_safe_z"] = float(cut["safe_z"])
         if "spindle_speed" in cut: params["cutout_spindle_speed"] = int(cut["spindle_speed"])
+
+    # 4b. Mask clearing section
+    msk = raw.get("mask_clear", {})
+    if isinstance(msk, dict):
+        if "tool_dia" in msk: params["mask_clear_tool_dia"] = float(msk["tool_dia"])
+        if "cut_depth" in msk: params["mask_clear_depth"] = float(msk["cut_depth"])
+        if "feed_rate" in msk: params["mask_clear_feed"] = float(msk["feed_rate"])
+        if "plunge_rate" in msk: params["mask_clear_plunge"] = float(msk["plunge_rate"])
+        if "safe_z" in msk: params["mask_clear_safe_z"] = float(msk["safe_z"])
+        if "spindle_speed" in msk: params["mask_clear_spindle_speed"] = int(msk["spindle_speed"])
 
     # 5. General section
     gen = raw.get("general", {})
@@ -149,7 +174,7 @@ def load_tool_config(config_path=None, input_path=None, default_name="tool_confi
 
     # 6. Flat overrides (if any top-level keys are provided)
     for k, v in raw.items():
-        if k not in ("isolation", "drilling", "slot_milling", "milling", "cutout", "general") and not isinstance(v, dict):
+        if k not in ("isolation", "clearing", "drilling", "slot_milling", "milling", "cutout", "mask_clear", "tool_meta", "drilling_catalog", "selection_reasons", "smart_summary", "process_plan", "general") and not isinstance(v, dict):
             params[k] = v
 
     return params, config_file
