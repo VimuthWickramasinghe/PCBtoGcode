@@ -1160,6 +1160,7 @@ html.dark .alert-red-strong {
 }
 
 .info-tip-btn:hover,
+.info-tip-btn:focus-visible,
 .info-tip-btn.active {
   border-color: var(--accent);
   color: var(--accent);
@@ -1520,4 +1521,83 @@ html.dark .alert-red-strong {
   padding: 2px 7px;
   border-radius: var(--radius-pill);
   white-space: nowrap;
+}
+
+/* Field Help Row & Floating Explainer Popover */
+.field-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.field-label-row .info-tip-btn {
+  width: 17px;
+  height: 17px;
+  cursor: help;
+  flex-shrink: 0;
+}
+
+.help-popover {
+  position: fixed;
+  z-index: 120;
+  width: 316px;
+  max-width: calc(100vw - 24px);
+  padding: 12px 13px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-modal);
+  font-size: 12.5px;
+  line-height: 1.48;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(3px);
+  transition: opacity 120ms ease, transform 120ms ease;
+}
+
+.help-popover.visible {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.help-popover-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin: 0 0 4px 0;
+}
+
+.help-popover-desc {
+  color: var(--text-secondary);
+  margin: 0;
+}
+
+.help-popover-desc code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-primary);
+}
+
+.help-popover-diagram {
+  margin-top: 9px;
+  padding: 8px;
+  border-radius: var(--radius-md);
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border-hairline);
+  display: flex;
+  justify-content: center;
+}
+
+.help-popover-diagram svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: 280px;
 }

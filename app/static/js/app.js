@@ -12,14 +12,23 @@ const App = {
     jobsCompact: false,
     orders: [],
     jobs: [],
+    machines: [],
+    tooling: null,
+    firmwares: null,
+    usbPorts: [],
+    defaultMachineId: 'MCH-0001',
     selectedOrderIds: new Set(),
     theme: { active_mode: 'light' },
     themePrefs: {},
     themeDefaults: {},
   },
+  _helpCatalog: {},
+  _helpHideTimer: null,
+  _activeHelpBtn: null,
 
   async init() {
     this.hydrateIcons();
+    this._initHelpPopover();
     await Promise.all([this.loadTheme(), this.refreshData()]);
     this.switchView('orders');
   },
@@ -33,7 +42,7 @@ const App = {
   },
 
   async refreshData() {
-    await Promise.all([this.loadOrders(), this.loadJobs()]);
+    await Promise.all([this.loadOrders(), this.loadJobs(), this.loadMachines(false), this.loadTooling()]);
   },
 
   async loadTheme() {
@@ -86,9 +95,37 @@ const App = {
     if (el) el.textContent = this.state.jobs.length;
   },
 
+  async loadMachines(probe = false) {
+    try {
+      const res = await fetch(`/api/machines?probe=${probe ? '1' : '0'}`);
+      const data = await res.json();
+      this.state.machines = data.machines || [];
+      if (data.firmwares) this.state.firmwares = data.firmwares;
+      if (Array.isArray(data.ports)) this.state.usbPorts = data.ports;
+      if (data.default_machine_id) this.state.defaultMachineId = data.default_machine_id;
+      const el = document.getElementById('nav-machines-count');
+      if (el) el.textContent = this.state.machines.length;
+    } catch (e) {
+      console.warn('Machines load error:', e);
+    }
+  },
+
+  async loadTooling() {
+    try {
+      const res = await fetch('/api/tooling');
+      this.state.tooling = await res.json();
+    } catch (e) {
+      console.warn('Tooling load error:', e);
+    }
+  },
+
   async switchView(viewName, param = null) {
+    this.hideHelpPopover();
     if (this.state.activeView === 'orders/new' && viewName !== 'orders/new' && typeof OrderWizard !== 'undefined') {
       await OrderWizard.autoSaveDraftBeforeLeave();
+    }
+    if (this.state.activeView === 'machines' && viewName !== 'machines' && typeof MachinesView !== 'undefined') {
+      MachinesView.stopPolling();
     }
     this.state.activeView = viewName;
     if (viewName === 'jobs/detail' && param) {
@@ -106,6 +143,8 @@ const App = {
       'orders/create-job': 'Orders / Create Manufacturing Job',
       jobs: 'Jobs (Race-Line)',
       'jobs/detail': `Jobs / ${this.state.activeJobId || 'Job Studio'}`,
+      machines: 'CNC Machines & Controllers',
+      tooling: 'Tooling, Plan Processors & Routines',
       quotation: 'Cost & Quotation Config',
       account: 'Account Config',
       backup: 'System Backup',
@@ -121,6 +160,8 @@ const App = {
     else if (viewName === 'orders/create-job') OrdersView.renderCreateJobPage(vp);
     else if (viewName === 'jobs') JobsRaceLine.render(vp);
     else if (viewName === 'jobs/detail') JobsRaceLine.renderJobDetail(vp, this.state.activeJobId);
+    else if (viewName === 'machines') MachinesView.render(vp);
+    else if (viewName === 'tooling') ToolingView.render(vp);
     else if (viewName === 'quotation') QuotationView.render(vp);
     else if (viewName === 'account') AccountBackupView.renderAccount(vp);
     else if (viewName === 'backup') AccountBackupView.renderBackup(vp);
@@ -147,7 +188,125 @@ const App = {
   },
 
   closeModal() {
+    this.hideHelpPopover();
     document.getElementById('app-modal').classList.add('hidden');
+  },
+
+  registerHelpItems(items) {
+    Object.assign(this._helpCatalog, items || {});
+  },
+
+  _ensureHelpPopoverEl() {
+    let pop = document.getElementById('ui-help-popover');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'ui-help-popover';
+      pop.className = 'help-popover';
+      pop.setAttribute('role', 'tooltip');
+      pop.addEventListener('mouseenter', () => {
+        if (this._helpHideTimer) { clearTimeout(this._helpHideTimer); this._helpHideTimer = null; }
+      });
+      pop.addEventListener('mouseleave', () => this._scheduleHideHelpPopover());
+      document.body.appendChild(pop);
+    }
+    return pop;
+  },
+
+  _initHelpPopover() {
+    if (this._helpInitDone) return;
+    this._helpInitDone = true;
+    const findBtn = (t) => t && t.closest ? t.closest('.info-tip-btn[data-help-key]') : null;
+
+    document.addEventListener('mouseover', (e) => {
+      const btn = findBtn(e.target);
+      if (btn) this.showHelpPopover(btn);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const btn = findBtn(e.target);
+      if (!btn) return;
+      if (e.relatedTarget && (btn.contains(e.relatedTarget) || document.getElementById('ui-help-popover')?.contains(e.relatedTarget))) return;
+      this._scheduleHideHelpPopover();
+    });
+    document.addEventListener('focusin', (e) => {
+      const btn = findBtn(e.target);
+      if (btn) this.showHelpPopover(btn);
+    });
+    document.addEventListener('focusout', (e) => {
+      const btn = findBtn(e.target);
+      if (btn) this._scheduleHideHelpPopover();
+    });
+    document.addEventListener('click', (e) => {
+      const btn = findBtn(e.target);
+      if (btn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const pop = document.getElementById('ui-help-popover');
+        if (this._activeHelpBtn === btn && pop?.classList.contains('visible')) this.hideHelpPopover();
+        else this.showHelpPopover(btn);
+        return;
+      }
+      if (!document.getElementById('ui-help-popover')?.contains(e.target)) {
+        this.hideHelpPopover();
+      }
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') this.hideHelpPopover();
+    });
+    document.addEventListener('scroll', (e) => {
+      if (this._activeHelpBtn && e.target !== document.getElementById('ui-help-popover')) {
+        this.hideHelpPopover();
+      }
+    }, true);
+  },
+
+  _scheduleHideHelpPopover() {
+    if (this._helpHideTimer) clearTimeout(this._helpHideTimer);
+    this._helpHideTimer = setTimeout(() => this.hideHelpPopover(), 140);
+  },
+
+  showHelpPopover(btn) {
+    const key = btn?.getAttribute('data-help-key');
+    const item = key ? this._helpCatalog[key] : null;
+    if (!item) return;
+    if (this._helpHideTimer) { clearTimeout(this._helpHideTimer); this._helpHideTimer = null; }
+    if (this._activeHelpBtn && this._activeHelpBtn !== btn) {
+      this._activeHelpBtn.classList.remove('active');
+    }
+    this._activeHelpBtn = btn;
+    btn.classList.add('active');
+
+    const pop = this._ensureHelpPopoverEl();
+    pop.innerHTML = `
+      <div class="help-popover-title">${this.esc(item.title || '')}</div>
+      <p class="help-popover-desc">${item.descHtml || ''}</p>
+      ${item.diagramSvg ? `<div class="help-popover-diagram">${item.diagramSvg}</div>` : ''}
+    `;
+    pop.classList.add('visible');
+
+    const rect = btn.getBoundingClientRect();
+    const popW = pop.offsetWidth || 316;
+    const popH = pop.offsetHeight || 160;
+    const pad = 12;
+    let left = rect.left + (rect.width / 2) - (popW / 2);
+    left = Math.max(pad, Math.min(window.innerWidth - popW - pad, left));
+    let top = rect.bottom + 8;
+    if (top + popH > window.innerHeight - pad && rect.top - popH - 8 >= pad) {
+      top = rect.top - popH - 8;
+    } else if (top + popH > window.innerHeight - pad) {
+      top = Math.max(pad, window.innerHeight - popH - pad);
+    }
+    pop.style.left = `${Math.round(left)}px`;
+    pop.style.top = `${Math.round(top)}px`;
+  },
+
+  hideHelpPopover() {
+    if (this._helpHideTimer) { clearTimeout(this._helpHideTimer); this._helpHideTimer = null; }
+    if (this._activeHelpBtn) {
+      this._activeHelpBtn.classList.remove('active');
+      this._activeHelpBtn = null;
+    }
+    const pop = document.getElementById('ui-help-popover');
+    if (pop) pop.classList.remove('visible');
   },
 
   esc(str) {
@@ -211,6 +370,12 @@ const App = {
               <button type="button" class="btn btn-secondary" onclick="App.switchView('jobs')">
                 <span data-icon="jobs"></span><span>Open Jobs Race-Line</span>
               </button>
+              <button type="button" class="btn btn-secondary" onclick="App.switchView('machines')">
+                <span data-icon="machines"></span><span>Manage Machines (${this.state.machines.length})</span>
+              </button>
+            </div>
+            <div class="field-hint mono mt-3">
+              Controllers connected: ${this.state.machines.filter(m => m.live?.online).length} / ${this.state.machines.length} live
             </div>
           </div>
 

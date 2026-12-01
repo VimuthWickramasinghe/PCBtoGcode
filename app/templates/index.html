@@ -38,6 +38,13 @@
           </button>
 
           <div class="nav-section-label">Configuration</div>
+          <button type="button" class="nav-item" id="nav-machines" onclick="App.switchView('machines')">
+            <span class="nav-item-left"><span data-icon="machines"></span><span>Machines</span></span>
+            <span class="nav-count" id="nav-machines-count">1</span>
+          </button>
+          <button type="button" class="nav-item" id="nav-tooling" onclick="App.switchView('tooling')">
+            <span class="nav-item-left"><span data-icon="tooling"></span><span>Tooling &amp; Process</span></span>
+          </button>
           <button type="button" class="nav-item" id="nav-quotation" onclick="App.switchView('quotation')">
             <span class="nav-item-left"><span data-icon="cost"></span><span>Cost &amp; Quotation</span></span>
           </button>
@@ -92,6 +99,8 @@
   <script src="/static/js/orders.js"></script>
   <script src="/static/js/order_wizard.js"></script>
   <script src="/static/js/jobs_raceline.js"></script>
+  <script src="/static/js/machines.js"></script>
+  <script src="/static/js/tooling.js"></script>
   <script src="/static/js/quotation.js"></script>
   <script src="/static/js/personalization.js"></script>
   <script src="/static/js/account_backup.js"></script>
