@@ -12,7 +12,7 @@ import json
 import time
 import shutil
 import subprocess
-from typing import Dict, Any, List, Tuple
+from typing import Dict, Any, List, Optional, Tuple
 
 from app.config import BASE_DIR
 from app.services.quotation_service import QuotationService
@@ -121,17 +121,21 @@ class JobPanelizerService:
             flags=re.DOTALL,
         )
 
-        # 3. Inject Job-scoped Dispatch <-> Race-Line sync hook
+        # 3. Inject Job-scoped Dispatch <-> Race-Line sync & multi-machine parent bridge hook
         hook_script = f"""
 <script>
 (function() {{
   const JOB_ID = {json.dumps(job_id)};
+  window.CAM_JOB_ID = JOB_ID;
   async function syncInitialDone() {{
     try {{
       const res = await fetch('/api/jobs/' + encodeURIComponent(JOB_ID));
       const data = await res.json();
       const job = data.job;
       if (!job) return;
+      if (job.assigned_machine_id && !window.JOB_ASSIGNED_MACHINE_ID) {{
+        window.JOB_ASSIGNED_MACHINE_ID = job.assigned_machine_id;
+      }}
       dispatchDoneSet.clear();
       (job.sheets || []).forEach(sh => {{
         (sh.operations || []).forEach(op => {{
@@ -181,13 +185,15 @@ class JobPanelizerService:
 
     @staticmethod
     def ensure_dispatch_bulk_controls(html_path: str, job_id: str):
-        """Upgrade any existing Job dashboard HTML in-place if Tick All / Untick All controls are absent."""
+        """Upgrade any existing Job dashboard HTML in-place with Tick/Untick & Multi-Machine selector."""
         if not html_path or not os.path.isfile(html_path):
             return
         try:
             with open(html_path, "r", encoding="utf-8", errors="replace") as f:
                 html = f.read()
-            if "btn-dispatch-tick-all" in html and "gcode_files: files" in html:
+            has_bulk = "btn-dispatch-tick-all" in html and "gcode_files: files" in html
+            has_legacy_machine_shim = ('id="cnc-machine-select"' in html) or ("cam-legacy-machine-upgrade" in html)
+            if has_bulk and has_legacy_machine_shim:
                 return
             changed = False
             if "btn-dispatch-tick-all" not in html and 'id="dispatch-done-badge"' in html:
@@ -240,6 +246,139 @@ class JobPanelizerService:
 """
                 html = html.replace("</body>", extra_script + "\n</body>")
                 changed = True
+
+            if 'id="cnc-machine-select"' not in html and "cam-legacy-machine-upgrade" not in html and "</body>" in html:
+                machine_upgrade_script = f"""
+<script id="cam-legacy-machine-upgrade">
+(function() {{
+  const JOB_ID = {json.dumps(job_id)};
+  window.CAM_JOB_ID = JOB_ID;
+  let _machines = [];
+  let _activeMid = '';
+  let _activeProf = null;
+
+  const origFetch = window.fetch.bind(window);
+  window.fetch = function(input, init) {{
+    try {{
+      const u = typeof input === 'string' ? input : (input && input.url) || '';
+      if (u.includes('/api/fluidnc_') || u.includes('/api/cnc_') || u.includes('/api/send_existing_gcode') || u.includes('/api/macros_run') || u.includes('/api/heightmap_scan') || u.includes('/api/board_alignment_probe')) {{
+        if (_activeMid) {{
+          const urlObj = new URL(u, window.location.origin);
+          if (!urlObj.searchParams.get('machine_id')) urlObj.searchParams.set('machine_id', _activeMid);
+          if (_activeProf && _activeProf.host) urlObj.searchParams.set('ip', _activeProf.host);
+          if (typeof input === 'string') input = urlObj.pathname + urlObj.search;
+          if (init && typeof init.body === 'string' && init.body.trim().startsWith('{{')) {{
+            const parsed = JSON.parse(init.body);
+            parsed.machine_id = _activeMid;
+            if (_activeProf && _activeProf.host) parsed.ip = _activeProf.host;
+            init = Object.assign({{}}, init, {{ body: JSON.stringify(parsed) }});
+          }}
+        }}
+      }}
+    }} catch (e) {{}}
+    return origFetch(input, init);
+  }};
+
+  const OrigES = window.EventSource;
+  if (OrigES) {{
+    window.EventSource = function(url, cfg) {{
+      try {{
+        if (String(url).includes('/api/fluidnc_events') && _activeMid) {{
+          const u = new URL(url, window.location.origin);
+          u.searchParams.set('machine_id', _activeMid);
+          url = u.pathname + u.search;
+        }}
+      }} catch (e) {{}}
+      return new OrigES(url, cfg);
+    }};
+  }}
+
+  function ensureMachineBar() {{
+    const ipWrap = document.getElementById('cnc-ip-wrap') || document.getElementById('fluidnc-ip-input')?.parentElement;
+    if (!ipWrap || document.getElementById('cnc-machine-select')) return;
+    const box = document.createElement('div');
+    box.className = 'flex items-center gap-1.5 bg-slate-900/90 border border-amber-500/35 rounded-lg px-2 py-1';
+    box.setAttribute('data-tip', 'Select target CNC Machine Profile');
+    box.innerHTML = '<span class="text-amber-400/90 font-mono text-[11px]">MACHINE</span>' +
+      '<select id="cnc-machine-select" class="bg-transparent text-amber-200 font-mono text-xs font-semibold focus:outline-none max-w-[220px] cursor-pointer"></select>';
+    ipWrap.parentElement.insertBefore(box, ipWrap);
+    document.getElementById('cnc-machine-select').addEventListener('change', e => selectMachine(e.target.value, true));
+  }}
+
+  function applyMachine(prof, persist) {{
+    if (!prof) return;
+    _activeProf = prof;
+    _activeMid = prof.machine_id || prof._id || '';
+    const ip = prof.host || '192.168.8.109';
+    if (typeof window.fluidncTargetIp !== 'undefined') window.fluidncTargetIp = ip;
+    try {{ fluidncTargetIp = ip; }} catch (e) {{}}
+    const inp = document.getElementById('fluidnc-ip-input');
+    if (inp) inp.value = ip;
+    const protoHost = prof.firmware === 'klipper' ? (ip + ':' + (prof.net_port || 7125)) : ip;
+    document.querySelectorAll('a[href*="192.168.8.109"], a[data-cam-hdr-link="1"], #fluidnc-open-link, #fluidnc-frame-external-link').forEach(a => {{
+      a.setAttribute('data-cam-hdr-link', '1');
+      a.href = 'http://' + protoHost;
+      const lbl = a.querySelector('span.font-mono');
+      if (lbl) lbl.innerText = prof.transport === 'usb' ? (prof.name + ' · USB') : protoHost;
+    }});
+    const ipLbl = document.getElementById('fluidnc-embedded-ip-label');
+    if (ipLbl) ipLbl.innerText = protoHost;
+    const trSel = document.getElementById('cnc-transport-select');
+    if (trSel && prof.transport) trSel.value = prof.transport;
+    if (typeof window.initBridgeEventStream === 'function') window.initBridgeEventStream();
+    if (typeof window.testFluidNCConnection === 'function') window.testFluidNCConnection();
+    if (persist) {{
+      origFetch('/api/jobs/assign_machine', {{
+        method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify({{ job_id: JOB_ID, machine_id: _activeMid }}),
+      }}).catch(() => {{}});
+      if (window.parent && window.parent !== window) {{
+        window.parent.postMessage({{ type: 'job_machine_changed', job_id: JOB_ID, machine_id: _activeMid }}, '*');
+      }}
+    }}
+  }}
+
+  function selectMachine(mid, persist) {{
+    const prof = _machines.find(m => (m.machine_id || m._id) === mid) || _machines[0];
+    if (!prof) return;
+    const sel = document.getElementById('cnc-machine-select');
+    if (sel) sel.value = prof.machine_id || prof._id;
+    applyMachine(prof, persist);
+  }}
+
+  window.addEventListener('message', ev => {{
+    if (ev.data && ev.data.type === 'select_machine' && ev.data.machine_id) {{
+      selectMachine(ev.data.machine_id, false);
+    }}
+  }});
+
+  window.addEventListener('DOMContentLoaded', async () => {{
+    ensureMachineBar();
+    try {{
+      const [mRes, jRes] = await Promise.all([origFetch('/api/machines?probe=0'), origFetch('/api/jobs/' + encodeURIComponent(JOB_ID))]);
+      const mData = mRes.ok ? await mRes.json() : {{}};
+      const jData = jRes.ok ? await jRes.json() : {{}};
+      _machines = mData.machines || [];
+      const params = new URLSearchParams(window.location.search);
+      const urlMid = (params.get('machine_id') || '').trim();
+      const jobMid = jData.job?.assigned_machine_id || '';
+      const defMid = urlMid || jobMid || mData.default_machine_id || (_machines[0] && _machines[0].machine_id) || '';
+      const sel = document.getElementById('cnc-machine-select');
+      if (sel && _machines.length) {{
+        sel.innerHTML = _machines.map(m => {{
+          const mid = m.machine_id || m._id;
+          const ep = m.transport === 'usb' ? (m.serial_port || 'USB') : (m.host || '');
+          return '<option value="' + mid + '" class="bg-slate-950 text-slate-100">' + m.name + ' (' + (m.firmware || '').toUpperCase() + ' · ' + ep + ')</option>';
+        }}).join('');
+        selectMachine(defMid, false);
+      }}
+    }} catch (e) {{}}
+  }});
+}})();
+</script>
+"""
+                html = html.replace("</body>", machine_upgrade_script + "\n</body>")
+                changed = True
             if changed:
                 with open(html_path, "w", encoding="utf-8") as f:
                     f.write(html)
@@ -256,6 +395,9 @@ class JobPanelizerService:
         raw_a4_material_cost: float = 1500.0,
         tool_change_fee: float = 150.0,
         hole_wear_fee: float = 2.0,
+        machine_profile: Optional[Dict[str, Any]] = None,
+        tool_config_override: Optional[Dict[str, Any]] = None,
+        process_plan: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         job_dir = bucket_fs.create_job_package_dir(job_id)
         staging_dir = os.path.join(job_dir, "_staging")
@@ -297,6 +439,67 @@ class JobPanelizerService:
         meta_out_p = os.path.join(job_dir, "manufacture_metadata.json")
 
         cfg["selected_projects"] = proj_folders
+        if isinstance(machine_profile, dict):
+            wa = machine_profile.get("work_area") or {}
+            zp = machine_profile.get("z_probe") or {}
+            limits = cfg.setdefault("cnc_limits", {})
+            for k in ("bed_travel_x_mm", "bed_travel_y_mm", "bed_milling_x_mm", "bed_milling_y_mm", "y_split_threshold_mm", "safe_z_mm", "spindle_max_rpm"):
+                if wa.get(k) is not None:
+                    limits[k] = float(wa[k])
+            if zp:
+                zsw = cfg.setdefault("guides_and_fixturing", {}).setdefault("z_probe_limit_switch", {})
+                if "enabled" in zp:
+                    zsw["enabled"] = bool(zp["enabled"])
+                if zp.get("x_mm") is not None:
+                    zsw["x_mm"] = float(zp["x_mm"])
+                if zp.get("y_mm") is not None:
+                    zsw["y_mm"] = float(zp["y_mm"])
+                if zp.get("switch_height_mm") is not None:
+                    zsw["switch_height_mm"] = float(zp["switch_height_mm"])
+            cfg["machine_profile"] = {
+                "machine_id": machine_profile.get("machine_id") or machine_profile.get("_id"),
+                "name": machine_profile.get("name", ""),
+                "firmware": machine_profile.get("firmware", "fluidnc"),
+                "transport": machine_profile.get("transport", "auto"),
+                "host": machine_profile.get("host", "192.168.8.109"),
+                "net_port": int(machine_profile.get("net_port") or 80),
+                "serial_port": machine_profile.get("serial_port", "auto"),
+                "baudrate": int(machine_profile.get("baudrate") or 115200),
+                "work_area": wa,
+                "z_probe": zp,
+            }
+        if isinstance(process_plan, dict):
+            cfg["process_plan"] = {
+                "plan_id": process_plan.get("plan_id") or process_plan.get("_id"),
+                "name": process_plan.get("name", ""),
+                "stages": process_plan.get("stages") or [],
+                "header_gcode": process_plan.get("header_gcode", ""),
+                "footer_gcode": process_plan.get("footer_gcode", ""),
+                "insert_m0_between_stages": bool(process_plan.get("insert_m0_between_stages", False)),
+            }
+
+        # Synchronize breakaway milling cutter diameter & cutout depth scale with assigned machine tools
+        if isinstance(tool_config_override, dict):
+            tag_strip = cfg.setdefault("pcb_tag_strip", {})
+            cut_sec = tool_config_override.get("cutout") or {}
+            sm_sec = tool_config_override.get("slot_milling") or {}
+            drl_sec = tool_config_override.get("drilling") or {}
+            eff_mill_dia = cut_sec.get("tool_dia") or sm_sec.get("tool_dia")
+            if eff_mill_dia:
+                tag_strip["milling_tool_dia_mm"] = float(eff_mill_dia)
+            if cut_sec.get("cutout_depth") is not None:
+                try:
+                    c_depth = float(cut_sec["cutout_depth"])
+                    if c_depth < 0:
+                        scaled_half = max(-2.5, min(-0.25, round(c_depth * (0.85 / 1.8), 3)))
+                        tag_strip["milling_cut_depth_per_side_mm"] = scaled_half
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(tool_config_override.get("tool_meta"), dict):
+                drl_meta = tool_config_override["tool_meta"].get("drilling") or {}
+                if drl_meta.get("tool_dia_mm"):
+                    tag_strip.setdefault("mouse_bite_drill_dia_mm", float(drl_meta["tool_dia_mm"]))
+
         cfg["output_paths"] = {
             "gcode_dir": gcode_dir,
             "svg_dir": svg_dir,
@@ -311,8 +514,14 @@ class JobPanelizerService:
 
         script_path = os.path.join(BASE_DIR, "gcode_paralel_manufacture.py")
         holders_path = os.path.join(BASE_DIR, "pcb_holders.json")
-        tool_cfg_path = os.path.join(BASE_DIR, "tool_config.json")
+        if isinstance(tool_config_override, dict):
+            tool_cfg_path = os.path.join(job_dir, "tool_config.json")
+            with open(tool_cfg_path, "w", encoding="utf-8") as tcf:
+                json.dump(tool_config_override, tcf, indent=2)
+        else:
+            tool_cfg_path = os.path.join(BASE_DIR, "tool_config.json")
 
+        target_machine_ip = str((machine_profile or {}).get("host") or "").strip()
         cmd = [
             sys.executable, "-B", script_path,
             "--config", job_cfg_p,
@@ -322,6 +531,8 @@ class JobPanelizerService:
             "--out-svg", svg_dir,
             "--out-guides", guides_dir,
         ]
+        if target_machine_ip:
+            cmd.extend(["--fluidnc-ip", target_machine_ip])
         if os.path.isfile(holders_path):
             cmd.extend(["--holders", holders_path])
         if os.path.isfile(tool_cfg_path):
@@ -441,6 +652,23 @@ class JobPanelizerService:
             "final_costing": final_cost,
             "gcode_zip_url": f"/bucket/download/gcode/{job_id}",
             "dashboard_url": f"/bucket/job/{job_id}/guides/index.html",
+            "assigned_machine_id": (machine_profile or {}).get("machine_id"),
+            "assigned_machine_name": (machine_profile or {}).get("name"),
+            "assigned_machine_snapshot": {
+                "machine_id": (machine_profile or {}).get("machine_id"),
+                "name": (machine_profile or {}).get("name"),
+                "firmware": (machine_profile or {}).get("firmware", "fluidnc"),
+                "transport": (machine_profile or {}).get("transport", "auto"),
+                "host": (machine_profile or {}).get("host", "192.168.8.109"),
+                "net_port": (machine_profile or {}).get("net_port", 80),
+                "serial_port": (machine_profile or {}).get("serial_port", "auto"),
+                "baudrate": (machine_profile or {}).get("baudrate", 115200),
+                "work_area": (machine_profile or {}).get("work_area") or {},
+            } if machine_profile else None,
+            "assigned_plan_id": (process_plan or {}).get("plan_id") or (process_plan or {}).get("_id"),
+            "assigned_plan_name": (process_plan or {}).get("name"),
+            "assigned_tools_summary": (tool_config_override or {}).get("tool_meta", {}),
+            "smart_tool_summary": (tool_config_override or {}).get("smart_summary", {}),
             "pipeline_exit_code": proc.returncode,
         }
         return job_doc, updated_orders
