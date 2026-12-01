@@ -102,26 +102,42 @@ class LocalCollection:
             self._save()
             return doc_copy
 
+    @staticmethod
+    def _apply_update(doc: Dict[str, Any], update: Dict[str, Any]):
+        if "$set" in update:
+            for k, v in update["$set"].items():
+                parts = k.split(".")
+                curr = doc
+                for part in parts[:-1]:
+                    if part not in curr or not isinstance(curr[part], dict):
+                        curr[part] = {}
+                    curr = curr[part]
+                curr[parts[-1]] = copy.deepcopy(v)
+        else:
+            doc.update(copy.deepcopy(update))
+        doc["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+
     def update_one(self, query: Dict[str, Any], update: Dict[str, Any]) -> bool:
         with self._lock:
             self._load()
             for doc in self._docs:
                 if self._match(doc, query):
-                    if "$set" in update:
-                        for k, v in update["$set"].items():
-                            parts = k.split(".")
-                            curr = doc
-                            for part in parts[:-1]:
-                                if part not in curr or not isinstance(curr[part], dict):
-                                    curr[part] = {}
-                                curr = curr[part]
-                            curr[parts[-1]] = copy.deepcopy(v)
-                    else:
-                        doc.update(copy.deepcopy(update))
-                    doc["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+                    self._apply_update(doc, update)
                     self._save()
                     return True
             return False
+
+    def update_many(self, query: Dict[str, Any], update: Dict[str, Any]) -> int:
+        with self._lock:
+            self._load()
+            matched = 0
+            for doc in self._docs:
+                if self._match(doc, query):
+                    self._apply_update(doc, update)
+                    matched += 1
+            if matched:
+                self._save()
+            return matched
 
     def delete_one(self, query: Dict[str, Any]) -> bool:
         with self._lock:
