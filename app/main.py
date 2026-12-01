@@ -22,7 +22,20 @@ from typing import Dict, Any, List, Optional, Tuple
 
 from app.config import BASE_DIR, DATA_DIR, BUCKETS_DIR, STORAGE_DIR, PORT, HOST, MONGO_URI, DB_NAME
 from app.database import LocalDocDB, LocalBucketFS
-from app.services import DFMAnalyzer, GerberRasterRenderer, QuotationService, JobPanelizerService, ThemeService
+from app.services import (
+    DFMAnalyzer,
+    GerberRasterRenderer,
+    QuotationService,
+    JobPanelizerService,
+    ThemeService,
+    MachineService,
+    FIRMWARE_CATALOG,
+    ToolingService,
+    TOOL_CATEGORIES,
+    TOOL_SLOT_ROLES,
+    DEFAULT_PROCESS_STAGES,
+    ROUTINE_STEP_TYPES,
+)
 from app.services import cnc_bridge
 
 doc_db = LocalDocDB(DATA_DIR, mongo_uri=MONGO_URI, db_name=DB_NAME)
@@ -65,6 +78,117 @@ if account_col.count_documents() == 0:
         "mongo_uri": MONGO_URI or "local://storage/data",
         "bucket_backend": "local://storage/buckets (RUSTFS-compatible)",
     })
+
+MachineService.ensure_seeded(doc_db.get_collection("machines"))
+
+
+def _get_machines_col():
+    return doc_db.get_collection("machines")
+
+
+def _get_seeded_machines(sync_pool: bool = True) -> List[Dict[str, Any]]:
+    docs = MachineService.ensure_seeded(_get_machines_col())
+    if sync_pool:
+        try:
+            mod = cnc_bridge.get_pipeline_module()
+            MachineService.sync_pool(docs, mod.CNC_POOL)
+        except Exception:
+            pass
+    return docs
+
+
+def _read_base_tool_config() -> Dict[str, Any]:
+    tp = os.path.join(BASE_DIR, "tool_config.json")
+    if os.path.isfile(tp):
+        try:
+            with open(tp, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def _get_tools_col():
+    return doc_db.get_collection("tools")
+
+
+def _get_plans_col():
+    return doc_db.get_collection("process_plans")
+
+
+def _get_routines_col():
+    return doc_db.get_collection("routines")
+
+
+def _get_seeded_tooling():
+    return ToolingService.ensure_seeded(
+        _get_tools_col(),
+        _get_plans_col(),
+        _get_routines_col(),
+        base_tool_cfg=_read_base_tool_config(),
+    )
+
+
+def _allocate_unique_entity_id(prefix: str, counter_key: str, col, id_field: str) -> str:
+    with _ID_LOCK:
+        used = set()
+        for d in col.find():
+            if d.get("_id"):
+                used.add(str(d["_id"]))
+            if d.get(id_field):
+                used.add(str(d[id_field]))
+        seq = int(_get_counter_doc().get(counter_key, 0))
+        max_used = max([_extract_trailing_int(x) for x in used], default=0)
+        cand = max(seq, max_used) + 1
+        while f"{prefix}-{cand:04d}" in used:
+            cand += 1
+        _save_counter_val(counter_key, cand)
+        return f"{prefix}-{cand:04d}"
+
+
+def _allocate_unique_machine_id() -> str:
+    return _allocate_unique_entity_id("MCH", "machine", _get_machines_col(), "machine_id")
+
+
+ToolingService.ensure_seeded(
+    doc_db.get_collection("tools"),
+    doc_db.get_collection("process_plans"),
+    doc_db.get_collection("routines"),
+    base_tool_cfg=_read_base_tool_config(),
+)
+
+
+def _resolve_bridge_for_request(
+    mod,
+    machine_id: Optional[str] = None,
+    ip: Optional[str] = None,
+    job_id: Optional[str] = None,
+):
+    machines = _get_seeded_machines(sync_pool=True)
+    by_id = {str(m.get("machine_id") or m.get("_id")): m for m in machines}
+    mid = (machine_id or "").strip()
+    if not mid and job_id:
+        jdoc = jobs_col.find_one({"_id": job_id}) or jobs_col.find_one({"job_id": job_id})
+        if jdoc and jdoc.get("assigned_machine_id"):
+            mid = str(jdoc["assigned_machine_id"]).strip()
+    if mid and mid in by_id:
+        return mod.CNC_POOL.get_bridge(mid, profile=by_id[mid]), by_id[mid]
+    if ip and ip.strip():
+        found = mod.CNC_POOL.get_by_ip(ip.strip())
+        if found is not None:
+            return found, by_id.get(found.machine_id)
+    def_doc = next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
+    def_id = (def_doc.get("machine_id") if def_doc else None) or mod.CNC_POOL.default_machine_id
+    return mod.CNC_POOL.get_bridge(def_id, profile=def_doc), def_doc
+
+
+def _effective_bridge_ip(br, raw_ip: str, explicit_mid: str) -> str:
+    clean = (raw_ip or "").strip()
+    if explicit_mid and br.machine_id == explicit_mid:
+        if not clean or (clean == "192.168.8.109" and br.ip != "192.168.8.109"):
+            return br.ip
+    return clean or br.ip
 
 
 def _get_active_theme_mode() -> str:
@@ -891,6 +1015,61 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"account": acc})
             return
 
+        if path == "/api/machines":
+            probe = query.get("probe", ["0"])[0] in ("1", "true", "yes")
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=probe)
+            self._send_json(200, {
+                "machines": enriched,
+                "firmwares": FIRMWARE_CATALOG,
+                "ports": mod.list_cnc_usb_ports(),
+                "default_machine_id": mod.CNC_POOL.default_machine_id,
+            })
+            return
+
+        if path.startswith("/api/machines/"):
+            mid = urllib.parse.unquote(path[14:]).strip()
+            probe = query.get("probe", ["0"])[0] in ("1", "true", "yes")
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=probe)
+            m = next((x for x in enriched if x.get("machine_id") == mid or x.get("_id") == mid), None)
+            if m:
+                self._send_json(200, {"machine": m})
+            else:
+                self._send_json(404, {"error": "Machine not found"})
+            return
+
+        if path == "/api/tooling":
+            tools, plans, routines = _get_seeded_tooling()
+            machines = _get_seeded_machines(sync_pool=False)
+            self._send_json(200, {
+                "tools": tools,
+                "plans": plans,
+                "routines": routines,
+                "machines": machines,
+                "categories": TOOL_CATEGORIES,
+                "roles": TOOL_SLOT_ROLES,
+                "stage_catalog": DEFAULT_PROCESS_STAGES,
+                "routine_step_types": ROUTINE_STEP_TYPES,
+                "default_plan_id": next((p.get("plan_id") for p in plans if p.get("is_default")), plans[0].get("plan_id") if plans else "PLAN-0001"),
+            })
+            return
+
+        if path == "/api/routines":
+            _, _, routines = _get_seeded_tooling()
+            mid_filter = (query.get("machine_id", [""])[0]).strip()
+            if mid_filter:
+                filtered = [
+                    r for r in routines
+                    if not r.get("machine_ids") or mid_filter in (r.get("machine_ids") or [])
+                ]
+            else:
+                filtered = routines
+            self._send_json(200, {"routines": filtered, "step_types": ROUTINE_STEP_TYPES})
+            return
+
         if path == "/api/backup/status":
             total_bytes = 0
             file_count = 0
@@ -903,9 +1082,15 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                         pass
             jobs = jobs_col.find()
             sheets_count = sum(len(j.get("sheets", [])) for j in jobs)
+            machines_count = len(_get_seeded_machines(sync_pool=False))
+            tools, plans, routines = _get_seeded_tooling()
             self._send_json(200, {
                 "orders_count": orders_col.count_documents(),
                 "jobs_count": len(jobs),
+                "machines_count": machines_count,
+                "tools_count": len(tools),
+                "plans_count": len(plans),
+                "routines_count": len(routines),
                 "sheets_count": sheets_count,
                 "storage_files": file_count,
                 "storage_bytes": total_bytes,
@@ -917,7 +1102,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
 
         if path.startswith("/api/backup/collection/"):
             col_name = path[23:]
-            if col_name not in ("orders", "jobs", "quotation_config", "themes", "account"):
+            if col_name not in ("orders", "jobs", "machines", "tools", "process_plans", "routines", "quotation_config", "themes", "account"):
                 self._send_json(404, {"error": "Unknown collection"})
                 return
             col = doc_db.get_collection(col_name)
@@ -1247,6 +1432,41 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             curr_code, _, _, qcfg = _get_account_currency_and_service()
             machine_rate = float(qcfg.get("machine_hourly_rate", 4500.0))
 
+            machines = _get_seeded_machines(sync_pool=True)
+            req_machine_id = str(state.get("machine_id") or "").strip()
+            if req_machine_id:
+                machine_profile = next(
+                    (m for m in machines if m.get("machine_id") == req_machine_id or m.get("_id") == req_machine_id),
+                    None,
+                )
+                if not machine_profile:
+                    self._send_json(404, {"success": False, "error": f"Machine '{req_machine_id}' not found."})
+                    return
+            else:
+                machine_profile = next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
+
+            tools, plans, _ = _get_seeded_tooling()
+            req_plan_id = str(state.get("plan_id") or "").strip()
+            if req_plan_id:
+                process_plan = next((p for p in plans if p.get("plan_id") == req_plan_id or p.get("_id") == req_plan_id), None)
+                if not process_plan:
+                    self._send_json(404, {"success": False, "error": f"Process Plan '{req_plan_id}' not found."})
+                    return
+            else:
+                m_plan_id = str((machine_profile or {}).get("process_plan_id") or "").strip()
+                process_plan = (
+                    next((p for p in plans if p.get("plan_id") == m_plan_id or p.get("_id") == m_plan_id), None)
+                    or next((p for p in plans if p.get("is_default")), plans[0] if plans else None)
+                )
+
+            resolved_tool_cfg = ToolingService.resolve_machine_tool_config(
+                machine_profile,
+                tools,
+                plan_doc=process_plan,
+                base_tool_cfg=_read_base_tool_config(),
+                orders_list=selected_orders,
+            )
+
             job_doc, updated_orders = JobPanelizerService.create_job_and_generate(
                 job_id, selected_orders, bucket_fs,
                 currency_code=curr_code,
@@ -1254,6 +1474,9 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 raw_a4_material_cost=float(qcfg.get("raw_a4_material_cost", 1500.0)),
                 tool_change_fee=float(qcfg.get("tool_change_fee", 150.0)),
                 hole_wear_fee=float(qcfg.get("hole_wear_fee", 2.0)),
+                machine_profile=machine_profile,
+                tool_config_override=resolved_tool_cfg,
+                process_plan=process_plan,
             )
             if state.get("title"):
                 job_doc["title"] = str(state["title"]).strip()
@@ -1373,6 +1596,130 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Job not found"})
             return
 
+        if path == "/api/jobs/assign_machine":
+            job_id = str(state.get("job_id") or "").strip()
+            mid = str(state.get("machine_id") or "").strip()
+            job = jobs_col.find_one({"_id": job_id}) or jobs_col.find_one({"job_id": job_id})
+            if not job:
+                self._send_json(404, {"success": False, "error": f"Job '{job_id}' not found."})
+                return
+            machines = _get_seeded_machines(sync_pool=True)
+            mprof = next((m for m in machines if m.get("machine_id") == mid or m.get("_id") == mid), None)
+            if not mprof:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            patch = {
+                "assigned_machine_id": mprof.get("machine_id") or mid,
+                "assigned_machine_name": mprof.get("name", mid),
+                "assigned_machine_snapshot": {
+                    "machine_id": mprof.get("machine_id") or mid,
+                    "name": mprof.get("name", ""),
+                    "firmware": mprof.get("firmware", "fluidnc"),
+                    "transport": mprof.get("transport", "auto"),
+                    "host": mprof.get("host", "192.168.8.109"),
+                    "net_port": mprof.get("net_port", 80),
+                    "serial_port": mprof.get("serial_port", "auto"),
+                    "baudrate": mprof.get("baudrate", 115200),
+                    "work_area": mprof.get("work_area") or {},
+                },
+            }
+            req_plan_id = str(state.get("plan_id") or "").strip()
+            if req_plan_id:
+                _, plans, _ = _get_seeded_tooling()
+                pdoc = next((p for p in plans if p.get("plan_id") == req_plan_id or p.get("_id") == req_plan_id), None)
+                if pdoc:
+                    patch["assigned_plan_id"] = pdoc.get("plan_id") or pdoc.get("_id")
+                    patch["assigned_plan_name"] = pdoc.get("name", "")
+            jobs_col.update_one({"_id": job["_id"]}, {"$set": patch})
+            updated = jobs_col.find_one({"_id": job["_id"]}) or {**job, **patch}
+            self._send_json(200, {"success": True, "job": updated, "machine": mprof})
+            return
+
+        if path == "/api/jobs/regenerate":
+            job_id = str(state.get("job_id") or "").strip()
+            job = jobs_col.find_one({"_id": job_id}) or jobs_col.find_one({"job_id": job_id})
+            if not job:
+                self._send_json(404, {"success": False, "error": f"Job '{job_id}' not found."})
+                return
+            order_ids = list(job.get("order_ids") or [])
+            selected_orders = []
+            for oid in order_ids:
+                od = orders_col.find_one({"_id": oid}) or orders_col.find_one({"order_id": oid})
+                if od:
+                    selected_orders.append(od)
+            if not selected_orders:
+                self._send_json(400, {"success": False, "error": "No source orders found to regenerate this job."})
+                return
+
+            machines = _get_seeded_machines(sync_pool=True)
+            req_machine_id = str(state.get("machine_id") or job.get("assigned_machine_id") or "").strip()
+            machine_profile = next(
+                (m for m in machines if m.get("machine_id") == req_machine_id or m.get("_id") == req_machine_id),
+                None,
+            ) or next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
+
+            tools, plans, _ = _get_seeded_tooling()
+            req_plan_id = str(state.get("plan_id") or (machine_profile or {}).get("process_plan_id") or job.get("assigned_plan_id") or "").strip()
+            process_plan = (
+                next((p for p in plans if p.get("plan_id") == req_plan_id or p.get("_id") == req_plan_id), None)
+                or next((p for p in plans if p.get("is_default")), plans[0] if plans else None)
+            )
+            resolved_tool_cfg = ToolingService.resolve_machine_tool_config(
+                machine_profile,
+                tools,
+                plan_doc=process_plan,
+                base_tool_cfg=_read_base_tool_config(),
+                orders_list=selected_orders,
+            )
+
+            curr_code, _, _, qcfg = _get_account_currency_and_service()
+            machine_rate = float(qcfg.get("machine_hourly_rates", {}).get("cnc_milling", 4500.0))
+            real_jid = job.get("job_id") or job["_id"]
+            new_job_doc, updated_orders = JobPanelizerService.create_job_and_generate(
+                real_jid, selected_orders, bucket_fs,
+                currency_code=curr_code,
+                machine_hourly_rate=machine_rate,
+                raw_a4_material_cost=float(qcfg.get("raw_a4_material_cost", 1500.0)),
+                tool_change_fee=float(qcfg.get("tool_change_fee", 150.0)),
+                hole_wear_fee=float(qcfg.get("hole_wear_fee", 2.0)),
+                machine_profile=machine_profile,
+                tool_config_override=resolved_tool_cfg,
+                process_plan=process_plan,
+            )
+            if job.get("title"):
+                new_job_doc["title"] = job["title"]
+            if job.get("created_at"):
+                new_job_doc["created_at"] = job["created_at"]
+            jobs_col.update_one({"_id": job["_id"]}, {"$set": new_job_doc})
+
+            final_cost = new_job_doc.get("final_costing", {})
+            unit_count = max(new_job_doc.get("total_units", 1), 1)
+            per_unit_final = round(final_cost.get("final_cost", 0.0) / unit_count, 2)
+            for uo in updated_orders:
+                qty = max(len(uo.get("unit_ids", [])), 1)
+                uid_list = uo.get("unit_ids", [])
+                orders_col.update_one(
+                    {"_id": uo["order_id"]},
+                    {"$set": {
+                        "assigned_job_id": real_jid,
+                        "assigned_sheets": uo.get("assigned_sheets", []),
+                        "unit_ids": uid_list,
+                        "unit_statuses": {uid: "waiting_list" for uid in uid_list},
+                        "job_status": "waiting_list",
+                        "job_progress": 0,
+                        "final_costing": {
+                            "currency": final_cost.get("currency", curr_code),
+                            "symbol": final_cost.get("symbol", "Rs. "),
+                            "unit_cost": per_unit_final,
+                            "total_cost": round(per_unit_final * qty, 2),
+                            "total_time_minutes": final_cost.get("total_time_minutes", 0),
+                        },
+                    }},
+                )
+            refreshed = jobs_col.find_one({"_id": job["_id"]}) or new_job_doc
+            self._send_json(200, {"success": True, "job": refreshed})
+            return
+
         if path == "/api/jobs/delete":
             job_id = state.get("job_id")
             if job_id:
@@ -1460,42 +1807,376 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"success": True, "account": acc_saved})
             return
 
+        if path == "/api/machines/save":
+            mcol = _get_machines_col()
+            MachineService.ensure_seeded(mcol)
+            raw_id = str(state.get("machine_id") or state.get("_id") or "").strip()
+            if not raw_id or state.get("create_new"):
+                mid = _allocate_unique_machine_id()
+                existing = None
+            else:
+                mid = raw_id
+                existing = mcol.find_one({"_id": mid})
+            norm = MachineService.normalize_profile(state, mid, existing=existing)
+            if norm.get("is_default"):
+                mcol.update_many({"_id": {"$ne": mid}}, {"$set": {"is_default": False}})
+            elif existing and existing.get("is_default"):
+                other_defaults = [d for d in mcol.find() if d.get("_id") != mid and d.get("is_default")]
+                if not other_defaults:
+                    norm["is_default"] = True
+            if existing:
+                mcol.update_one({"_id": mid}, {"$set": norm})
+            else:
+                mcol.insert_one(norm)
+
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+            saved = next((m for m in enriched if m.get("machine_id") == mid), norm)
+            self._send_json(200, {
+                "success": True,
+                "machine": saved,
+                "machines": enriched,
+                "default_machine_id": mod.CNC_POOL.default_machine_id,
+            })
+            return
+
+        if path == "/api/machines/set_default":
+            mid = str(state.get("machine_id") or "").strip()
+            mcol = _get_machines_col()
+            target_doc = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            mcol.update_many({}, {"$set": {"is_default": False}})
+            mcol.update_one({"_id": target_doc["_id"]}, {"$set": {"is_default": True}})
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+            self._send_json(200, {
+                "success": True,
+                "default_machine_id": target_doc.get("machine_id", mid),
+                "machines": enriched,
+            })
+            return
+
+        if path == "/api/machines/delete":
+            mid = str(state.get("machine_id") or "").strip()
+            mcol = _get_machines_col()
+            all_docs = mcol.find()
+            target_doc = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            if len(all_docs) <= 1:
+                self._send_json(400, {"success": False, "error": "Cannot delete the last remaining CNC machine profile."})
+                return
+            mcol.delete_one({"_id": target_doc["_id"]})
+            mod = cnc_bridge.get_pipeline_module()
+            mod.CNC_POOL.remove_bridge(mid)
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+            self._send_json(200, {
+                "success": True,
+                "deleted_machine_id": mid,
+                "machines": enriched,
+                "default_machine_id": mod.CNC_POOL.default_machine_id,
+            })
+            return
+
+        if path == "/api/machines/connect":
+            mid = str(state.get("machine_id") or "").strip()
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            prof = next((m for m in machines if m.get("machine_id") == mid or m.get("_id") == mid), None)
+            if mid and not prof:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            br, prof = _resolve_bridge_for_request(mod, machine_id=mid)
+            action = str(state.get("action") or "connect")
+            p = prof or {}
+            ok, msg, snap = br.connect(
+                transport=state.get("transport", p.get("transport")),
+                ip=state.get("host") or state.get("ip") or p.get("host"),
+                serial_port=state.get("serial_port") or state.get("port") or p.get("serial_port"),
+                baudrate=int(state["baudrate"]) if state.get("baudrate") is not None else int(p.get("baudrate", 115200)),
+                action=action,
+                firmware=state.get("firmware", p.get("firmware")),
+                net_port=int(state["net_port"]) if state.get("net_port") is not None else int(p.get("net_port", 80)),
+            )
+            self._send_json(200, {"success": ok, "message": msg, "bridge": snap, "machine_id": br.machine_id})
+            return
+
+        if path == "/api/machines/command":
+            mid = str(state.get("machine_id") or "").strip()
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            if mid and not any(m.get("machine_id") == mid or m.get("_id") == mid for m in machines):
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            br, prof = _resolve_bridge_for_request(mod, machine_id=mid)
+            fw_meta = FIRMWARE_CATALOG.get(br.firmware, FIRMWARE_CATALOG["fluidnc"])
+            quick = str(state.get("quick_action") or "").lower().strip()
+            cmd = str(state.get("cmd") or "").strip()
+            if quick == "ping":
+                snap = br.get_status_snapshot(probe_if_idle=True, ip=br.ip)
+                self._send_json(200, {"success": bool(snap.get("online")), "message": snap.get("status", "Offline"), "bridge": snap, "machine_id": br.machine_id})
+                return
+            if quick in ("home", "unlock", "stop"):
+                cmd = fw_meta.get(f"{quick}_cmd", "$H")
+            elif quick == "zero_xyz":
+                cmd = "G92 X0 Y0 Z0" if br.firmware in ("marlin", "klipper") else "G10 L20 P1 X0 Y0 Z0"
+            elif quick == "zero_xy":
+                cmd = "G92 X0 Y0" if br.firmware in ("marlin", "klipper") else "G10 L20 P1 X0 Y0"
+            if not cmd:
+                self._send_json(400, {"success": False, "error": "Command required"})
+                return
+            ok, msg = br.send_command(br.ip, cmd, timeout=float(state.get("timeout", 4.0)))
+            snap = br.get_status_snapshot(probe_if_idle=False)
+            self._send_json(200, {"success": ok, "message": msg, "bridge": snap, "machine_id": br.machine_id})
+            return
+
+        if path == "/api/machines/assign_tools":
+            mid = str(state.get("machine_id") or "").strip()
+            mcol = _get_machines_col()
+            MachineService.ensure_seeded(mcol)
+            target_doc = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            patch = {}
+            if "assigned_tools" in state and isinstance(state["assigned_tools"], dict):
+                patch["assigned_tools"] = state["assigned_tools"]
+            if "equipped_tool_ids" in state and isinstance(state["equipped_tool_ids"], list):
+                patch["equipped_tool_ids"] = state["equipped_tool_ids"]
+            if "smart_tool_select" in state:
+                patch["smart_tool_select"] = bool(state["smart_tool_select"])
+            if state.get("process_plan_id"):
+                patch["process_plan_id"] = str(state["process_plan_id"]).strip()
+            norm = MachineService.normalize_profile(patch, target_doc.get("machine_id", target_doc["_id"]), existing=target_doc)
+            mcol.update_one({"_id": target_doc["_id"]}, {"$set": norm})
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+            updated = next((m for m in enriched if m.get("machine_id") == norm["machine_id"]), norm)
+            self._send_json(200, {"success": True, "machine": updated, "machines": enriched})
+            return
+
+        if path == "/api/tools/save":
+            _get_seeded_tooling()
+            tcol = _get_tools_col()
+            raw_id = str(state.get("tool_id") or state.get("_id") or "").strip()
+            if not raw_id or state.get("create_new"):
+                tid = _allocate_unique_entity_id("TOOL", "tool", tcol, "tool_id")
+                existing = None
+            else:
+                tid = raw_id
+                existing = tcol.find_one({"_id": tid}) or tcol.find_one({"tool_id": tid})
+                if existing and existing.get("tool_id"):
+                    tid = str(existing["tool_id"])
+            norm = ToolingService.normalize_tool(state, tid, existing=existing)
+            if existing:
+                norm["_id"] = existing["_id"]
+                tcol.update_one({"_id": existing["_id"]}, {"$set": norm})
+            else:
+                tcol.insert_one(norm)
+            tools, plans, routines = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "tool": norm, "tools": tools})
+            return
+
+        if path == "/api/tools/restore_defaults":
+            tcol = _get_tools_col()
+            added = ToolingService.restore_default_tools(tcol, base_tool_cfg=_read_base_tool_config())
+            tools, _, _ = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "added_count": added, "tools": tools})
+            return
+
+        if path == "/api/tools/delete":
+            tid = str(state.get("tool_id") or "").strip()
+            tcol = _get_tools_col()
+            target_doc = tcol.find_one({"_id": tid}) or tcol.find_one({"tool_id": tid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Tool '{tid}' not found."})
+                return
+            all_tools = tcol.find()
+            if len(all_tools) <= 1:
+                self._send_json(400, {"success": False, "error": "Cannot delete the last remaining tool."})
+                return
+            tcol.delete_one({"_id": target_doc["_id"]})
+            tools, _, _ = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "deleted_tool_id": tid, "tools": tools})
+            return
+
+        if path == "/api/tools/preview_selection":
+            tools, plans, _ = _get_seeded_tooling()
+            machines = _get_seeded_machines(sync_pool=False)
+            mid = str(state.get("machine_id") or "").strip()
+            base_m = (
+                next((m for m in machines if m.get("machine_id") == mid or m.get("_id") == mid), None)
+                or next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
+            )
+            mprof = dict(base_m or {})
+            if isinstance(state.get("equipped_tool_ids"), list):
+                mprof["equipped_tool_ids"] = list(state["equipped_tool_ids"])
+            if "smart_tool_select" in state:
+                mprof["smart_tool_select"] = bool(state["smart_tool_select"])
+            if isinstance(state.get("assigned_tools"), dict):
+                merged_at = dict(mprof.get("assigned_tools") or {})
+                merged_at.update(state["assigned_tools"])
+                mprof["assigned_tools"] = merged_at
+            req_pid = str(state.get("plan_id") or mprof.get("process_plan_id") or "").strip()
+            pdoc = next((p for p in plans if p.get("plan_id") == req_pid or p.get("_id") == req_pid), None)
+            order_ids = state.get("order_ids") if isinstance(state.get("order_ids"), list) else []
+            sel_orders = []
+            if order_ids:
+                all_orders = orders_col.find()
+                omap = {o.get("_id"): o for o in all_orders}
+                for o in all_orders:
+                    if o.get("order_id"):
+                        omap[o["order_id"]] = o
+                sel_orders = [omap[oid] for oid in order_ids if oid in omap]
+            resolved = ToolingService.resolve_machine_tool_config(
+                mprof, tools, plan_doc=pdoc, base_tool_cfg=_read_base_tool_config(), orders_list=sel_orders
+            )
+            self._send_json(200, {
+                "success": True,
+                "tool_meta": resolved.get("tool_meta", {}),
+                "drilling_catalog": resolved.get("drilling_catalog", []),
+                "smart_summary": resolved.get("smart_summary", {}),
+                "selection_reasons": resolved.get("selection_reasons", {}),
+            })
+            return
+
+        if path == "/api/tools/apply_workspace":
+            mid = str(state.get("machine_id") or "").strip()
+            machines = _get_seeded_machines(sync_pool=False)
+            mprof = next((m for m in machines if m.get("machine_id") == mid), None) if mid else next((m for m in machines if m.get("is_default")), None)
+            tools, plans, _ = _get_seeded_tooling()
+            pdoc = next((p for p in plans if p.get("plan_id") == (mprof or {}).get("process_plan_id")), None)
+            resolved = ToolingService.resolve_machine_tool_config(mprof, tools, plan_doc=pdoc, base_tool_cfg=_read_base_tool_config())
+            # Keep workspace tool_config.json strictly containing cutting sections (not per-job metadata)
+            ws_cfg = {k: v for k, v in resolved.items() if k not in ("process_plan", "tool_meta", "drilling_catalog", "selection_reasons", "smart_summary")}
+            with open(os.path.join(BASE_DIR, "tool_config.json"), "w", encoding="utf-8") as tf:
+                json.dump(ws_cfg, tf, indent=2)
+            self._send_json(200, {"success": True, "tool_config": ws_cfg})
+            return
+
+        if path == "/api/plans/save":
+            _get_seeded_tooling()
+            pcol = _get_plans_col()
+            raw_id = str(state.get("plan_id") or state.get("_id") or "").strip()
+            if not raw_id or state.get("create_new"):
+                pid = _allocate_unique_entity_id("PLAN", "plan", pcol, "plan_id")
+                existing = None
+            else:
+                pid = raw_id
+                existing = pcol.find_one({"_id": pid})
+            norm = ToolingService.normalize_plan(state, pid, existing=existing)
+            if norm.get("is_default"):
+                pcol.update_many({"_id": {"$ne": pid}}, {"$set": {"is_default": False}})
+            elif existing and existing.get("is_default"):
+                others = [d for d in pcol.find() if d.get("_id") != pid and d.get("is_default")]
+                if not others:
+                    norm["is_default"] = True
+            if existing:
+                pcol.update_one({"_id": pid}, {"$set": norm})
+            else:
+                pcol.insert_one(norm)
+            _, plans, _ = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "plan": norm, "plans": plans})
+            return
+
+        if path == "/api/plans/delete":
+            pid = str(state.get("plan_id") or "").strip()
+            pcol = _get_plans_col()
+            target_doc = pcol.find_one({"_id": pid}) or pcol.find_one({"plan_id": pid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Plan '{pid}' not found."})
+                return
+            if len(pcol.find()) <= 1:
+                self._send_json(400, {"success": False, "error": "Cannot delete the last remaining Process Plan."})
+                return
+            pcol.delete_one({"_id": target_doc["_id"]})
+            _, plans, _ = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "deleted_plan_id": pid, "plans": plans})
+            return
+
+        if path == "/api/routines/save":
+            _get_seeded_tooling()
+            rcol = _get_routines_col()
+            raw_id = str(state.get("routine_id") or state.get("_id") or "").strip()
+            if not raw_id or state.get("create_new"):
+                rid = _allocate_unique_entity_id("RTN", "routine", rcol, "routine_id")
+                existing = None
+            else:
+                rid = raw_id
+                existing = rcol.find_one({"_id": rid})
+            norm = ToolingService.normalize_routine(state, rid, existing=existing)
+            if existing:
+                rcol.update_one({"_id": rid}, {"$set": norm})
+            else:
+                rcol.insert_one(norm)
+            _, _, routines = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "routine": norm, "routines": routines})
+            return
+
+        if path == "/api/routines/delete":
+            rid = str(state.get("routine_id") or "").strip()
+            rcol = _get_routines_col()
+            target_doc = rcol.find_one({"_id": rid}) or rcol.find_one({"routine_id": rid})
+            if not target_doc:
+                self._send_json(404, {"success": False, "error": f"Routine '{rid}' not found."})
+                return
+            rcol.delete_one({"_id": target_doc["_id"]})
+            _, _, routines = _get_seeded_tooling()
+            self._send_json(200, {"success": True, "deleted_routine_id": rid, "routines": routines})
+            return
+
         self._send_json(404, {"error": "Not Found"})
 
     # ── CNC & Peripheral Bridge Handlers ────────────────────────────────────
 
     def _handle_cnc_get(self, path: str, query: Dict[str, List[str]]) -> bool:
         try:
+            machine_id = (query.get("machine_id", [""])[0] or self.headers.get("X-KiBlocks-Machine-Id", "")).strip()
+            raw_ip = (query.get("ip", [""])[0]).strip()
+            job_id = (query.get("job_id", [""])[0] or cnc_bridge.extract_job_id_from_headers(self.headers) or "").strip()
+
             if path == "/api/fluidnc_status":
                 mod = cnc_bridge.get_pipeline_module()
-                ip = (query.get("ip", ["192.168.8.109"])[0]).strip() or "192.168.8.109"
-                self._send_json(200, mod.CNC_BRIDGE.get_status_snapshot(probe_if_idle=True, ip=ip))
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                self._send_json(200, br.get_status_snapshot(probe_if_idle=True, ip=target_ip))
                 return True
 
             if path == "/api/fluidnc_stream_status":
                 mod = cnc_bridge.get_pipeline_module()
-                self._send_json(200, mod.CNC_BRIDGE.get_stream_snapshot())
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                self._send_json(200, br.get_stream_snapshot())
                 return True
 
             if path == "/api/cnc_ports":
                 mod = cnc_bridge.get_pipeline_module()
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 self._send_json(200, {
                     "ports": mod.list_cnc_usb_ports(),
-                    "bridge": mod.CNC_BRIDGE.get_status_snapshot(probe_if_idle=False),
+                    "bridge": br.get_status_snapshot(probe_if_idle=False),
+                    "machines_live": mod.CNC_POOL.all_snapshots(),
                 })
                 return True
 
             if path == "/api/fluidnc_events":
                 mod = cnc_bridge.get_pipeline_module()
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
                 self.end_headers()
-                q = mod.CNC_BRIDGE.subscribe_sse()
+                q = br.subscribe_sse()
                 try:
-                    init_status = mod.CNC_BRIDGE.get_status_snapshot(probe_if_idle=False)
-                    init_stream = mod.CNC_BRIDGE.get_stream_snapshot()
+                    init_status = br.get_status_snapshot(probe_if_idle=False)
+                    init_stream = br.get_stream_snapshot()
                     self.wfile.write(f"event: status\ndata: {json.dumps(init_status)}\n\n".encode("utf-8"))
                     self.wfile.write(f"event: stream\ndata: {json.dumps(init_stream)}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -1510,7 +2191,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 except Exception:
                     pass
                 finally:
-                    mod.CNC_BRIDGE.unsubscribe_sse(q)
+                    br.unsubscribe_sse(q)
                 return True
 
             if path == "/api/printer_ports":
@@ -1571,6 +2252,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
 
         req_data = self._read_json_body()
         job_id = req_data.get("job_id") or cnc_bridge.extract_job_id_from_headers(self.headers)
+        machine_id = str(req_data.get("machine_id") or self.headers.get("X-KiBlocks-Machine-Id") or "").strip()
+        raw_ip = str(req_data.get("ip") or req_data.get("host") or "").strip()
         try:
             mod = cnc_bridge.get_pipeline_module()
 
@@ -1588,21 +2271,23 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 return True
 
             if path == "/api/macros_run":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 fname = os.path.basename(req_data.get("file", ""))
                 fpath = os.path.join(BASE_DIR, "macros", fname)
                 if not os.path.isfile(fpath):
                     self._send_json(404, {"success": False, "error": f"Macro {fname} not found"})
                     return True
                 with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                    ok, msg = mod.stream_gcode_to_fluidnc(ip, f.read(), timeout=45.0)
-                self._send_json(200, {"success": ok, "message": msg})
+                    ok, msg = mod.stream_gcode_to_fluidnc(target_ip, f.read(), timeout=45.0, machine_id=br.machine_id)
+                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
                 return True
 
             if path == "/api/heightmap_scan":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 ok, data = mod.scan_bed_heightmap(
-                    ip=ip,
+                    ip=target_ip,
                     x_min=float(req_data.get("x_min", 25.0)),
                     x_max=float(req_data.get("x_max", 185.0)),
                     y_min=float(req_data.get("y_min", 25.0)),
@@ -1613,14 +2298,16 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     probe_min_z=float(req_data.get("probe_min_z", -3.0)),
                     feed=float(req_data.get("feed", 60.0)),
                     half=str(req_data.get("half", "front")),
+                    machine_id=br.machine_id,
                 )
                 self._send_json(200, {"success": ok, **data})
                 return True
 
             if path == "/api/fluidnc_cmd":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
-                ok, msg = mod.send_fluidnc_plain_cmd(ip, req_data.get("cmd", "?").strip())
-                self._send_json(200, {"success": ok, "message": msg})
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                ok, msg = mod.send_fluidnc_plain_cmd(target_ip, req_data.get("cmd", "?").strip(), machine_id=br.machine_id)
+                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
                 return True
 
             if path == "/api/ui_config":
@@ -1646,40 +2333,57 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 return True
 
             if path == "/api/board_alignment_probe":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
-                ok, data = mod.probe_4pt_edge_alignment(ip=ip)
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                ok, data = mod.probe_4pt_edge_alignment(ip=target_ip, machine_id=br.machine_id)
                 self._send_json(200, {"success": ok, **data})
                 return True
 
             if path == "/api/cnc_connect":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 transport = req_data.get("transport")
-                ip = req_data.get("ip")
+                ip = _effective_bridge_ip(br, raw_ip, machine_id) if (raw_ip or machine_id) else None
                 serial_port = req_data.get("port") or req_data.get("serial_port")
                 baudrate = req_data.get("baudrate")
+                net_port = req_data.get("net_port")
+                firmware = req_data.get("firmware")
                 action = req_data.get("action", "connect")
-                cfg_patch = {}
-                if transport is not None:
-                    cfg_patch["cnc_transport"] = transport
-                if serial_port is not None:
-                    cfg_patch["cnc_serial_port"] = serial_port
-                if baudrate is not None:
-                    cfg_patch["cnc_baudrate"] = int(baudrate)
-                if cfg_patch:
-                    mod.save_ui_config(cfg_patch)
-                ok, msg, snap = mod.CNC_BRIDGE.connect(
+                if br.machine_id == mod.CNC_POOL.default_machine_id:
+                    cfg_patch = {}
+                    if transport is not None:
+                        cfg_patch["cnc_transport"] = transport
+                    if serial_port is not None:
+                        cfg_patch["cnc_serial_port"] = serial_port
+                    if baudrate is not None:
+                        cfg_patch["cnc_baudrate"] = int(baudrate)
+                    if cfg_patch:
+                        mod.save_ui_config(cfg_patch)
+                ok, msg, snap = br.connect(
                     transport=transport, ip=ip, serial_port=serial_port,
-                    baudrate=int(baudrate) if baudrate is not None else None, action=action,
+                    baudrate=int(baudrate) if baudrate is not None else None,
+                    action=action,
+                    firmware=firmware,
+                    net_port=int(net_port) if net_port is not None else None,
                 )
-                self._send_json(200, {"success": ok, "message": msg, "bridge": snap})
+                self._send_json(200, {"success": ok, "message": msg, "bridge": snap, "machine_id": br.machine_id})
                 return True
 
             if path == "/api/fluidnc_stream_start":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 fname = os.path.basename(req_data.get("filename", ""))
                 gcode_text = req_data.get("gcode", "")
-                is_macro = False
+                routine_id = str(req_data.get("routine_id") or "").strip()
+                is_macro = bool(req_data.get("is_macro") or routine_id)
+                if routine_id and not gcode_text:
+                    rdoc = _get_routines_col().find_one({"_id": routine_id}) or _get_routines_col().find_one({"routine_id": routine_id})
+                    if rdoc:
+                        gcode_text = rdoc.get("gcode", "")
+                        if not fname:
+                            fname = f"{rdoc.get('name', routine_id)}.gcode"
                 if not gcode_text and fname:
-                    gpath, is_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id)
+                    gpath, resolved_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id)
+                    is_macro = is_macro or resolved_macro
                     if gpath and os.path.isfile(gpath):
                         with open(gpath, "r", encoding="utf-8", errors="replace") as gf:
                             gcode_text = gf.read()
@@ -1694,25 +2398,28 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     if ucfg.get("enable_heightmap_leveling", True):
                         hm = mod.load_saved_heightmap()
                         gcode_text = mod.apply_heightmap_to_gcode(gcode_text, hm, enabled=True)
-                res_obj = mod.start_fluidnc_stream_session(ip, gcode_text, filename=fname, is_macro=is_macro)
+                res_obj = mod.start_fluidnc_stream_session(target_ip, gcode_text, filename=fname, is_macro=is_macro, machine_id=br.machine_id)
                 self._send_json(200, res_obj)
                 return True
 
             if path == "/api/fluidnc_stream_action":
-                res_obj = mod.fluidnc_stream_action(req_data.get("action", "continue"), ip=req_data.get("ip", "192.168.8.109"))
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                res_obj = mod.fluidnc_stream_action(req_data.get("action", "continue"), ip=target_ip, machine_id=br.machine_id)
                 self._send_json(200, res_obj)
                 return True
 
             if path == "/api/fluidnc_stream":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 gcode_text = req_data.get("gcode", "")
                 if not gcode_text and req_data.get("filename"):
                     gpath, _ = cnc_bridge.resolve_gcode_path(req_data["filename"], bucket_fs, job_id=job_id)
                     if gpath:
                         with open(gpath, "r", encoding="utf-8", errors="replace") as gf:
                             gcode_text = gf.read()
-                ok, msg = mod.stream_gcode_to_fluidnc(ip, gcode_text)
-                self._send_json(200, {"success": ok, "message": msg})
+                ok, msg = mod.stream_gcode_to_fluidnc(target_ip, gcode_text, machine_id=br.machine_id)
+                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
                 return True
 
             if path == "/api/printer_config":
@@ -1777,20 +2484,24 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 return True
 
             if path == "/api/send_existing_gcode":
-                ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 fname = os.path.basename(req_data.get("filename", ""))
                 target = req_data.get("target", "sd")
                 fpath, _ = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id)
                 if not fpath:
                     self._send_json(404, {"success": False, "error": f"File {fname} not found"})
                     return True
-                online, st = mod.check_fluidnc_online(ip)
-                if not online:
-                    self._send_json(200, {"success": False, "error": f"Controller offline: {st}"})
+                if br.firmware not in ("fluidnc", "klipper"):
+                    self._send_json(200, {"success": False, "error": f"File upload not supported on {br.firmware.upper()}; use Run Stream instead."})
+                    return True
+                snap = br.get_status_snapshot(probe_if_idle=True, ip=target_ip)
+                if not snap.get("online"):
+                    self._send_json(200, {"success": False, "error": f"Controller offline: {snap.get('status', 'Offline')}"})
                     return True
                 with open(fpath, "rb") as gf:
-                    ok, msg = mod.upload_gcode_to_fluidnc(ip, fname, gf.read(), target=target)
-                self._send_json(200, {"success": ok, "message": msg})
+                    ok, msg = br.upload_gcode(fname, gf.read(), target=target)
+                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
                 return True
 
         except Exception as exc:
@@ -2307,6 +3018,7 @@ class ThreadedWebAppServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def start_server(host=HOST, port=PORT):
     _sync_all_jobs_to_orders()
+    _get_seeded_machines(sync_pool=True)
     server = ThreadedWebAppServer((host, port), WebAppHandler)
     print("=" * 74)
     print("  KiBlocks PCBFab — Gerber to G-Code CAM & Manufacturing Studio")
