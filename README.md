@@ -30,8 +30,9 @@
   - Separate drill files grouped per bit diameter (`_drill_<dia>mm.gcode` + `-mirrored.gcode`), vertical relief peck pre-drilling along non-circular slots, and multi-pass endmill slot finishing.
 - **KiBlocks PCBFab Web Studio (`http://localhost:9750`)**
   - **Orders Board & Table**: Guided Gerber folder/ZIP upload, live KiCad layer previews & final board previews (including automatic contrast silkscreen pairing for Black/White/Yellow masks), auto-detected board width/length, DFM checks, and configurable static/percentage costing.
-  - **Production Jobs & Race-Line**: Real-time sheet & job progress synced with the embedded **KiBlocks PCBFab CAM Studio** dispatcher (`Tick All` / `Untick All` / per-op completion), moving completed CNC jobs through `Testing & Inspection` -> **`Shipment Stage Jobs`** -> **`Completed Jobs`** while keeping linked orders and individual board units (`PCB-xxxx-001`) synchronized.
-  - **FluidNC Wi-Fi / USB CNC Bridge**: Upload and stream G-code directly to FluidNC or download `.zip` bundles, plus JSON/ZIP full system backups.
+  - **Multi-Machine & Multi-Firmware Fleet (`Machines`)**: Save multiple CNC router profiles (`storage/data/machines.json`) with per-machine travel/milling bed limits, Y-split thresholds, Z-probe switch coordinates, and simultaneous live connections across **FluidNC** (WS/HTTP/Telnet/USB), **GRBL 1.1 / grblHAL** (USB/TCP), **Marlin CNC** (USB/TCP with `G28`/`M114`/`M410`/`M999`/`M112`), and **Klipper via Moonraker** (HTTP REST API + virtual SD uploads).
+  - **Production Jobs & Race-Line**: Select target machine profiles per job so sheet panelization uses that controller's milling bounds, monitor real-time sheet progress synced with the embedded **KiBlocks PCBFab CAM Studio** dispatcher (`Tick All` / `Untick All` / Machine Profile selector), and move completed CNC jobs through `Testing & Inspection` -> **`Shipment Stage Jobs`** -> **`Completed Jobs`** while keeping linked orders and individual board units (`PCB-xxxx-001`) synchronized.
+  - **Backups**: Export JSON collections (`orders.json`, `jobs.json`, `machines.json`, `quotation_config.json`, `themes.json`, `account.json`) or full `.zip` backups.
 
 ---
 
