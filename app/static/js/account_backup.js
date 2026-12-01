@@ -70,10 +70,11 @@ const AccountBackupView = {
           <p class="page-desc">Export MongoDB-compatible JSON collections or download a full archive of database collections and local bucket packages.</p>
         </div>
 
-        <div class="grid-4 mb-4">
+        <div class="grid-5 mb-4">
           <div class="card"><div class="field-label">Orders Stored</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.orders_count}</div></div>
           <div class="card"><div class="field-label">Jobs Stored</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.jobs_count}</div></div>
           <div class="card"><div class="field-label">Sheets Generated</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.sheets_count}</div></div>
+          <div class="card"><div class="field-label">CNC Machines</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.machines_count ?? 1}</div></div>
           <div class="card"><div class="field-label">Storage Size</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${kb} KB</div></div>
         </div>
 
@@ -90,6 +91,10 @@ const AccountBackupView = {
           <div style="display:flex; flex-wrap:wrap; gap:8px;">
             <a href="/api/backup/collection/orders" class="btn btn-secondary btn-sm">orders.json</a>
             <a href="/api/backup/collection/jobs" class="btn btn-secondary btn-sm">jobs.json</a>
+            <a href="/api/backup/collection/machines" class="btn btn-secondary btn-sm">machines.json</a>
+            <a href="/api/backup/collection/tools" class="btn btn-secondary btn-sm">tools.json</a>
+            <a href="/api/backup/collection/process_plans" class="btn btn-secondary btn-sm">process_plans.json</a>
+            <a href="/api/backup/collection/routines" class="btn btn-secondary btn-sm">routines.json</a>
             <a href="/api/backup/collection/quotation_config" class="btn btn-secondary btn-sm">quotation_config.json</a>
             <a href="/api/backup/collection/themes" class="btn btn-secondary btn-sm">themes.json</a>
             <a href="/api/backup/collection/account" class="btn btn-secondary btn-sm">account.json</a>

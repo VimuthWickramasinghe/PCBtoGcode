@@ -351,10 +351,31 @@ const OrdersView = {
         </div>
 
         <div class="card mb-4">
-          <div class="field-group mb-4" style="max-width:420px;">
-            <label class="field-label" for="cj-job-title">Job Name (Optional)</label>
-            <input id="cj-job-title" type="text" class="input" placeholder="Auto-generated if left blank">
+          <div class="grid-3 mb-3">
+            <div class="field-group">
+              <label class="field-label" for="cj-job-title">Job Name (Optional)</label>
+              <input id="cj-job-title" type="text" class="input" placeholder="Auto-generated if left blank">
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cj-machine-id">Target CNC Machine</label>
+              <select id="cj-machine-id" class="select" onchange="OrdersView._updateCreateJobPlanPreview()">
+                ${(App.state.machines || []).length === 0 ? `<option value="">Default CNC Profile</option>` : (App.state.machines || []).map(m => {
+                  const mid = m.machine_id || m._id;
+                  const wa = m.work_area || {};
+                  const ep = (m.transport || 'auto') === 'usb' ? `USB ${m.serial_port || 'auto'}` : `${m.host || '192.168.8.109'}`;
+                  return `<option value="${App.esc(mid)}" ${m.is_default ? 'selected' : ''}>${App.esc(m.name)} (${App.esc((m.firmware || 'fluidnc').toUpperCase())} &middot; ${App.esc(ep)} &middot; Mill ${wa.bed_milling_x_mm || 260}&times;${wa.bed_milling_y_mm || 165} mm)</option>`;
+                }).join('')}
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="cj-plan-id">Plan Processor (Milling Order)</label>
+              <select id="cj-plan-id" class="select" onchange="OrdersView._updateCreateJobPlanPreview()">
+                <option value="">Follow Machine's Assigned Plan</option>
+                ${(App.state.tooling?.plans || []).map(p => `<option value="${App.esc(p.plan_id)}">${App.esc(p.name)}</option>`).join('')}
+              </select>
+            </div>
           </div>
+          <div id="cj-plan-preview" class="field-hint mono mb-4" style="padding:7px 10px; border-radius:6px; background:var(--bg-sidebar); border:1px solid var(--border-hairline);"></div>
 
           <h3 style="margin:0 0 12px 0; font-size:15px; font-weight:600;">Select Verified Orders</h3>
           ${verified.length === 0 ? `
@@ -397,7 +418,43 @@ const OrdersView = {
         </div>
       </div>
     `;
+    this._updateCreateJobPlanPreview();
     App.hydrateIcons(vp);
+  },
+
+  async _updateCreateJobPlanPreview() {
+    const el = document.getElementById('cj-plan-preview');
+    if (!el) return;
+    const mid = (document.getElementById('cj-machine-id')?.value || '').trim();
+    const pid = (document.getElementById('cj-plan-id')?.value || '').trim();
+    const m = (App.state.machines || []).find(x => (x.machine_id || x._id) === mid);
+    const ep = m ? ((m.transport || 'auto') === 'usb' ? `USB ${m.serial_port || 'auto'}` : `${m.host || ''}${m.net_port && Number(m.net_port) !== 80 ? ':' + m.net_port : ''}`) : '';
+    const mInfo = m ? `${m.name} (${(m.firmware || 'fluidnc').toUpperCase()} · ${ep}) | ` : '';
+    const plans = App.state.tooling?.plans || [];
+    const effPid = pid || m?.process_plan_id || App.state.tooling?.default_plan_id;
+    const plan = plans.find(p => p.plan_id === effPid) || plans[0];
+    const seqTxt = plan
+      ? `Plan "${plan.name}": ${(plan.stages || []).filter(s => s.enabled !== false).map((s, i) => `${i + 1}. ${s.label}`).join(' -> ') || 'No enabled steps'}`
+      : 'Milling order: Default Pipeline Sequence';
+    const orderIds = Array.from(App.state.selectedOrderIds || []);
+    el.innerHTML = `${App.esc(mInfo + seqTxt)}<div id="cj-smart-tool-line" style="margin-top:4px; color:var(--accent);">Resolving smart tool selection for ${orderIds.length} selected order(s)...</div>`;
+
+    try {
+      const res = await fetch('/api/tools/preview_selection', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ machine_id: mid, plan_id: effPid, order_ids: orderIds }),
+      });
+      const out = await res.json();
+      const lineEl = document.getElementById('cj-smart-tool-line');
+      if (!lineEl || !out.success) return;
+      const tm = out.tool_meta || {};
+      const dc = out.drilling_catalog || [];
+      const hints = out.smart_summary?.hints || {};
+      const pitchBadge = hints.is_fine_pitch ? ' [Fine-Pitch PCB Detected]' : '';
+      lineEl.innerHTML = `<strong>Smart Tools${App.esc(pitchBadge)}:</strong>`
+        + (typeof Icons !== 'undefined' && Icons.toolPreviewChipsHtml ? Icons.toolPreviewChipsHtml(tm, dc) : '');
+    } catch (_) {}
   },
 
   toggleCreateJobSelect(orderId, checked) {
@@ -405,6 +462,7 @@ const OrdersView = {
     else App.state.selectedOrderIds.delete(orderId);
     const ft = document.getElementById('cj-footer');
     if (ft) { ft.innerHTML = this._renderCreateJobFooterHtml(); App.hydrateIcons(ft); }
+    this._updateCreateJobPlanPreview();
   },
 
   _renderCreateJobFooterHtml() {
@@ -421,10 +479,12 @@ const OrdersView = {
     const orderIds = Array.from(App.state.selectedOrderIds);
     if (!orderIds.length) return;
     const title = (document.getElementById('cj-job-title')?.value || '').trim();
+    const machineId = (document.getElementById('cj-machine-id')?.value || '').trim();
+    const planId = (document.getElementById('cj-plan-id')?.value || '').trim();
     const res = await fetch('/api/jobs/create', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ order_ids: orderIds, title }),
+      body: JSON.stringify({ order_ids: orderIds, title, machine_id: machineId || undefined, plan_id: planId || undefined }),
     });
     const out = await res.json();
     if (!out.success) {

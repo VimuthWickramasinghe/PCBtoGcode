@@ -12,13 +12,37 @@ const JobsRaceLine = {
     if (this._listenerAttached) return;
     this._listenerAttached = true;
     window.addEventListener('message', async ev => {
-      if (ev.data && ev.data.type === 'job_progress_updated' && ev.data.job_id) {
+      if (!ev.data) return;
+      if ((ev.data.type === 'job_progress_updated' || ev.data.type === 'job_machine_changed') && ev.data.job_id) {
         await App.refreshData();
         if (App.state.activeView === 'jobs/detail' && App.state.activeJobId === ev.data.job_id) {
           this.refreshJobStripOnly(ev.data.job_id);
+        } else if (App.state.activeView === 'jobs') {
+          this.render(document.getElementById('app-viewport'));
         }
       }
     });
+  },
+
+  _machineEndpointLabel(m) {
+    if (!m) return '';
+    const fw = (m.firmware || 'fluidnc').toUpperCase();
+    if ((m.transport || 'auto') === 'usb') return `${fw} · USB ${m.serial_port || 'auto'}`;
+    const port = Number(m.net_port || (m.firmware === 'klipper' ? 7125 : 80));
+    const hostPort = (m.firmware === 'klipper' || (port !== 80 && port > 0)) ? `${m.host}:${port}` : (m.host || '192.168.8.109');
+    return `${fw} · ${hostPort}`;
+  },
+
+  _resolveJobMachine(job) {
+    const machines = App.state.machines || [];
+    const mid = job?.assigned_machine_id;
+    return (
+      (mid && machines.find(m => (m.machine_id || m._id) === mid)) ||
+      job?.assigned_machine_snapshot ||
+      machines.find(m => m.is_default) ||
+      machines[0] ||
+      null
+    );
   },
 
   stageLabel(st) {
@@ -265,13 +289,16 @@ const JobsRaceLine = {
           const pct = j.progress_percent || 0;
           const sheets = j.sheets || [];
           const fc = j.final_costing || {};
+          const jm = this._resolveJobMachine(j);
+          const mTag = jm ? `${jm.name || j.assigned_machine_name || 'CNC'} (${this._machineEndpointLabel(jm)})` : (j.assigned_machine_name || '');
           return `
             <div class="raceline-row" style="cursor:pointer;" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">
               <div class="raceline-track-grid">
                 <div>
-                  <div style="display:flex; align-items:center; gap:8px;">
+                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
                     <span class="mono" style="font-weight:700; font-size:14px;">${App.esc(j.job_id)}</span>
                     <span class="field-hint mono">${sheets.length} sheet(s) &middot; ${j.total_units || 0} pcs</span>
+                    ${mTag ? `<span class="pill pill-design_verified mono" style="font-size:10.5px;">${App.esc(mTag)}</span>` : ''}
                   </div>
                   <div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">${App.esc(j.title || '')}</div>
                 </div>
@@ -328,8 +355,11 @@ const JobsRaceLine = {
     `;
   },
 
-  renderJobDetail(vp, jobId) {
+  async renderJobDetail(vp, jobId) {
     this._ensureIframeSyncListener();
+    if (!App.state.machines || App.state.machines.length === 0) {
+      await App.loadMachines(false);
+    }
     const job = App.state.jobs.find(j => j.job_id === jobId || j._id === jobId);
     if (!job) {
       vp.innerHTML = `<div class="page-container"><div class="card">Job not found. <button class="btn btn-secondary btn-sm" onclick="App.switchView('jobs')">Back to Jobs</button></div></div>`;
@@ -339,11 +369,16 @@ const JobsRaceLine = {
     const bar = document.getElementById('top-action-bar');
     bar.innerHTML = this._renderTopDetailActions(job);
 
-    const dashUrl = job.dashboard_url || `/bucket/job/${encodeURIComponent(job.job_id)}/guides/index.html`;
+    const effMachine = this._resolveJobMachine(job);
+    const targetMid = job.assigned_machine_id || effMachine?.machine_id || '';
+    const dashBase = job.dashboard_url || `/bucket/job/${encodeURIComponent(job.job_id)}/guides/index.html`;
+    const dashUrl = targetMid
+      ? `${dashBase}${dashBase.includes('?') ? '&' : '?'}machine_id=${encodeURIComponent(targetMid)}`
+      : dashBase;
 
     vp.innerHTML = `
       <div class="page-container" style="max-width:1440px;">
-        <!-- Live Sheet Progress Strip (updates in real time as Dispatch G-code boxes are checked) -->
+        <!-- Live Sheet Progress & Target CNC Machine Selector Strip -->
         <div id="job-detail-strip" class="mb-3">
           ${this._renderJobStripHtml(job)}
         </div>
@@ -360,13 +395,36 @@ const JobsRaceLine = {
 
   _renderJobStripHtml(job) {
     const fc = job.final_costing || {};
+    const machines = App.state.machines || [];
+    const activeMachine = this._resolveJobMachine(job);
+    const activeMid = activeMachine?.machine_id || activeMachine?._id || job.assigned_machine_id || '';
+    const wa = activeMachine?.work_area || {};
+    const toolsSum = job.assigned_tools_summary || {};
+    const toolEntries = Object.entries(toolsSum).map(([role, t]) => `${role}: ${t.name || t.tool_id} (${t.tool_dia_mm}mm)`).join(' | ');
+    const epLbl = this._machineEndpointLabel(activeMachine);
     return `
       <div class="card" style="padding:12px 16px;">
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-          <div style="display:flex; align-items:center; gap:10px;">
+          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
             <strong class="mono" style="font-size:15px;">${App.esc(job.job_id)}</strong>
             <span style="font-weight:600;">${App.esc(job.title || '')}</span>
             <span class="pill pill-${job.status}">${this.stageLabel(job.status)}</span>
+            ${job.assigned_plan_name ? `<span class="pill pill-in_production" title="${App.esc(toolEntries || 'Milling Plan Processor')}">${App.esc(job.assigned_plan_name)}${Object.keys(toolsSum).length ? ` &middot; ${Object.keys(toolsSum).length} Tools` : ''}</span>` : ''}
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <label for="job-detail-machine-select" class="field-hint" style="font-weight:600;">Milling CNC:</label>
+            <select id="job-detail-machine-select" class="select" style="width:auto; min-width:240px; height:30px; font-size:12px;" onchange="JobsRaceLine.onSelectJobMachine('${App.esc(job.job_id)}', this.value)">
+              ${machines.length === 0
+                ? `<option value="${App.esc(activeMid)}">${App.esc(job.assigned_machine_name || 'Default CNC')}</option>`
+                : machines.map(m => {
+                    const mid = m.machine_id || m._id;
+                    return `<option value="${App.esc(mid)}" ${mid === activeMid ? 'selected' : ''}>${App.esc(m.name)} (${App.esc(this._machineEndpointLabel(m))})</option>`;
+                  }).join('')}
+            </select>
+            ${epLbl ? `<span class="pill pill-design_verified mono" style="font-size:11px;" title="Bed ${wa.bed_travel_x_mm || 275}x${wa.bed_travel_y_mm || 170}mm">${App.esc(epLbl)}</span>` : ''}
+            <button type="button" id="btn-job-reslice" class="btn btn-secondary btn-sm" onclick="JobsRaceLine.regenerateForMachine('${App.esc(job.job_id)}')" title="Re-generate G-code &amp; CAM Studio using this machine's IP, bed dimensions, Z-probe, tools &amp; plan">
+              Re-Slice for Machine
+            </button>
           </div>
           <div class="mono field-hint" style="display:flex; gap:14px;">
             <span>Progress: <strong>${job.progress_percent || 0}%</strong></span>
@@ -393,6 +451,56 @@ const JobsRaceLine = {
         </div>
       </div>
     `;
+  },
+
+  async onSelectJobMachine(jobId, machineId) {
+    if (!machineId) return;
+    try {
+      const res = await fetch('/api/jobs/assign_machine', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: jobId, machine_id: machineId }),
+      });
+      const out = await res.json();
+      if (out.success && out.job) {
+        const idx = (App.state.jobs || []).findIndex(j => j.job_id === jobId || j._id === jobId);
+        if (idx >= 0) App.state.jobs[idx] = out.job;
+        this.refreshJobStripOnly(jobId);
+        const ifr = document.getElementById('job-cam-iframe');
+        if (ifr && ifr.contentWindow) {
+          ifr.contentWindow.postMessage({ type: 'select_machine', machine_id: machineId }, '*');
+        }
+      }
+    } catch (e) {
+      console.warn('Assign job machine failed:', e);
+    }
+  },
+
+  async regenerateForMachine(jobId) {
+    const sel = document.getElementById('job-detail-machine-select');
+    const machineId = (sel?.value || '').trim();
+    const btn = document.getElementById('btn-job-reslice');
+    if (btn) { btn.disabled = true; btn.textContent = 'Re-Slicing...'; }
+    try {
+      const res = await fetch('/api/jobs/regenerate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ job_id: jobId, machine_id: machineId || undefined }),
+      });
+      const out = await res.json();
+      if (!out.success) {
+        alert(out.error || 'Could not re-generate job for selected machine.');
+        return;
+      }
+      await App.refreshData();
+      if (App.state.activeView === 'jobs/detail' && App.state.activeJobId === jobId) {
+        this.renderJobDetail(document.getElementById('app-viewport'), jobId);
+      }
+    } catch (e) {
+      alert('Error regenerating job: ' + e);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Re-Slice for Machine'; }
+    }
   },
 
   refreshJobStripOnly(jobId) {
