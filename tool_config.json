@@ -19,7 +19,9 @@
     "drill_feed": 150.0,
     "safe_z": 5.0,
     "tool_change_z": 20.0,
-    "spindle_speed": 10000
+    "spindle_speed": 10000,
+    "plunge_rate": 80.0,
+    "peck_step": 0.4
   },
   "slot_milling": {
     "tool_dia": 1.0,
@@ -41,5 +43,22 @@
   },
   "general": {
     "margin": 0.0
+  },
+  "clearing": {
+    "tool_dia": 1.0,
+    "cut_depth": -0.04,
+    "feed_rate": 450.0,
+    "plunge_rate": 80.0,
+    "safe_z": 5.0,
+    "spindle_speed": 10000,
+    "stepover": 0.55
+  },
+  "mask_clear": {
+    "tool_dia": 0.4,
+    "cut_depth": -0.06,
+    "feed_rate": 300.0,
+    "plunge_rate": 80.0,
+    "safe_z": 5.0,
+    "spindle_speed": 10000
   }
 }

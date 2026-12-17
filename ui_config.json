@@ -6,8 +6,9 @@
   "enable_zero_work_btn": true,
   "enable_pcb_z_offset": true,
   "enable_heightmap_leveling": true,
+  "skip_workpiece_homing": true,
   "pcb_thickness_mm": 1.6,
-  "z_switch_above_bed_mm": 7.2,
+  "z_switch_above_bed_mm": 5.65,
   "cnc_transport": "auto",
   "cnc_serial_port": "auto",
   "cnc_baudrate": 115200

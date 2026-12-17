@@ -209,13 +209,16 @@ const JobsRaceLine = {
                     <td>${this._renderJobBoardsBadges(j, fallbackStatus)}</td>
                     <td class="mono">
                       <strong>${App.esc(fc.symbol || '')}${fc.final_cost ?? 0}</strong>
-                      <div class="field-hint">${fc.total_time_minutes || 0} min CNC</div>
+                      <div class="field-hint" title="${App.esc(fc.kinematics_summary || 'Estimated machining time')}">${App.esc(fc.formatted_time || `${fc.total_time_minutes || 0} min`)} CNC</div>
                     </td>
                     <td><span class="pill pill-${App.esc(j.status)}">${App.esc(this.stageLabel(j.status))}</span></td>
                     <td onclick="event.stopPropagation();">
                       <div style="display:flex; gap:6px; flex-wrap:wrap;">
                         ${stageKind === 'shipping' ? `<button type="button" class="btn btn-primary btn-sm" onclick="JobsRaceLine.advanceStatus('${App.esc(j.job_id)}', 'done')">Mark Completed</button>` : ''}
-                        <button type="button" class="btn btn-secondary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open Studio</button>
+                        <button type="button" class="btn btn-secondary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open Tab</button>
+                        <a href="${App.esc(this.jobDashboardUrl(j))}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" title="Open CAM Studio in new browser tab">
+                          <span data-icon="externalLink"></span>
+                        </a>
                         <a href="/bucket/download/gcode/${encodeURIComponent(j.job_id)}" class="btn btn-secondary btn-sm">G-Code ZIP</a>
                         ${stageKind === 'done' ? `<button type="button" class="btn btn-danger btn-sm" onclick="JobsRaceLine.deleteJob('${App.esc(j.job_id)}')">Delete</button>` : ''}
                       </div>
@@ -260,7 +263,10 @@ const JobsRaceLine = {
                   <td onclick="event.stopPropagation();">
                     <div style="display:flex; gap:6px; flex-wrap:wrap;">
                       ${j.status === 'testing_inspection' ? `<button type="button" class="btn btn-primary btn-sm" onclick="JobsRaceLine.advanceStatus('${App.esc(j.job_id)}', 'shipping')">Move to Shipping</button>` : ''}
-                      <button type="button" class="btn btn-primary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open Studio</button>
+                      <button type="button" class="btn btn-primary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open Tab</button>
+                      <a href="${App.esc(this.jobDashboardUrl(j))}" target="_blank" rel="noopener" class="btn btn-ghost btn-sm" title="Open CAM Studio in new browser tab">
+                        <span data-icon="externalLink"></span>
+                      </a>
                       <a href="/bucket/download/gcode/${encodeURIComponent(j.job_id)}" class="btn btn-secondary btn-sm">G-Code ZIP</a>
                       <button type="button" class="btn btn-danger btn-sm" onclick="JobsRaceLine.deleteJob('${App.esc(j.job_id)}')">Delete</button>
                     </div>
@@ -294,13 +300,13 @@ const JobsRaceLine = {
           return `
             <div class="raceline-row" style="cursor:pointer;" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">
               <div class="raceline-track-grid">
-                <div>
-                  <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+                <div style="min-width:0;">
+                  <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; min-width:0;">
                     <span class="mono" style="font-weight:700; font-size:14px;">${App.esc(j.job_id)}</span>
                     <span class="field-hint mono">${sheets.length} sheet(s) &middot; ${j.total_units || 0} pcs</span>
-                    ${mTag ? `<span class="pill pill-design_verified mono" style="font-size:10.5px;">${App.esc(mTag)}</span>` : ''}
+                    ${mTag ? `<span class="pill pill-design_verified mono" style="font-size:10.5px; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${App.esc(mTag)}">${App.esc(mTag)}</span>` : ''}
                   </div>
-                  <div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px;">${App.esc(j.title || '')}</div>
+                  <div style="font-size:12.5px; color:var(--text-secondary); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${App.esc(j.title || '')}</div>
                 </div>
 
                 <div class="race-lane">
@@ -314,12 +320,15 @@ const JobsRaceLine = {
 
                 <div class="mono" style="font-size:12.5px;">
                   <strong>${App.esc(fc.symbol || '')}${fc.final_cost ?? 0}</strong>
-                  <div class="field-hint">${fc.total_time_minutes || 0} min CNC</div>
+                  <div class="field-hint" title="${App.esc(fc.kinematics_summary || 'Estimated machining time')}">${App.esc(fc.formatted_time || `${fc.total_time_minutes || 0} min`)} CNC</div>
                 </div>
 
                 <div style="display:flex; gap:6px; justify-content:flex-end; flex-wrap:wrap;" onclick="event.stopPropagation();">
                   ${j.status === 'testing_inspection' ? `<button type="button" class="btn btn-primary btn-sm" onclick="JobsRaceLine.advanceStatus('${App.esc(j.job_id)}', 'shipping')">Move to Shipping</button>` : ''}
-                  <button type="button" class="btn btn-primary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open</button>
+                  <button type="button" class="btn btn-primary btn-sm" onclick="App.switchView('jobs/detail', '${App.esc(j.job_id)}')">Open Tab</button>
+                  <a href="${App.esc(this.jobDashboardUrl(j))}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" title="Open CAM Studio in new browser tab">
+                    <span data-icon="externalLink"></span>
+                  </a>
                   <button type="button" class="btn btn-danger btn-sm" onclick="JobsRaceLine.deleteJob('${App.esc(j.job_id)}')" title="Delete Job">
                     <span data-icon="trash"></span>
                   </button>
@@ -341,17 +350,30 @@ const JobsRaceLine = {
     `;
   },
 
+  jobDashboardUrl(job) {
+    const effMachine = this._resolveJobMachine(job);
+    const targetMid = job?.assigned_machine_id || effMachine?.machine_id || '';
+    const dashBase = job?.dashboard_url || `/bucket/job/${encodeURIComponent(job?.job_id || '')}/guides/index.html`;
+    return targetMid
+      ? `${dashBase}${dashBase.includes('?') ? '&' : '?'}machine_id=${encodeURIComponent(targetMid)}`
+      : dashBase;
+  },
+
   _renderTopDetailActions(job) {
+    const dashUrl = this.jobDashboardUrl(job);
     return `
-      <button type="button" class="btn btn-secondary btn-sm" onclick="App.switchView('jobs')">
-        <span data-icon="arrowLeft"></span><span>All Jobs</span>
-      </button>
+      <a href="${App.esc(dashUrl)}" target="_blank" rel="noopener" class="btn btn-secondary btn-sm" title="Pop out CAM Studio into a dedicated browser tab">
+        <span data-icon="externalLink"></span><span>New Browser Tab</span>
+      </a>
       <a href="/bucket/download/gcode/${encodeURIComponent(job.job_id)}" class="btn btn-secondary btn-sm">
-        <span data-icon="download"></span><span>Download G-Code (.zip)</span>
+        <span data-icon="download"></span><span>G-Code (.zip)</span>
       </a>
       ${job.status === 'testing_inspection' ? `<button type="button" class="btn btn-primary btn-sm" onclick="JobsRaceLine.advanceStatus('${App.esc(job.job_id)}', 'shipping')">Move to Shipping</button>` : ''}
       ${job.status === 'shipping' ? `<button type="button" class="btn btn-primary btn-sm" onclick="JobsRaceLine.advanceStatus('${App.esc(job.job_id)}', 'done')">Mark Completed</button>` : ''}
       ${job.status === 'done' ? `<button type="button" class="btn btn-danger btn-sm" onclick="JobsRaceLine.deleteJob('${App.esc(job.job_id)}')">Delete Completed Job</button>` : ''}
+      <button type="button" class="btn btn-ghost btn-sm" onclick="App.closeJobTab('${App.esc(job.job_id)}')" title="Close ${App.esc(job.job_id)} tab">
+        <span data-icon="close"></span>
+      </button>
     `;
   },
 
@@ -369,28 +391,37 @@ const JobsRaceLine = {
     const bar = document.getElementById('top-action-bar');
     bar.innerHTML = this._renderTopDetailActions(job);
 
-    const effMachine = this._resolveJobMachine(job);
-    const targetMid = job.assigned_machine_id || effMachine?.machine_id || '';
-    const dashBase = job.dashboard_url || `/bucket/job/${encodeURIComponent(job.job_id)}/guides/index.html`;
-    const dashUrl = targetMid
-      ? `${dashBase}${dashBase.includes('?') ? '&' : '?'}machine_id=${encodeURIComponent(targetMid)}`
-      : dashBase;
+    const dashUrl = this.jobDashboardUrl(job);
 
     vp.innerHTML = `
-      <div class="page-container" style="max-width:1440px;">
-        <!-- Live Sheet Progress & Target CNC Machine Selector Strip -->
-        <div id="job-detail-strip" class="mb-3">
+      <div class="job-tab-shell">
+        <div id="job-detail-strip" class="job-tab-subbar">
           ${this._renderJobStripHtml(job)}
         </div>
-
-        <!-- Embedded gcode_paralel_manufacture.py CAM Studio (Gerber Inspection, Units, Sheets, Dispatch, CNC Bed, Macros; Checklist removed) -->
-        <div class="cam-iframe-wrap">
-          <iframe id="job-cam-iframe" src="${App.esc(dashUrl)}" title="gcode_paralel_manufacture CAM Studio"></iframe>
-        </div>
+        <iframe id="job-cam-iframe" class="job-tab-frame" src="${App.esc(dashUrl)}" title="${App.esc(job.job_id)} CAM Studio"></iframe>
       </div>
     `;
     App.hydrateIcons(vp);
     App.hydrateIcons(bar);
+    const activeM = this._resolveJobMachine(job);
+    if (activeM) this.refreshJobTimeEstimate(job.job_id, activeM.machine_id || activeM._id || '');
+  },
+
+  async refreshJobTimeEstimate(jobId, machineId) {
+    if (!jobId) return;
+    try {
+      const qs = new URLSearchParams({ job_id: jobId });
+      if (machineId) qs.set('machine_id', machineId);
+      const res = await fetch(`/api/jobs/estimate_time?${qs.toString()}`, { cache: 'no-store' });
+      const out = await res.json();
+      if (!out.success || !out.estimate) return;
+      const el = document.getElementById('job-est-time-pill');
+      if (el) {
+        const est = out.estimate;
+        el.textContent = `Est. ${est.formatted} (${out.final_costing?.symbol || ''}${out.final_costing?.final_cost ?? ''})`;
+        el.title = `Machine: ${est.machine_name} | ${est.kinematics_summary} | Motion ${est.motion_formatted} + Setup/M0 ${est.setup_formatted}`;
+      }
+    } catch (_) {}
   },
 
   _renderJobStripHtml(job) {
@@ -399,56 +430,44 @@ const JobsRaceLine = {
     const activeMachine = this._resolveJobMachine(job);
     const activeMid = activeMachine?.machine_id || activeMachine?._id || job.assigned_machine_id || '';
     const wa = activeMachine?.work_area || {};
+    const kin = activeMachine?.kinematics || {};
+    const kinTip = kin.max_rate_x_mm_min
+      ? `X/Y ${Math.round(kin.max_rate_x_mm_min)}×${Math.round(kin.max_rate_y_mm_min || kin.max_rate_x_mm_min)} Z${Math.round(kin.max_rate_z_mm_min || 600)} mm/min · Accel ${Math.round(kin.accel_x_mm_s2 || 150)} mm/s²`
+      : (fc.kinematics_summary || '');
+    const te = job.time_estimate || {};
+    const timeLabel = te.formatted || fc.formatted_time || `${fc.total_time_minutes || 0} min`;
+    const timeTitle = `Machine: ${activeMachine?.name || 'CNC'} | ${kinTip}${te.motion_formatted ? ` | Motion ${te.motion_formatted} + Setup ${te.setup_formatted}` : ''}`;
     const toolsSum = job.assigned_tools_summary || {};
     const toolEntries = Object.entries(toolsSum).map(([role, t]) => `${role}: ${t.name || t.tool_id} (${t.tool_dia_mm}mm)`).join(' | ');
     const epLbl = this._machineEndpointLabel(activeMachine);
     return `
-      <div class="card" style="padding:12px 16px;">
-        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:10px;">
-          <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
-            <strong class="mono" style="font-size:15px;">${App.esc(job.job_id)}</strong>
-            <span style="font-weight:600;">${App.esc(job.title || '')}</span>
-            <span class="pill pill-${job.status}">${this.stageLabel(job.status)}</span>
-            ${job.assigned_plan_name ? `<span class="pill pill-in_production" title="${App.esc(toolEntries || 'Milling Plan Processor')}">${App.esc(job.assigned_plan_name)}${Object.keys(toolsSum).length ? ` &middot; ${Object.keys(toolsSum).length} Tools` : ''}</span>` : ''}
-          </div>
-          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-            <label for="job-detail-machine-select" class="field-hint" style="font-weight:600;">Milling CNC:</label>
-            <select id="job-detail-machine-select" class="select" style="width:auto; min-width:240px; height:30px; font-size:12px;" onchange="JobsRaceLine.onSelectJobMachine('${App.esc(job.job_id)}', this.value)">
-              ${machines.length === 0
-                ? `<option value="${App.esc(activeMid)}">${App.esc(job.assigned_machine_name || 'Default CNC')}</option>`
-                : machines.map(m => {
-                    const mid = m.machine_id || m._id;
-                    return `<option value="${App.esc(mid)}" ${mid === activeMid ? 'selected' : ''}>${App.esc(m.name)} (${App.esc(this._machineEndpointLabel(m))})</option>`;
-                  }).join('')}
-            </select>
-            ${epLbl ? `<span class="pill pill-design_verified mono" style="font-size:11px;" title="Bed ${wa.bed_travel_x_mm || 275}x${wa.bed_travel_y_mm || 170}mm">${App.esc(epLbl)}</span>` : ''}
-            <button type="button" id="btn-job-reslice" class="btn btn-secondary btn-sm" onclick="JobsRaceLine.regenerateForMachine('${App.esc(job.job_id)}')" title="Re-generate G-code &amp; CAM Studio using this machine's IP, bed dimensions, Z-probe, tools &amp; plan">
-              Re-Slice for Machine
-            </button>
-          </div>
-          <div class="mono field-hint" style="display:flex; gap:14px;">
-            <span>Progress: <strong>${job.progress_percent || 0}%</strong></span>
-            <span>Units: <strong>${job.total_units || 0} pcs</strong></span>
-            <span>Final CNC Cost: <strong>${App.esc(fc.symbol || '')}${fc.final_cost ?? 0}</strong> (${fc.total_time_minutes || 0} min)</span>
-          </div>
-        </div>
-
-        <div class="sheet-strip-grid">
-          ${(job.sheets || []).map(sh => `
-            <div class="card-subtle" style="padding:8px 12px;">
-              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-                <strong class="mono" style="font-size:12.5px;">${App.esc(sh.title || sh.sheet_id)}</strong>
-                <span class="pill pill-${sh.status}" style="font-size:10.5px;">${sh.progress_percent || 0}% &middot; ${this.stageLabel(sh.status)}</span>
-              </div>
-              <div class="race-track-bar" style="height:6px; margin-bottom:6px;">
-                <div class="race-track-fill" style="width:${sh.progress_percent || 0}%;"></div>
-              </div>
-              <div class="field-hint mono" style="font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" title="${App.esc((sh.packed_units || []).map(u => u.unit_id).join(', '))}">
-                Units: ${(sh.packed_units || []).map(u => u.unit_id).join(', ') || 'None'}
-              </div>
-            </div>
-          `).join('')}
-        </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <span class="pill pill-${job.status}">${this.stageLabel(job.status)}</span>
+        ${job.assigned_plan_name ? `<span class="pill pill-in_production" title="${App.esc(toolEntries || 'Milling Plan Processor')}">${App.esc(job.assigned_plan_name)}${Object.keys(toolsSum).length ? ` &middot; ${Object.keys(toolsSum).length} Tools` : ''}</span>` : ''}
+        ${(job.sheets || []).map(sh => `
+          <span class="pill pill-${sh.status} mono" style="font-size:11px;" title="${App.esc((sh.packed_units || []).map(u => u.unit_id).join(', '))}">
+            ${App.esc(sh.sheet_id)}: ${sh.progress_percent || 0}% (${(sh.packed_units || []).length || 0} pcs)
+          </span>
+        `).join('')}
+      </div>
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <label for="job-detail-machine-select" class="field-hint" style="font-weight:600;">CNC:</label>
+        <select id="job-detail-machine-select" class="select" style="width:auto; min-width:210px; height:28px; font-size:12px;" onchange="JobsRaceLine.onSelectJobMachine('${App.esc(job.job_id)}', this.value)">
+          ${machines.length === 0
+            ? `<option value="${App.esc(activeMid)}">${App.esc(job.assigned_machine_name || 'Default CNC')}</option>`
+            : machines.map(m => {
+                const mid = m.machine_id || m._id;
+                return `<option value="${App.esc(mid)}" ${mid === activeMid ? 'selected' : ''}>${App.esc(m.name)} (${App.esc(this._machineEndpointLabel(m))})</option>`;
+              }).join('')}
+        </select>
+        ${epLbl ? `<span class="pill pill-design_verified mono" style="font-size:11px;" title="Bed ${wa.bed_travel_x_mm || 275}x${wa.bed_travel_y_mm || 170}mm · ${App.esc(kinTip)}">${App.esc(epLbl)}</span>` : ''}
+        <span id="job-est-time-pill" class="pill pill-in_production mono" style="font-size:11px;" title="${App.esc(timeTitle)}">Est. ${App.esc(timeLabel)} (${App.esc(fc.symbol || '')}${fc.final_cost ?? 0})</span>
+        <button type="button" id="btn-job-reslice" class="btn btn-secondary btn-sm" onclick="JobsRaceLine.regenerateForMachine('${App.esc(job.job_id)}')" title="Re-generate G-code &amp; CAM Studio using this machine's IP, bed dimensions, Z-probe, tools &amp; plan">
+          Re-Slice for Machine
+        </button>
+        <span class="mono field-hint" style="font-size:11.5px;">
+          <strong>${job.progress_percent || 0}%</strong> &middot; ${job.total_units || 0} pcs
+        </span>
       </div>
     `;
   },
@@ -508,11 +527,14 @@ const JobsRaceLine = {
     const el = document.getElementById('job-detail-strip');
     if (job && el) el.innerHTML = this._renderJobStripHtml(job);
     if (job) {
-      const bar = document.getElementById('top-action-bar');
-      if (bar) {
-        bar.innerHTML = this._renderTopDetailActions(job);
-        App.hydrateIcons(bar);
+      if (App.state.activeView === 'jobs/detail' && App.state.activeJobId === jobId) {
+        const bar = document.getElementById('top-action-bar');
+        if (bar) {
+          bar.innerHTML = this._renderTopDetailActions(job);
+          App.hydrateIcons(bar);
+        }
       }
+      App.renderJobTabs();
     }
   },
 
@@ -537,6 +559,7 @@ const JobsRaceLine = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ job_id: jobId }),
     });
+    if (typeof App.closeJobTab === 'function') App.closeJobTab(jobId, false);
     await App.refreshData();
     App.switchView('jobs');
   },

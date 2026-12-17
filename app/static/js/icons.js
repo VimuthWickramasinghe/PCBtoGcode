@@ -44,6 +44,7 @@ const Icons = {
   tooling: () => Icons._wrap('<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>', 15),
   arrowUp: () => Icons._wrap('<line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/>', 13),
   arrowDown: () => Icons._wrap('<line x1="12" y1="5" x2="12" y2="19"/><polyline points="19 12 12 19 5 12"/>', 13),
+  externalLink: () => Icons._wrap('<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>', 13),
 
   toolBitSvg(tool, opts = {}) {
     const t = tool || {};
@@ -201,15 +202,20 @@ const Icons = {
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
     const drlTxt = dc.length > 1
       ? `${dc.length} sizes (${dc.map(d => `${d.tool_dia_mm}mm`).join(', ')})`
-      : (tm.drilling ? `${tm.drilling.name} (${tm.drilling.tool_dia_mm}mm)` : 'Default');
+      : (tm.drilling ? `${tm.drilling.name} (${tm.drilling.tool_dia_mm}mm)` : 'None');
+    const roleTxt = (t) => {
+      if (!t || !t.name) return '--';
+      return t.adapted_from ? `${t.name} (Adapted)` : t.name;
+    };
     const items = [
-      { label: 'Iso', t: tm.isolation, txt: tm.isolation?.name || '--', col: 'var(--accent)' },
-      { label: 'Clear', t: tm.clearing, txt: tm.clearing?.name || '--', col: 'var(--text-primary)' },
+      { label: 'Iso', t: tm.isolation, txt: roleTxt(tm.isolation), col: 'var(--accent)' },
+      { label: 'Clear', t: tm.clearing, txt: roleTxt(tm.clearing), col: 'var(--text-primary)' },
+      { label: 'Mask', t: tm.mask_clear, txt: roleTxt(tm.mask_clear), col: 'var(--text-primary)' },
       { label: 'Drills', t: tm.drilling, txt: drlTxt, col: 'var(--ok-fg)' },
-      { label: 'Cutout', t: tm.cutout, txt: tm.cutout?.name || '--', col: 'var(--text-primary)' },
+      { label: 'Cutout', t: tm.cutout, txt: roleTxt(tm.cutout), col: 'var(--text-primary)' },
     ];
     return `<div style="display:flex; flex-wrap:wrap; gap:6px; margin-top:4px;">${items.map(it => `
-      <span style="display:inline-flex; align-items:center; gap:5px; padding:3px 6px; border-radius:6px; background:var(--bg-surface); border:1px solid var(--border-hairline);">
+      <span title="${esc(it.t?.reason || '')}" style="display:inline-flex; align-items:center; gap:5px; padding:3px 6px; border-radius:6px; background:var(--bg-surface); border:1px solid var(--border-hairline);">
         ${it.t ? Icons.toolBitSvg(it.t, { size: 'mini' }) : ''}
         <span><strong style="color:${it.col};">${it.label}:</strong> ${esc(it.txt)}</span>
       </span>

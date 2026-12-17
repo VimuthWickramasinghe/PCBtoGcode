@@ -73,14 +73,14 @@ const AccountBackupView = {
         <div class="grid-5 mb-4">
           <div class="card"><div class="field-label">Orders Stored</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.orders_count}</div></div>
           <div class="card"><div class="field-label">Jobs Stored</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.jobs_count}</div></div>
-          <div class="card"><div class="field-label">Sheets Generated</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.sheets_count}</div></div>
           <div class="card"><div class="field-label">CNC Machines</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.machines_count ?? 1}</div></div>
+          <div class="card"><div class="field-label">Config Backups</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${st.machine_backups_count ?? 0}</div></div>
           <div class="card"><div class="field-label">Storage Size</div><div class="mono" style="font-size:24px; font-weight:700; margin-top:4px;">${kb} KB</div></div>
         </div>
 
         <div class="card mb-4">
           <h3 style="margin:0 0 8px 0; font-size:15px; font-weight:600;">Full System Archive (.zip)</h3>
-          <p class="field-hint mb-4">Bundles all JSON collections (<code>storage/data</code>) plus uploaded Gerbers, rendered thumbnails, and generated G-code packages (<code>storage/buckets</code>).</p>
+          <p class="field-hint mb-4">Bundles all JSON collections (<code>storage/data</code>) plus uploaded Gerbers, machine config backups (<code>storage/buckets/machine_configs</code>), thumbnails, and generated G-code packages (<code>storage/buckets</code>).</p>
           <a href="/api/backup/export" class="btn btn-primary">
             <span data-icon="download"></span><span>Download Full System Backup (.zip)</span>
           </a>

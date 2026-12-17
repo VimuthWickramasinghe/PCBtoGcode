@@ -3,6 +3,7 @@ Tooling Library, Machine Tool Assignments, Plan Processors (Milling Sequence Ord
 and Custom Dispatch Routines Service.
 """
 import copy
+import math
 import time
 from typing import Any, Dict, List, Optional
 
@@ -697,6 +698,7 @@ class ToolingService:
         equipped_tools: List[Dict[str, Any]],
         all_tools: List[Dict[str, Any]],
         hints: Dict[str, Any],
+        allow_global_fallback: bool = True,
     ) -> tuple:
         """Select the best-suited tool for a CAM role from the machine's ticked tools."""
         pool = [t for t in equipped_tools if t.get("category") == role]
@@ -708,8 +710,12 @@ class ToolingService:
                 if TOOL_CATEGORIES.get(str(t.get("category")), {}).get("default_role") == role
             ]
         if not pool:
+            if not allow_global_fallback:
+                return (None, f"No {role} tool equipped on machine")
             pool = [t for t in all_tools if t.get("category") == role]
         if not pool:
+            if not allow_global_fallback:
+                return (None, f"No {role} tool equipped on machine")
             return (equipped_tools[0] if equipped_tools else (all_tools[0] if all_tools else None), "Fallback default tool")
 
         fine = bool(hints.get("is_fine_pitch"))
@@ -797,8 +803,13 @@ class ToolingService:
     ) -> Dict[str, Any]:
         """Compile a machine's ticked & assigned tools + plan into a complete tool_config.json payload."""
         out = copy.deepcopy(base_tool_cfg or {})
+        out.pop("capabilities", None)
+        out.pop("recommended_breakaway_mode", None)
         by_id = {str(t.get("tool_id") or t.get("_id")): t for t in tools_list}
         equipped_tools = ToolingService._equipped_tools_for_machine(machine_profile, tools_list)
+        eq_raw = (machine_profile or {}).get("equipped_tool_ids")
+        has_equipped_subset = isinstance(eq_raw, list) and len(eq_raw) > 0 and bool(equipped_tools)
+        eq_by_id = {str(t.get("tool_id") or t.get("_id")): t for t in equipped_tools}
         smart_enabled = bool((machine_profile or {}).get("smart_tool_select", True))
         hints = ToolingService.extract_job_tool_hints(orders_list)
 
@@ -812,20 +823,26 @@ class ToolingService:
 
         def _pick(role: str) -> Optional[Dict[str, Any]]:
             tid = assigns.get(role, "auto")
-            if tid and tid != "auto" and tid in by_id:
-                t = by_id[tid]
-                selection_reasons[role] = f"Pinned on machine: {t.get('name')}"
-                return t
+            if tid and tid != "auto":
+                pinned_pool = eq_by_id if has_equipped_subset else by_id
+                if tid in pinned_pool:
+                    t = pinned_pool[tid]
+                    selection_reasons[role] = f"Pinned on machine: {t.get('name')}"
+                    return t
             if smart_enabled or tid == "auto":
-                picked, reason = ToolingService._smart_pick_tool_for_role(role, equipped_tools, tools_list, hints)
+                picked, reason = ToolingService._smart_pick_tool_for_role(
+                    role, equipped_tools, tools_list, hints, allow_global_fallback=not has_equipped_subset
+                )
                 if picked:
                     selection_reasons[role] = reason
                 return picked
             fallback_id = DEFAULT_TOOL_ASSIGNMENTS.get(role)
-            if fallback_id and fallback_id in by_id:
+            if not has_equipped_subset and fallback_id and fallback_id in by_id:
                 selection_reasons[role] = "Default fallback bit"
                 return by_id[fallback_id]
-            return next((t for t in equipped_tools if t.get("category") == role), None) or next((t for t in tools_list if t.get("category") == role), None)
+            return next((t for t in equipped_tools if t.get("category") == role), None) or (
+                None if has_equipped_subset else next((t for t in tools_list if t.get("category") == role), None)
+            )
 
         iso_t = _pick("isolation")
         clr_t = _pick("clearing")
@@ -833,6 +850,40 @@ class ToolingService:
         msk_t = _pick("mask_clear")
         slt_t = _pick("slot_milling")
         cut_t = _pick("cutout")
+
+        native_has = {
+            "isolation": iso_t is not None,
+            "clearing": clr_t is not None,
+            "drilling": drl_t is not None,
+            "mask_clear": msk_t is not None,
+            "slot_milling": slt_t is not None,
+            "cutout": cut_t is not None,
+        }
+        adapted_from: Dict[str, str] = {}
+
+        # When machine explicitly equips only a subset (e.g. 30deg V-bit + drills only),
+        # adapt missing milling/endmill roles strictly to equipped tools (never unequipped tools).
+        if has_equipped_subset and iso_t:
+            if clr_t is None:
+                clr_t = dict(iso_t)
+                adapted_from["clearing"] = "isolation"
+                selection_reasons["clearing"] = f"No flat endmill equipped -> V-bit non-copper clear ({iso_t.get('name')})"
+            if msk_t is None:
+                msk_t = dict(iso_t)
+                adapted_from["mask_clear"] = "isolation"
+                selection_reasons["mask_clear"] = f"No mask endmill equipped -> V-bit pad clear ({iso_t.get('name')})"
+            if slt_t is None:
+                src_slt = cut_t if native_has["cutout"] and cut_t else iso_t
+                src_role_s = "cutout" if (native_has["cutout"] and cut_t) else "isolation"
+                slt_t = dict(src_slt)
+                adapted_from["slot_milling"] = src_role_s
+                selection_reasons["slot_milling"] = f"No slot endmill equipped -> using {src_slt.get('name')}"
+            if cut_t is None:
+                src_cut = slt_t if native_has["slot_milling"] and slt_t else iso_t
+                src_role_c = "slot_milling" if (native_has["slot_milling"] and slt_t) else "isolation"
+                cut_t = dict(src_cut)
+                adapted_from["cutout"] = src_role_c
+                selection_reasons["cutout"] = f"V-bit only breakaway/perimeter cutout ({src_cut.get('name')})"
 
         wa = (machine_profile or {}).get("work_area") or {}
         max_rpm = int(wa.get("spindle_max_rpm") or 60000)
@@ -848,21 +899,40 @@ class ToolingService:
         def _rpm(val: Any) -> int:
             return min(max_rpm, max(0, int(val or 10000))) if max_rpm > 0 else int(val or 10000)
 
+        def _eff_cut_params(t: Dict[str, Any], role: str) -> Dict[str, Any]:
+            is_vbit_adapt = (adapted_from.get(role) == "isolation")
+            depth_val = _thru_depth(t) if role in ("drilling", "slot_milling", "cutout") else float(t.get("cut_depth_mm", -0.04))
+            feed_val = float(t.get("feed_rate_mm_min", 300.0))
+            plunge_val = float(t.get("plunge_rate_mm_min", 80.0))
+            passes_val = int(t.get("passes", 1))
+            if role in ("slot_milling", "cutout") and is_vbit_adapt:
+                # Step down safely in <=0.35mm passes so a 30deg 0.2mm V-bit doesn't snap in FR-4
+                passes_val = max(3, int(math.ceil(abs(depth_val) / 0.35)))
+                feed_val = min(feed_val, 220.0)
+                plunge_val = min(plunge_val, 70.0)
+            return {
+                "depth": depth_val,
+                "feed": feed_val,
+                "plunge": plunge_val,
+                "passes": passes_val,
+                "is_vbit_adapted": is_vbit_adapt,
+            }
+
         def _meta_entry(t: Optional[Dict[str, Any]], role: Optional[str] = None) -> Optional[Dict[str, Any]]:
             if not t:
                 return None
-            depth_val = _thru_depth(t) if role in ("drilling", "slot_milling", "cutout") else float(t.get("cut_depth_mm", -0.04))
-            return {
+            ep = _eff_cut_params(t, role or "")
+            entry = {
                 "tool_id": str(t.get("tool_id") or t.get("_id") or ""),
                 "name": str(t.get("name") or ""),
                 "category": str(t.get("category") or ""),
                 "tool_dia_mm": float(t.get("tool_dia_mm", 0.2)),
                 "v_angle_deg": float(t.get("v_angle_deg", 0.0)),
-                "cut_depth_mm": depth_val,
-                "feed_rate_mm_min": float(t.get("feed_rate_mm_min", 300.0)),
-                "plunge_rate_mm_min": float(t.get("plunge_rate_mm_min", 80.0)),
+                "cut_depth_mm": ep["depth"],
+                "feed_rate_mm_min": ep["feed"],
+                "plunge_rate_mm_min": ep["plunge"],
                 "spindle_rpm": _rpm(t.get("spindle_rpm")),
-                "passes": int(t.get("passes", 1)),
+                "passes": ep["passes"],
                 "stepover": float(t.get("stepover", 0.55)),
                 "safe_z_mm": float(t.get("safe_z_mm", wa.get("safe_z_mm", 5.0))),
                 "peck_step_mm": float(t.get("peck_step_mm", 0.4)),
@@ -870,6 +940,11 @@ class ToolingService:
                 "engrave_edge": bool(t.get("engrave_edge", True)),
                 "reason": selection_reasons.get(role or "", ""),
             }
+            if role and role in adapted_from:
+                entry["adapted_from"] = adapted_from[role]
+            if ep["is_vbit_adapted"]:
+                entry["is_vbit_adapted"] = True
+            return entry
 
         iso_sec = out.setdefault("isolation", {})
         if iso_t:
@@ -900,6 +975,10 @@ class ToolingService:
                 "spindle_speed": _rpm(clr_t["spindle_rpm"]),
                 "stepover": float(clr_t["stepover"]),
             }
+        elif has_equipped_subset:
+            out.pop("clearing", None)
+            iso_sec["clear_copper"] = False
+            iso_sec["clear_tool_dia"] = 0.0
 
         drl_sec = out.setdefault("drilling", {})
         if drl_t:
@@ -912,41 +991,48 @@ class ToolingService:
                 "tool_change_z": max(15.0, float(drl_t.get("safe_z_mm", 5.0)) + 15.0),
                 "spindle_speed": _rpm(drl_t["spindle_rpm"]),
             })
+        elif has_equipped_subset:
+            out.pop("drilling", None)
 
-        sm_sec = out.setdefault("slot_milling", {})
         if slt_t:
-            sm_sec.update({
+            sm_eff = _eff_cut_params(slt_t, "slot_milling")
+            out["slot_milling"] = {
                 "tool_dia": float(slt_t["tool_dia_mm"]),
-                "cut_depth": _thru_depth(slt_t),
-                "feed_rate": float(slt_t["feed_rate_mm_min"]),
-                "plunge_rate": float(slt_t["plunge_rate_mm_min"]),
+                "cut_depth": sm_eff["depth"],
+                "feed_rate": sm_eff["feed"],
+                "plunge_rate": sm_eff["plunge"],
                 "safe_z": float(slt_t.get("safe_z_mm", wa.get("safe_z_mm", 5.0))),
                 "spindle_speed": _rpm(slt_t["spindle_rpm"]),
-                "passes": int(slt_t["passes"]),
-            })
+                "passes": sm_eff["passes"],
+            }
+        elif has_equipped_subset:
+            out.pop("slot_milling", None)
 
-        cut_sec = out.setdefault("cutout", {})
         if cut_t:
-            cut_sec.update({
+            cut_eff = _eff_cut_params(cut_t, "cutout")
+            out["cutout"] = {
                 "tool_dia": float(cut_t["tool_dia_mm"]),
-                "cutout_depth": _thru_depth(cut_t),
-                "cutout_passes": int(cut_t["passes"]),
-                "cutout_feed": float(cut_t["feed_rate_mm_min"]),
-                "plunge_rate": float(cut_t["plunge_rate_mm_min"]),
+                "cutout_depth": cut_eff["depth"],
+                "cutout_passes": cut_eff["passes"],
+                "cutout_feed": cut_eff["feed"],
+                "plunge_rate": cut_eff["plunge"],
                 "safe_z": float(cut_t.get("safe_z_mm", wa.get("safe_z_mm", 5.0))),
                 "spindle_speed": _rpm(cut_t["spindle_rpm"]),
-            })
+            }
+        elif has_equipped_subset:
+            out.pop("cutout", None)
 
-        msk_sec = out.setdefault("mask_clear", {})
         if msk_t:
-            msk_sec.update({
+            out["mask_clear"] = {
                 "tool_dia": float(msk_t["tool_dia_mm"]),
                 "cut_depth": float(msk_t["cut_depth_mm"]),
                 "feed_rate": float(msk_t["feed_rate_mm_min"]),
                 "plunge_rate": float(msk_t["plunge_rate_mm_min"]),
                 "safe_z": float(msk_t.get("safe_z_mm", wa.get("safe_z_mm", 5.0))),
                 "spindle_speed": _rpm(msk_t["spindle_rpm"]),
-            })
+            }
+        elif has_equipped_subset:
+            out.pop("mask_clear", None)
 
         # Build per-diameter drilling catalog from ticked drill bits when drilling is in Smart Auto mode
         drl_pin = assigns.get("drilling", "auto")
@@ -986,11 +1072,25 @@ class ToolingService:
             out["tool_meta"] = tool_meta
         if drilling_catalog:
             out["drilling_catalog"] = drilling_catalog
+        vbit_only_cutout = bool(not native_has["cutout"] and not native_has["slot_milling"] and native_has["isolation"])
+        vbit_only_clearing = bool(not native_has["clearing"] and native_has["isolation"])
+        out["capabilities"] = {
+            "native_roles": native_has,
+            "adapted_roles": adapted_from,
+            "v_bit_only_cutout": vbit_only_cutout,
+            "v_bit_only_clearing": vbit_only_clearing,
+        }
+        if vbit_only_cutout:
+            out["recommended_breakaway_mode"] = "v_bit_only"
+
         out["selection_reasons"] = selection_reasons
         out["smart_summary"] = {
             "smart_tool_select": smart_enabled,
             "equipped_count": len(equipped_tools),
             "drill_bit_count": len(drilling_catalog),
+            "v_bit_only_cutout": vbit_only_cutout,
+            "v_bit_only_clearing": vbit_only_clearing,
+            "adapted_roles": adapted_from,
             "hints": hints,
             "reasons": selection_reasons,
         }

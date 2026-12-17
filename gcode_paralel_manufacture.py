@@ -239,6 +239,7 @@ class ProjectInfo:
         self.width = float(dims.get("width", 50.0))
         self.height = float(dims.get("height", 50.0))
         self.thickness = float(dims.get("thickness", 1.6))
+        self.layer_count = int(phy.get("layer_count", 2))
         self.shape = phy.get("shape", "rectangular").lower()
         self.auto_dims = bool(phy.get("auto_dims", True))
         self._prefetched_outline_gp = None
@@ -618,8 +619,19 @@ class LayerGeometryCache:
         import gerber_to_gcode
         u_data = self.get_project_layers(project)
         geom = u_data.get(layer_key)
+        has_layer_file = bool(
+            (layer_key == "copper_top" and project.copper_top)
+            or (layer_key == "copper_bottom" and project.copper_bottom)
+        )
+        allow_empty_board_clear = bool(
+            clear_copper
+            and not inside_only
+            and u_data.get("board_poly") is not None
+            and layer_key in ("copper_top", "copper_bottom")
+            and (has_layer_file or project.layer_count >= 2 or layer_key == "copper_top")
+        )
         result = {"bulk_loops": [], "fine_loops": []}
-        if geom is not None:
+        if (geom is not None and not geom.is_empty) or allow_empty_board_clear:
             try:
                 mb = (0.0, 0.0, u_data["width"], u_data["height"])
                 gen = gerber_to_gcode.ToolpathGenerator(
@@ -1919,7 +1931,7 @@ class CircuitSvgBuilder:
         passes = int(self.iso_cfg.get("passes", 1))
         cut_depth = float(self.iso_cfg.get("cut_depth", -0.04))
 
-        if self.layer_cache is not None and self.norm_layers.get(layer_key) is not None:
+        if self.layer_cache is not None and (self.norm_layers.get(layer_key) is not None or (clear_copper and clear_tool_dia <= tool_dia)):
             clearing = self.layer_cache.get_clearing_toolpaths(
                 self.project,
                 layer_key,
@@ -1993,16 +2005,19 @@ class CircuitSvgBuilder:
         if d_cu:
             elems.append(f'<path d="{d_cu}" fill="#ca8a04" fill-rule="evenodd" opacity="0.20"/>')
         d_mask = self._geom_to_path_d(self.norm_layers.get(layer_key), mirror_x=mirror_x)
+        mask_dia = float(self.iso_cfg.get("mask_tool_dia", 0.4) or 0.4)
+        mask_depth = float(self.iso_cfg.get("mask_cut_depth", -0.06))
+        mask_lbl = str(self.iso_cfg.get("mask_tool_label") or f"{mask_dia:g}mm Endmill")
         if d_mask:
             elems.append(f'<path d="{d_mask}" fill="#fbbf24" fill-rule="evenodd" stroke="#f59e0b" stroke-width="0.8"/>')
             if self.layer_cache is not None:
                 m_paths = self.layer_cache.get_clearing_toolpaths(
-                    self.project, layer_key, tool_dia=0.4, passes=1, stepover=0.50,
+                    self.project, layer_key, tool_dia=mask_dia, passes=1, stepover=0.50,
                     clear_copper=True, clear_tool_dia=0.0, inside_only=True,
                 ).get("fine_loops", [])
                 d_mp = self._polylines_to_path_d(m_paths, mirror_x=mirror_x)
                 if d_mp:
-                    mw_px = max(0.8, 0.4 * self.scale * 0.75)
+                    mw_px = max(0.8, mask_dia * self.scale * 0.75)
                     elems.append(
                         f'<path d="{d_mp}" fill="none" stroke="#34d399" stroke-width="{mw_px:.1f}" '
                         f'stroke-linecap="round" stroke-linejoin="round" opacity="0.78"/>'
@@ -2016,7 +2031,7 @@ class CircuitSvgBuilder:
         side_txt = "BACK SIDE" if is_back else "FRONT SIDE"
         m_txt = " · MIRRORED" if mirror_x else " · UNMIRRORED"
         hdr = svg_escape(f"STEP 5: SOLDER MASK PAD CLEARING ({side_txt}{m_txt})")
-        sub = svg_escape(f"Layer: {layer_key} | Inside-Pad Pocket Clearing (0.4mm Endmill, Z=-0.06mm) | M0 Pause")
+        sub = svg_escape(f"Layer: {layer_key} | Inside-Pad Pocket Clearing ({mask_lbl}, Z={mask_depth:.2f}mm) | M0 Pause")
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="22" fill="#22c55e" font-family="monospace" font-weight="bold" font-size="14">{hdr}</text>')
         elems.append(f'<text x="{self.margin*self.scale:.1f}" y="38" fill="#94a3b8" font-family="monospace" font-size="11">{sub}</text>')
         return self._wrap_svg(elems)
@@ -3133,7 +3148,8 @@ class ManufacturingPipeline:
     def __init__(self, sheets: List[List[PlacedUnit]], layer_cache: LayerGeometryCache,
                  holders_mgr: HolderManager, config: Dict,
                  out_gcode_dir="manufacture_gcode", out_svg_dir="manufacture_svg",
-                 out_guides_dir="manufacture_guides", tool_config_path: Optional[str] = None):
+                 out_guides_dir="manufacture_guides", tool_config_path: Optional[str] = None,
+                 hybrid_bulk_clear: bool = False, no_clear_copper: bool = False):
         self.sheets = sheets
         self.layer_cache = layer_cache
         self.holders_mgr = holders_mgr
@@ -3161,9 +3177,14 @@ class ManufacturingPipeline:
         self.iso_safe_z = float(tool_params.get("safe_z", 5.0))
         self.iso_passes = int(tool_params.get("passes", 1))
         self.iso_stepover = float(tool_params.get("stepover", 0.55))
-        self.clear_copper = bool(tool_params.get("clear_copper", True))
+        clearing_cfg = config.get("copper_clearing", {}) if isinstance(config.get("copper_clearing"), dict) else {}
+        use_hybrid = bool(hybrid_bulk_clear or clearing_cfg.get("hybrid_bulk_clear", False))
+        self.clear_copper = False if no_clear_copper else bool(tool_params.get("clear_copper", True))
+        if not no_clear_copper and not use_hybrid:
+            # Default: use the V-bit itself to clear ALL non-copper areas (no missing open areas)
+            self.clear_copper = True
         self.engrave_edge = not bool(tool_params.get("no_engrave_edge", False))
-        self.clear_tool_dia = float(tool_params.get("clear_tool_dia", 1.0))
+        self.clear_tool_dia = float(tool_params.get("clear_tool_dia", 1.0)) if use_hybrid else 0.0
         self.clear_stepover = float(tool_params.get("clear_stepover", 0.55))
         self.clear_feed_rate = float(tool_params.get("clear_feed_rate", 450.0))
         self.clear_cut_depth = float(tool_params.get("clear_cut_depth", self.iso_cut_depth))
@@ -3204,12 +3225,22 @@ class ManufacturingPipeline:
         self.tool_meta = raw_tool_cfg.get("tool_meta") if isinstance(raw_tool_cfg.get("tool_meta"), dict) else {}
         self.drilling_catalog = raw_tool_cfg.get("drilling_catalog") if isinstance(raw_tool_cfg.get("drilling_catalog"), list) else []
         self.selection_reasons = raw_tool_cfg.get("selection_reasons") if isinstance(raw_tool_cfg.get("selection_reasons"), dict) else {}
+        self.tool_capabilities = raw_tool_cfg.get("capabilities") if isinstance(raw_tool_cfg.get("capabilities"), dict) else {}
         iso_m = self.tool_meta.get("isolation") or {}
         clr_m = self.tool_meta.get("clearing") or {}
         drl_m = self.tool_meta.get("drilling") or {}
         msk_m = self.tool_meta.get("mask_clear") or {}
         slt_m = self.tool_meta.get("slot_milling") or {}
         cut_m = self.tool_meta.get("cutout") or {}
+        self.vbit_only_cutout = bool(
+            self.tool_capabilities.get("v_bit_only_cutout")
+            or raw_tool_cfg.get("recommended_breakaway_mode") == "v_bit_only"
+            or (isinstance(cut_m, dict) and cut_m.get("is_vbit_adapted"))
+            or self.breakaway_cfg.mode == "v_bit_only"
+        )
+        if self.tool_capabilities.get("v_bit_only_clearing") or (isinstance(clr_m, dict) and clr_m.get("adapted_from") == "isolation"):
+            if use_hybrid:
+                self.clear_tool_dia = self.iso_tool_dia
         iso_ang = float(iso_m.get("v_angle_deg", 30.0) or 30.0)
         self.iso_tool_label = iso_m.get("name") or f"{int(round(iso_ang))}° / {self.iso_tool_dia:g}mm V-Bit"
         self.clear_tool_label = clr_m.get("name") or f"{self.clear_tool_dia:g}mm Flat Endmill"
@@ -3230,6 +3261,9 @@ class ManufacturingPipeline:
             "clear_copper": self.clear_copper,
             "clear_tool_dia": self.clear_tool_dia,
             "clear_stepover": self.clear_stepover,
+            "mask_tool_dia": self.mask_tool_dia,
+            "mask_cut_depth": self.mask_cut_depth,
+            "mask_tool_label": self.mask_tool_label,
         }
 
         self.sheet_w = float(config.get("copper_sheet", {}).get("sheet_width_mm", 210.0))
@@ -3320,6 +3354,12 @@ class ManufacturingPipeline:
         if tname:
             return f"Assigned Tool [{role}]: {tname}{r_note}"
         return f"Tool Profile [{role}]"
+
+    def _get_edge_cut_drill_dia(self) -> float:
+        """Select a realistic drill diameter for Step 1E cutting-edge holes (never a tiny V-bit tip)."""
+        if self.vbit_only_cutout:
+            return float(self.breakaway_cfg.mouse_bite_drill_dia_mm or 0.8)
+        return float(self.slot_tool_dia or self.cutout_tool_dia or self.breakaway_cfg.milling_tool_dia_mm or 0.8)
 
     def _apply_startup_verify(self, gb: GcodeBuilder, half: str = "front"):
         if not self.verify_enabled:
@@ -3502,7 +3542,7 @@ class ManufacturingPipeline:
             self.sheet_4pt_pins_by_sheet[sheet_num] = self._compute_single_face_4pt_clamp_pins(
                 units, pin_dia=self.clamp_pin_dia
             )
-            edge_dia = float(self.slot_tool_dia or self.cutout_tool_dia or self.breakaway_cfg.milling_tool_dia_mm)
+            edge_dia = self._get_edge_cut_drill_dia()
             self.sheet_edge_drills_by_sheet[sheet_num] = self._collect_pcb_cutting_edge_drill_points(
                 units, edge_dia=edge_dia
             )
@@ -3720,25 +3760,27 @@ class ManufacturingPipeline:
         ]
 
         # 1. Dedicated 4-Point Initial Clamp Hole Drilling File (Step0P)
-        pin_drill_depth = min(self.drill_depth, -2.2)
+        dp_pin = self._match_drill_profile(pin_dia)
+        eff_pin_dia = float(dp_pin["tool_dia_mm"])
+        pin_drill_depth = min(float(dp_pin["depth"]), -2.2)
         b_drill = GcodeBuilder(
-            f"Sheet {sheet_num} - Step 0P Initial 4-Point Physical Clamp Hole Drill ({pin_dia:.1f}mm)",
-            feed=self.drill_feed, plunge=self.drill_plunge, safe_z=self.drill_safe_z,
-            spindle_rpm=self.drill_spindle_rpm, park_x=self.bed_travel_x,
+            f"Sheet {sheet_num} - Step 0P Initial 4-Point Physical Clamp Hole Drill ({eff_pin_dia:g}mm)",
+            feed=dp_pin["feed"], plunge=dp_pin["plunge"], safe_z=dp_pin["safe_z"],
+            spindle_rpm=dp_pin["rpm"], park_x=self.bed_travel_x,
             extra_header=self.plan_header_lines, extra_footer=self.plan_footer_lines,
         )
         b_drill.header([
-            f"Step 0P: Drill 4 mirror-symmetric {pin_dia:.1f}mm physical clamp/dowel holes in single face",
-            self._tool_header_note("drilling"),
+            f"Step 0P: Drill 4 mirror-symmetric {pin_dia:g}mm physical clamp/dowel holes in single face (Bit: {dp_pin['name']})",
+            self._tool_header_note("drilling", matched=dp_pin),
             f"Coordinates (X symmetric about {self.sheet_w / 2.0:.1f}mm): " + ", ".join(f"({x:.2f},{y:.2f})" for x, y in pts),
             "Drills into PCB + spoilboard so flipped side (X -> W - X) aligns to the exact same 4 holes.",
         ])
-        b_drill.lines.append(f"(MSG, Install {pin_dia:.1f}mm drill bit, verify Z0 & initial edge hold, then Continue)")
-        b_drill.lines.append(f"M0 (Install {pin_dia:.1f}mm drill bit & verify initial edge hold)")
+        b_drill.lines.append(f"(MSG, Install {dp_pin['name']}, verify Z0 & initial edge hold, then Continue)")
+        b_drill.lines.append(f"M0 (Install {eff_pin_dia:g}mm drill bit & verify initial edge hold)")
         b_drill.spindle_start()
         for idx, (px, py) in enumerate(pts, 1):
             b_drill.lines.append(f"; --- Clamp Hole {idx}/4 ---")
-            b_drill.peck_drill(px, py, depth=pin_drill_depth, step=self.drill_peck)
+            b_drill.peck_drill(px, py, depth=pin_drill_depth, step=dp_pin["peck"])
         b_drill.footer()
 
         fname_drill = f"Sheet{sheet_num:02d}_Step0P_Drill_4Pt_Clamp_Holes.gcode"
@@ -3753,10 +3795,10 @@ class ManufacturingPipeline:
 
         self._record_bed_op(
             sheet_num, units, "Step0P", "Step 0P: Drill 4-Pt Clamp Holes",
-            "Pin Clamp Drill", f"{pin_dia:.1f}mm Dowel Drill", pin_dia,
-            "top", "front", fname_drill, pin_drill_depth, self.drill_feed, self.drill_spindle_rpm,
+            "Pin Clamp Drill", dp_pin["name"], eff_pin_dia,
+            "top", "front", fname_drill, pin_drill_depth, dp_pin["feed"], dp_pin["rpm"],
             "Mount single-face sheet & drill 4 symmetric clamp holes into spoilboard",
-            f"4 holes @ {pin_dia:.1f}mm (single-face symmetric)",
+            f"4 holes @ {pin_dia:g}mm (Bit: {eff_pin_dia:g}mm)",
             active_polylines_bed=cross_polys, polyline_color="#14b8a6", polyline_width=1.4,
             pin_holes_bed=pts,
         )
@@ -4084,7 +4126,9 @@ class ManufacturingPipeline:
         retention tabs, board interiors, and washer clamps).
         """
         perim_segs = _deduplicate_and_tab_perimeter_edges(units, 0.0, bridge_tab_len=3.0)
-        slot_segs = [sl["pts"] for u in units for sl in u.milling_slot_segs]
+        slot_segs = [sl["pts"] for u in units for sl in u.milling_slot_segs] or [
+            vs["pts"] for u in units for vs in u.vbit_score_segs if vs.get("kind") == "v_through"
+        ]
         all_cut_segs = perim_segs + slot_segs
 
         corner_pts: List[Tuple[float, float]] = []
@@ -4146,7 +4190,7 @@ class ManufacturingPipeline:
 
     def _generate_edge_cut_drill_files(self, sheet_num: int, units: List[PlacedUnit]):
         """Generate dedicated G-code file(s) for drilling entry/alignment points on each board's cutting edges."""
-        edge_dia = float(self.slot_tool_dia or self.cutout_tool_dia or self.breakaway_cfg.milling_tool_dia_mm)
+        edge_dia = self._get_edge_cut_drill_dia()
         cached_edge = self.sheet_edge_drills_by_sheet.get(sheet_num)
         if cached_edge is not None:
             front_pts, back_pts = cached_edge
@@ -4361,7 +4405,10 @@ class ManufacturingPipeline:
             if mirror_x else
             f"Slide sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF"
         )
-        fine_title_suffix = f"{side_cap} Copper {'Iso + Crevice Clear' if self.clear_copper else 'Isolation'}"
+        fine_title_suffix = (
+            f"{side_cap} Copper {'V-Bit Non-Cu Clear' if self.clear_tool_dia <= self.iso_tool_dia else 'Iso + Crevice Clear'}"
+            if self.clear_copper else f"{side_cap} Copper Isolation"
+        )
         fine_tool_lbl = self.iso_tool_label
 
         self._emit_polyline_job(
@@ -4593,10 +4640,14 @@ class ManufacturingPipeline:
         if self.slot_cut_depth < 0:
             slot_depth_per_side = max(-2.5, min(-0.25, round(self.slot_cut_depth * (0.85 / 1.8), 3)))
 
+        use_vbit_cutout = bool(self.breakaway_cfg.mode == "v_bit_only" or self.vbit_only_cutout)
         distinct_slot_tool = (
-            abs(self.slot_tool_dia - self.cutout_tool_dia) > 1e-4
-            or abs(self.slot_feed - self.cutout_feed) > 1e-4
-            or self.slot_passes != self.cutout_passes
+            not use_vbit_cutout
+            and (
+                abs(self.slot_tool_dia - self.cutout_tool_dia) > 1e-4
+                or abs(self.slot_feed - self.cutout_feed) > 1e-4
+                or self.slot_passes != self.cutout_passes
+            )
         )
 
         front_mill: List[Tuple[List[Tuple[float, float]], float]] = []
@@ -4615,7 +4666,7 @@ class ManufacturingPipeline:
 
         perim_segs = _deduplicate_and_tab_perimeter_edges(units, 0.0, bridge_tab_len=3.0)
         for seg in perim_segs:
-            if self.breakaway_cfg.mode == "v_bit_only":
+            if use_vbit_cutout:
                 _route_seg(seg, depth_per_side, front_vbit, back_vbit)
             else:
                 _route_seg(seg, depth_per_side, front_mill, back_mill)
@@ -4623,7 +4674,9 @@ class ManufacturingPipeline:
         for u in units:
             for sl in u.milling_slot_segs:
                 z_sl = sl["depth"] if sl.get("kind") == "tab_relief" else slot_depth_per_side
-                if distinct_slot_tool:
+                if use_vbit_cutout:
+                    _route_seg(sl["pts"], z_sl, front_vbit, back_vbit)
+                elif distinct_slot_tool:
                     _route_seg(sl["pts"], z_sl, front_slots, back_slots)
                 else:
                     _route_seg(sl["pts"], z_sl, front_mill, back_mill)
@@ -4726,24 +4779,35 @@ class ManufacturingPipeline:
                 passes_n=slot_passes_per_side,
             )
 
-        vbit_score_lbl = f"{self.iso_tool_label} (Score)"
+        vbit_score_lbl = f"{self.iso_tool_label} (Cutout/Score)" if use_vbit_cutout else f"{self.iso_tool_label} (Score)"
+        vbit_passes_n = max(cut_passes_per_side, 3, math.ceil(abs(depth_per_side) / 0.35)) if use_vbit_cutout else 1
+        vbit_feed = self.cutout_feed if use_vbit_cutout else self.iso_feed_rate
+        vbit_plunge = self.cutout_plunge if use_vbit_cutout else self.iso_plunge_rate
+        vbit_safe_z = self.cutout_safe_z if use_vbit_cutout else self.iso_safe_z
+        vbit_rpm = self.cutout_spindle_rpm if use_vbit_cutout else self.iso_spindle_rpm
+        vbit_note = self._tool_header_note("cutout") if use_vbit_cutout else self._tool_header_note("isolation")
+
         emit_cutout_job(
-            front_vbit, "Step7C", "Step 7C: Top V-Bit Breakaway Score", "top", "front",
+            front_vbit, "Step7C",
+            "Step 7C: Top V-Bit Breakaway Cutout" if use_vbit_cutout else "Step 7C: Top V-Bit Breakaway Score",
+            "top", "front",
             vbit_score_lbl, self.iso_tool_dia, f"Sheet{sheet_num:02d}_Step7C_Front_Top_VBit_Score.gcode",
-            [f"Step 7C: FRONT HALF Top V-Bit Scoring ({self.breakaway_cfg.label})",
-             self._tool_header_note("isolation"),
+            [f"Step 7C: FRONT HALF Top V-Bit {'Cutout & ' if use_vbit_cutout else ''}Scoring ({self.breakaway_cfg.label})",
+             vbit_note,
              f"Tool: {vbit_score_lbl} | Smooth chamfered breakaway along exact PCB-tag seam"],
-            f"Mount {self.iso_tool_label} & return to FRONT HALF (Y=0 datum)", self.iso_feed_rate, "#38bdf8", pdash="5,2",
-            plunge=self.iso_plunge_rate, safe_z=self.iso_safe_z, spindle_rpm=self.iso_spindle_rpm, passes_n=1,
+            f"Mount {self.iso_tool_label} & return to FRONT HALF (Y=0 datum)", vbit_feed, "#38bdf8", pdash="5,2",
+            plunge=vbit_plunge, safe_z=vbit_safe_z, spindle_rpm=vbit_rpm, passes_n=vbit_passes_n,
         )
         emit_cutout_job(
-            back_vbit, "Step7D", "Step 7D: Top V-Bit Breakaway Score", "top", "back",
+            back_vbit, "Step7D",
+            "Step 7D: Top V-Bit Breakaway Cutout" if use_vbit_cutout else "Step 7D: Top V-Bit Breakaway Score",
+            "top", "back",
             vbit_score_lbl, self.iso_tool_dia, f"Sheet{sheet_num:02d}_Step7D_Back_Top_VBit_Score.gcode",
-            [f"Step 7D: BACK HALF Top V-Bit Scoring ({self.breakaway_cfg.label})",
-             self._tool_header_note("isolation"),
+            [f"Step 7D: BACK HALF Top V-Bit {'Cutout & ' if use_vbit_cutout else ''}Scoring ({self.breakaway_cfg.label})",
+             vbit_note,
              f"*** ACTION: Shift sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
-            f"Slide sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF", self.iso_feed_rate, "#38bdf8", pdash="5,2",
-            plunge=self.iso_plunge_rate, safe_z=self.iso_safe_z, spindle_rpm=self.iso_spindle_rpm, passes_n=1,
+            f"Slide sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF", vbit_feed, "#38bdf8", pdash="5,2",
+            plunge=vbit_plunge, safe_z=vbit_safe_z, spindle_rpm=vbit_rpm, passes_n=vbit_passes_n,
         )
 
         # FLIP BOARD HORIZONTALLY ALONG Y-AXIS -> BOTTOM SIDE (MIRRORED X)
@@ -4788,22 +4852,26 @@ class ManufacturingPipeline:
                 passes_n=slot_passes_per_side,
             )
         emit_cutout_job(
-            mirror_ops(front_vbit), "Step7G", "Step 7G: Bottom V-Bit Score (Mirrored)", "bottom", "front",
+            mirror_ops(front_vbit), "Step7G",
+            "Step 7G: Bottom V-Bit Cutout (Mirrored)" if use_vbit_cutout else "Step 7G: Bottom V-Bit Score (Mirrored)",
+            "bottom", "front",
             vbit_score_lbl, self.iso_tool_dia, f"Sheet{sheet_num:02d}_Step7G_Front_Bottom_VBit_Score.gcode",
-            [f"Step 7G: FRONT HALF Bottom V-Bit Scoring ({self.breakaway_cfg.label})",
-             self._tool_header_note("isolation"),
+            [f"Step 7G: FRONT HALF Bottom V-Bit {'Cutout & ' if use_vbit_cutout else ''}Scoring ({self.breakaway_cfg.label})",
+             vbit_note,
              "Board Orientation: FLIPPED horizontally along Y-axis."],
-            f"Mount {self.iso_tool_label} at FRONT HALF (Bottom Side Mirrored X)", self.iso_feed_rate, "#38bdf8", pdash="5,2",
-            plunge=self.iso_plunge_rate, safe_z=self.iso_safe_z, spindle_rpm=self.iso_spindle_rpm, passes_n=1,
+            f"Mount {self.iso_tool_label} at FRONT HALF (Bottom Side Mirrored X)", vbit_feed, "#38bdf8", pdash="5,2",
+            plunge=vbit_plunge, safe_z=vbit_safe_z, spindle_rpm=vbit_rpm, passes_n=vbit_passes_n,
         )
         emit_cutout_job(
-            mirror_ops(back_vbit), "Step7H", "Step 7H: Bottom V-Bit Score (Mirrored)", "bottom", "back",
+            mirror_ops(back_vbit), "Step7H",
+            "Step 7H: Bottom V-Bit Cutout (Mirrored)" if use_vbit_cutout else "Step 7H: Bottom V-Bit Score (Mirrored)",
+            "bottom", "back",
             vbit_score_lbl, self.iso_tool_dia, f"Sheet{sheet_num:02d}_Step7H_Back_Bottom_VBit_Score.gcode",
-            [f"Step 7H: BACK HALF Bottom V-Bit Scoring ({self.breakaway_cfg.label})",
-             self._tool_header_note("isolation"),
+            [f"Step 7H: BACK HALF Bottom V-Bit {'Cutout & ' if use_vbit_cutout else ''}Scoring ({self.breakaway_cfg.label})",
+             vbit_note,
              f"*** ACTION: Shift flipped sheet forward by {self.y_split:.1f} mm along Y-axis ONLY! ***"],
-            f"Slide flipped sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF (Mirrored X)", self.iso_feed_rate, "#38bdf8", pdash="5,2",
-            plunge=self.iso_plunge_rate, safe_z=self.iso_safe_z, spindle_rpm=self.iso_spindle_rpm, passes_n=1,
+            f"Slide flipped sheet -{self.y_split:.1f}mm along Y-axis ONLY -> BACK HALF (Mirrored X)", vbit_feed, "#38bdf8", pdash="5,2",
+            plunge=vbit_plunge, safe_z=vbit_safe_z, spindle_rpm=vbit_rpm, passes_n=vbit_passes_n,
         )
         print(f"  [+] Step 7: Dual-sided cutout files generated ({self.breakaway_cfg.label}).")
 
@@ -4939,6 +5007,10 @@ class ManufacturingPipeline:
             z_switch_x=zx,
             z_switch_y=zy,
             enable_dowel_pin_lock=self.enable_dowel_pin_lock,
+            edge_drill_dia=self._get_edge_cut_drill_dia(),
+            iso_tool_label=self.iso_tool_label,
+            mask_tool_label=self.mask_tool_label,
+            cutout_tool_label=self.iso_tool_label if self.vbit_only_cutout else self.cutout_tool_label,
         )
         for k, entry in items.items():
             if k in old_items and isinstance(old_items[k], dict):
@@ -4966,6 +5038,10 @@ def _default_checklist_items(
     z_switch_x: float = 272.001,
     z_switch_y: float = 135.002,
     enable_dowel_pin_lock: bool = False,
+    edge_drill_dia: float = 0.8,
+    iso_tool_label: str = "30° V-Bit",
+    mask_tool_label: str = "0.4mm Endmill",
+    cutout_tool_label: str = "1.0mm Corn Endmill",
 ) -> Dict[str, Dict[str, Any]]:
     """Build step-by-step fabrication checklist items including tool changes & Z-Zero Limit Switch checks."""
     pin_msg = "Optional 3.0mm dowel pin lock ENABLED." if enable_dowel_pin_lock else "Dowel pin lock DISABLED (configure enable_dowel_pin_lock in manufacture_config.json)."
@@ -4989,9 +5065,9 @@ def _default_checklist_items(
             "description": "Clamp copper edges at Front Half using the 4 shared bed M4 washer clamps (common bed coordinates reused for Y-shifted Back Half)."
         },
         "check_vbit_tool_z0": {
-            "label": f"4. Install 30° V-Bit & Zero Z-Axis via Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f} mm)",
+            "label": f"4. Install {iso_tool_label} & Zero Z-Axis via Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f} mm)",
             "category": "Tool & Z-Zero", "checked": False,
-            "description": f"Insert 30° / 0.1mm V-Bit, probe tool length on bed Z-Zero Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm Danger Zone), and run FR4 height map."
+            "description": f"Insert {iso_tool_label}, probe tool length on bed Z-Zero Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm Danger Zone), and run FR4 height map."
         },
         "check_step0p_clamp_drill": {
             "label": "5. Step 0P: Drill 4 Physical Clamp / Dowel Holes in Single Face",
@@ -5049,7 +5125,7 @@ def _default_checklist_items(
         step_num += 1
 
     items["check_step1e_edge_drills"] = {
-        "label": f"{step_num}. Step 1E: Drill Cutting-Edge Points Around Each Circuit Board (1.00 mm)",
+        "label": f"{step_num}. Step 1E: Drill Cutting-Edge Points Around Each Circuit Board ({edge_drill_dia:.2f} mm)",
         "category": "Step 1E - Edge Drills", "checked": False,
         "description": "Drill pre-cut relief & alignment holes along every PCB's cutting edges (corners & open slots; retention tabs stay intact)."
     }
@@ -5061,9 +5137,9 @@ def _default_checklist_items(
     }
     step_num += 1
     items["check_step3_tool_z0"] = {
-        "label": f"{step_num}. Change to 30° V-Bit, Z-Zero at Limit Switch & Mill Top Copper (Step 3A/3B)",
+        "label": f"{step_num}. Change to {iso_tool_label}, Z-Zero at Limit Switch & Mill Top Copper (Step 3A/3B)",
         "category": "Step 3 - Top Cu", "checked": False,
-        "description": f"Install 30° V-Bit, Z-zero via bed Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm), re-autolevel, then isolate Front Half (3A) & Back Half (3B)."
+        "description": f"Install {iso_tool_label}, Z-zero via bed Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm), re-autolevel, then isolate Front Half (3A) & Back Half (3B)."
     }
     step_num += 1
     items["check_step4_flip_y_z0"] = {
@@ -5073,9 +5149,9 @@ def _default_checklist_items(
     }
     step_num += 1
     items["check_step5_mask_z0"] = {
-        "label": f"{step_num}. Step 5: Cure Solder Mask -> Change to 0.4mm Bit & Z-Zero at Limit Switch -> Clear Pads",
+        "label": f"{step_num}. Step 5: Cure Solder Mask -> Use {mask_tool_label} & Z-Zero at Limit Switch -> Clear Pads",
         "category": "Step 5 - Mask", "checked": False,
-        "description": f"Install 0.4mm pad-clear bit, probe Z on Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm) + M0 touch-off on cured mask, and clear Front & Back pads."
+        "description": f"Install {mask_tool_label}, probe Z on Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm) + M0 touch-off on cured mask, and clear Front & Back pads."
     }
     step_num += 1
     items["check_step6_silk"] = {
@@ -5085,9 +5161,9 @@ def _default_checklist_items(
     }
     step_num += 1
     items["check_step7_endmill_z0"] = {
-        "label": f"{step_num}. Change to 1.0mm Corn Endmill, Z-Zero at Limit Switch & Run Breakaway Cutout (Step 7A..7H)",
+        "label": f"{step_num}. Change to {cutout_tool_label}, Z-Zero at Limit Switch & Run Breakaway Cutout (Step 7)",
         "category": "Step 7 - Cutout", "checked": False,
-        "description": f"Install 1.0mm endmill, Z-zero at Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm), mill Top Side Front->Back, flip along Y-axis, then mill Mirrored Bottom Side."
+        "description": f"Install {cutout_tool_label}, Z-zero at Limit Switch (X={z_switch_x:.3f}, Y={z_switch_y:.3f}mm), cut Top Side Front->Back, flip along Y-axis, then cut Mirrored Bottom Side."
     }
     return items
 
@@ -5096,10 +5172,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                                  config: Dict, fluidnc_ip="192.168.8.109",
                                  img_prefix="../manufacture_svg/",
                                  bed_operations: Optional[Dict[int, List[Dict[str, Any]]]] = None,
-                                 layer_cache: Optional[LayerGeometryCache] = None):
+                                 layer_cache: Optional[LayerGeometryCache] = None,
+                                 tool_info: Optional[Dict[str, Any]] = None):
     """Builds the HTML markup for the modern interactive CNC PCB fabrication dashboard."""
     total_units = sum(len(s) for s in sheets)
     breakaway_cfg = BreakawayConfig.from_config(config)
+    t_info = tool_info if isinstance(tool_info, dict) else {}
+    dash_iso_lbl = str(t_info.get("iso_label") or "30° / 0.2mm V-Bit")
+    dash_mask_lbl = str(t_info.get("mask_label") or "0.4mm Endmill / V-Bit")
+    dash_cut_lbl = str(t_info.get("cutout_label") or (dash_iso_lbl if breakaway_cfg.mode == "v_bit_only" else "1.0mm Corn Endmill &/or 30° V-Bit"))
     enable_dowel_pin_lock = bool(config.get("guides_and_fixturing", {}).get("enable_dowel_pin_lock", False))
     zsw = holders_mgr.z_probe_switch
     z_switch_x = float(zsw.get("x_mm", 272.001))
@@ -5171,6 +5252,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             "rotation_deg": u.rotation_deg,
             "pcb_w": round(u.pcb_w, 1),
             "pcb_h": round(u.pcb_h, 1),
+            "w": round(u.w, 1),
+            "h": round(u.h, 1),
             "x": round(u.x, 1),
             "y": round(u.y, 1),
             "attach_side": u.attach_side.upper(),
@@ -5326,6 +5409,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         </label>
         ''')
 
+    def _svg_zoom_toolbar(stage_key: str, badge_id: str) -> str:
+        return (
+            f'<div class="absolute top-2.5 right-2.5 z-10 inline-flex items-center rounded-lg border border-slate-700/80 '
+            f'bg-slate-950/90 backdrop-blur-sm overflow-hidden font-mono text-[11px] shadow-md">'
+            f'<button type="button" onclick="svgStageZoom(\'{stage_key}\', 0.75)" class="px-2 py-1 hover:bg-slate-800 text-slate-200 cursor-pointer" data-tip="Zoom Out">&minus;</button>'
+            f'<span id="{badge_id}" class="px-2 py-1 text-cyan-300 border-x border-slate-700 min-w-[42px] text-center">1.0x</span>'
+            f'<button type="button" onclick="svgStageZoom(\'{stage_key}\', 1.35)" class="px-2 py-1 hover:bg-slate-800 text-slate-200 cursor-pointer" data-tip="Zoom In">+</button>'
+            f'<button type="button" onclick="resetSvgStageZoom(\'{stage_key}\')" class="px-2 py-1 border-l border-slate-700 hover:bg-slate-800 text-slate-300 cursor-pointer" data-tip="Reset Zoom">Fit</button>'
+            f'</div>'
+        )
+
+    svg_zoom_bar_circuit = _svg_zoom_toolbar("circuit", "circuit-zoom-lbl")
+    svg_zoom_bar_unit = _svg_zoom_toolbar("unit", "unit-zoom-lbl")
+    svg_zoom_bar_bed = _svg_zoom_toolbar("bed", "bed-zoom-lbl")
+
     first_proj_id = unique_projects[0].pcb_id if unique_projects else "PCB-AC-01"
     bed_ops_json = json.dumps(bed_operations or {})
     unit_records_json = json.dumps(unit_records)
@@ -5431,6 +5529,12 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </style>
   <script>
     const imgPrefix = '{img_prefix}';
+    const svgCacheBust = '?v={svg_v}';
+    const copperSheetWidthMm = {sheet_w:.1f};
+    const copperSheetHeightMm = {sheet_h:.1f};
+    const copperSheetYSplitMm = {y_split:.1f};
+    const copperSheetSvgPadMm = 10.0;
+    const numCopperSheets = {len(sheets)};
     let currentProject = '{first_proj_id}';
     let currentStep = 'Composite_Stackup';
     let circuitSide = 'front';          // 'front' | 'back' for Mask & Silkscreen
@@ -5467,27 +5571,27 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         instructions: 'Chemical immersion process — no Gerber image needed. Desmear -> Palladium catalyst activation -> Micro-etch -> Acid copper barrel deposition across all 0.30mm via holes.'
       }},
       'Step3_Top_Copper': {{
-        title: 'Step 3: Top Copper Isolation Engraving (Front Side)',
-        tool: '30° / 0.1–0.2mm V-Bit',
+        title: 'Step 3: Top Copper Isolation & V-Bit Non-Copper Clearing (Front Side)',
+        tool: '{svg_escape(dash_iso_lbl)}',
         depth: '-0.04 mm', feed: '300 mm/min', rpm: '10,000 RPM',
-        instructions: 'Front-side isolation routing (Front Half before Back Half). Engraves ONLY PCB ID and triangle arrow pointing toward PCB body.'
+        instructions: 'Front-side V-bit trace isolation and full non-copper pocket clearing (Front Half before Back Half). Engraves ONLY PCB ID and triangle arrow pointing toward PCB body.'
       }},
       'Step4_Bottom_Copper': {{
-        title: 'Step 4: Bottom Copper Isolation Engraving (Back Side)',
-        tool: '30° / 0.1–0.2mm V-Bit',
+        title: 'Step 4: Bottom Copper Isolation & V-Bit Non-Copper Clearing (Back Side)',
+        tool: '{svg_escape(dash_iso_lbl)}',
         depth: '-0.04 mm', feed: '300 mm/min', rpm: '10,000 RPM',
-        instructions: 'Toggle Mirror View Enable/Disable above. Machined FLIPPED horizontally along the Y-axis with upright readable stepping tags.'
+        instructions: 'Bottom-side V-bit trace isolation and full non-copper pocket clearing. Machined FLIPPED horizontally along the Y-axis with upright readable stepping tags.'
       }},
       'Step5_Solder_Mask_Front': {{
         title: 'Step 5: Top Solder Mask Pad Clearing',
-        tool: '0.4mm Endmill / V-Bit',
-        depth: '-0.06 mm', feed: '300 mm/min', rpm: '10,000 RPM',
+        tool: '{svg_escape(dash_mask_lbl)}',
+        depth: '-0.04 mm', feed: '300 mm/min', rpm: '10,000 RPM',
         instructions: 'Top solder mask openings (mask_top). Re-touch Z0 at M0 pause (~35µm cured film).'
       }},
       'Step5_Solder_Mask_Back': {{
         title: 'Step 6: Bottom Solder Mask Pad Clearing',
-        tool: '0.4mm Endmill / V-Bit',
-        depth: '-0.06 mm', feed: '300 mm/min', rpm: '10,000 RPM',
+        tool: '{svg_escape(dash_mask_lbl)}',
+        depth: '-0.04 mm', feed: '300 mm/min', rpm: '10,000 RPM',
         instructions: 'Bottom solder mask openings (mask_bottom). Machined flipped along Y-axis; re-touch Z0 at M0 pause.'
       }},
       'Step6_Silkscreen_Front': {{
@@ -5504,7 +5608,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }},
       'Step7_Cutout_SnapTab': {{
         title: 'Step 9: Dual-Sided Smooth Breakaway & Step Cutouts',
-        tool: '1.0mm Corn Endmill &/or 30° V-Bit',
+        tool: '{svg_escape(dash_cut_lbl)}',
         depth: '-0.85 mm / side', feed: '200 mm/min', rpm: '10,000 RPM',
         instructions: 'Active mode: {breakaway_cfg.label}. Two evenly distributed ~2.0mm retention tabs along shortest edge with smooth tool-radius compensation.'
       }}
@@ -5711,8 +5815,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         uMirBtn.setAttribute('aria-pressed', unitMirrorEnabled ? 'true' : 'false');
         uMirBtn.innerText = unitMirrorEnabled ? 'Mirror: On' : 'Mirror: Off';
         uMirBtn.className = unitMirrorEnabled
-          ? 'px-3 py-1.5 text-xs font-semibold rounded-lg bg-violet-600 text-white border border-violet-400/60 cursor-pointer transition'
-          : 'px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:text-white cursor-pointer transition';
+          ? 'h-8 px-3 inline-flex items-center text-xs font-semibold rounded-lg bg-violet-600 text-white border border-violet-400/60 cursor-pointer transition whitespace-nowrap'
+          : 'h-8 px-3 inline-flex items-center text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 hover:text-white cursor-pointer transition whitespace-nowrap';
       }}
 
       let svgFile = u.svg_front;
@@ -5777,8 +5881,6 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const panel = document.getElementById('sheet-panel-' + num);
       if (panel) panel.style.display = 'block';
     }}
-
-    const svgCacheBust = '?v={svg_v}';
 
     function setSheetSide(num, side) {{
       const sPad = String(num).padStart(2, '0');
@@ -5879,6 +5981,321 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       renderSelectedBedOp();
     }}
 
+    // -------------------------------------------------------------------
+    // Unified G-Code Operation Color Taxonomy (Dispatch, Bed, Preview, Source)
+    // -------------------------------------------------------------------
+    const OPERATION_COLOR_THEMES = [
+      {{ test: (c, f) => c === 'Step0P' || /Step0P/i.test(f), key: 'pin_drill', label: 'Pin Drill', stroke: '#14b8a6', dotCls: 'bg-teal-400', badgeCls: 'bg-teal-500/20 text-teal-300 border-teal-500/40', rowCls: 'border-l-4 border-l-teal-400 border-teal-500/40 bg-teal-950/20', numCls: 'text-teal-300', titleCls: 'text-teal-100', tip: 'Initial 4-point single-face physical clamp hole drill' }},
+      {{ test: (c, f) => c === 'Step0V' || /Step0V/i.test(f), key: 'pin_verify', label: '4-Pt Clamp', stroke: '#e879f9', dotCls: 'bg-fuchsia-400', badgeCls: 'bg-fuchsia-500/20 text-fuchsia-300 border-fuchsia-500/40', rowCls: 'border-l-4 border-l-fuchsia-400 border-fuchsia-500/40 bg-fuchsia-950/20', numCls: 'text-fuchsia-300', titleCls: 'text-fuchsia-100', tip: '4x M0 confirmations to verify & clamp Front + Flipped side' }},
+      {{ test: (c, f) => c.startsWith('Step0') || /Step0[AB]|Alignment_Guides/i.test(f), key: 'guides', label: 'Align Guides', stroke: '#38bdf8', dotCls: 'bg-sky-400', badgeCls: 'bg-sky-500/20 text-sky-300 border-sky-500/40', rowCls: 'border-l-4 border-l-sky-400 border-sky-500/35 bg-sky-950/15', numCls: 'text-sky-300', titleCls: 'text-sky-100', tip: 'Sheet reference marks & alignment guide engraving' }},
+      {{ test: (c, f) => c === 'Step1E' || /Step1E|Edge_Cut_Drills/i.test(f), key: 'edge_drill', label: 'Edge Drills', stroke: '#fb923c', dotCls: 'bg-orange-400', badgeCls: 'bg-orange-500/20 text-orange-300 border-orange-500/40', rowCls: 'border-l-4 border-l-orange-400 border-orange-500/40 bg-orange-950/20', numCls: 'text-orange-300', titleCls: 'text-orange-100', tip: 'Drills corner & slot cutting-edge points around each PCB' }},
+      {{ test: (c, f) => c.startsWith('Step1') || /Step1_|Drills_/i.test(f), key: 'drill', label: 'Drill File', stroke: '#60a5fa', dotCls: 'bg-blue-400', badgeCls: 'bg-blue-500/20 text-blue-300 border-blue-500/40', rowCls: 'border-l-4 border-l-blue-400 border-blue-500/35 bg-blue-950/15', numCls: 'text-blue-300', titleCls: 'text-blue-100', tip: 'CNC carbide through-hole peck drilling' }},
+      {{ test: (c, f) => c.startsWith('Step2') || /Step2_|Chemical_Vias/i.test(f), key: 'vias', label: 'Via Plating', stroke: '#22d3ee', dotCls: 'bg-cyan-400', badgeCls: 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40', rowCls: 'border-l-4 border-l-cyan-400 border-cyan-500/35 bg-cyan-950/15', numCls: 'text-cyan-300', titleCls: 'text-cyan-100', tip: 'Through-hole via metallization stage guide' }},
+      {{ test: (c, f) => /^Step3[CD]/i.test(c) || /Step3[CD]|Top_Copper_BulkClear/i.test(f), key: 'top_bulk', label: 'Top Cu Bulk', stroke: '#c084fc', dotCls: 'bg-purple-400', badgeCls: 'bg-purple-500/20 text-purple-300 border-purple-500/40', rowCls: 'border-l-4 border-l-purple-400 border-purple-500/40 bg-purple-950/20', numCls: 'text-purple-300', titleCls: 'text-purple-100', tip: 'Top copper open-area endmill clearing' }},
+      {{ test: (c, f) => c.startsWith('Step3') || /Step3[AB]?_|Top_Copper_Isolation/i.test(f), key: 'top_cu', label: 'Top Cu Iso', stroke: '#fbbf24', dotCls: 'bg-amber-400', badgeCls: 'bg-amber-500/20 text-amber-300 border-amber-500/40', rowCls: 'border-l-4 border-l-amber-400 border-amber-500/35 bg-amber-950/15', numCls: 'text-amber-300', titleCls: 'text-amber-100', tip: 'Top copper V-bit trace isolation & non-copper clearing' }},
+      {{ test: (c, f) => /^Step4[CD]/i.test(c) || /Step4[CD]|Bottom_Copper_BulkClear/i.test(f), key: 'bot_bulk', label: 'Bot Cu Bulk', stroke: '#f472b6', dotCls: 'bg-pink-400', badgeCls: 'bg-pink-500/20 text-pink-300 border-pink-500/40', rowCls: 'border-l-4 border-l-pink-400 border-pink-500/40 bg-pink-950/20', numCls: 'text-pink-300', titleCls: 'text-pink-100', tip: 'Bottom copper open-area endmill clearing (mirrored)' }},
+      {{ test: (c, f) => c.startsWith('Step4') || /Step4[AB]?_|Bottom_Copper_Isolation/i.test(f), key: 'bot_cu', label: 'Bot Cu Iso', stroke: '#f59e0b', dotCls: 'bg-orange-400', badgeCls: 'bg-orange-600/25 text-amber-200 border-orange-400/45', rowCls: 'border-l-4 border-l-orange-500 border-orange-500/35 bg-orange-950/15', numCls: 'text-orange-400', titleCls: 'text-orange-100', tip: 'Bottom copper V-bit trace isolation (flipped & mirrored)' }},
+      {{ test: (c, f) => c.startsWith('Step5') || /Step5|Mask_Clear/i.test(f), key: 'mask', label: 'Mask Clear', stroke: '#34d399', dotCls: 'bg-emerald-400', badgeCls: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40', rowCls: 'border-l-4 border-l-emerald-400 border-emerald-500/35 bg-emerald-950/15', numCls: 'text-emerald-300', titleCls: 'text-emerald-100', tip: 'Solder mask pad opening clearing' }},
+      {{ test: (c, f) => c.startsWith('Step6') || /Step6|Silkscreen/i.test(f), key: 'silk', label: 'Silkscreen', stroke: '#a78bfa', dotCls: 'bg-violet-400', badgeCls: 'bg-violet-500/20 text-violet-200 border-violet-400/50', rowCls: 'border-l-4 border-l-violet-400 border-violet-500/40 bg-violet-950/20', numCls: 'text-violet-300', titleCls: 'text-violet-100', tip: 'UV inkjet silkscreen legend printing / guide' }},
+      {{ test: (c, f) => /^Step7S/i.test(c) || /Step7S|Slots/i.test(f), key: 'slot', label: 'Slot Mill', stroke: '#a3e635', dotCls: 'bg-lime-400', badgeCls: 'bg-lime-500/20 text-lime-300 border-lime-500/40', rowCls: 'border-l-4 border-l-lime-400 border-lime-500/35 bg-lime-950/15', numCls: 'text-lime-300', titleCls: 'text-lime-100', tip: 'Internal slot & routing mill passes' }},
+      {{ test: (c, f) => /^Step7[CG]/i.test(c) || /Step7[CG]|VBit_Score/i.test(f), key: 'score', label: 'V-Score', stroke: '#facc15', dotCls: 'bg-yellow-400', badgeCls: 'bg-yellow-500/20 text-yellow-200 border-yellow-500/40', rowCls: 'border-l-4 border-l-yellow-400 border-yellow-500/35 bg-yellow-950/15', numCls: 'text-yellow-300', titleCls: 'text-yellow-100', tip: 'Breakaway V-bit scoring along snap seam' }},
+      {{ test: (c, f) => c.startsWith('Step7') || /Step7|Cutout/i.test(f), key: 'cutout', label: 'Cutout', stroke: '#fb7185', dotCls: 'bg-rose-400', badgeCls: 'bg-rose-500/20 text-rose-300 border-rose-500/40', rowCls: 'border-l-4 border-l-rose-400 border-rose-500/40 bg-rose-950/20', numCls: 'text-rose-300', titleCls: 'text-rose-100', tip: 'PCB perimeter cutout routing' }},
+    ];
+
+    function findOperationByGCodeFile(filename) {{
+      const fn = String(filename || '');
+      if (!fn) return null;
+      for (const list of Object.values(bedOperationsBySheet || {{}})) {{
+        const hit = (list || []).find(op => op.gcode_file === fn);
+        if (hit) return hit;
+      }}
+      return null;
+    }}
+
+    function getOperationVisualMeta(opOrFilename) {{
+      const isObj = opOrFilename && typeof opOrFilename === 'object';
+      const op = isObj ? opOrFilename : findOperationByGCodeFile(opOrFilename);
+      const code = String((op && op.step_code) || '');
+      const file = String((op && op.gcode_file) || (!isObj ? opOrFilename : '') || '');
+      const matched = OPERATION_COLOR_THEMES.find(t => t.test(code, file)) || {{
+        key: 'macro', label: 'G-Code / Macro', stroke: '#10b981', dotCls: 'bg-emerald-400',
+        badgeCls: 'bg-slate-800 text-slate-300 border-slate-700',
+        rowCls: 'border-l-4 border-l-slate-500 border-slate-800/90 bg-[#0b101b]/90',
+        numCls: 'text-cyan-400', titleCls: 'text-slate-100', tip: 'Custom CNC G-code / macro',
+      }};
+      return {{ ...matched, toolDiaMm: Number((op && op.tool_dia_mm) || 0) }};
+    }}
+
+    let showCopperSheetPreview = (() => {{
+      try {{
+        const v = localStorage.getItem('cnc_show_copper_sheet');
+        return v === null ? true : (v !== '0' && v !== 'false');
+      }} catch (e) {{
+        return true;
+      }}
+    }})();
+    const copperSheetImgCache = {{}};
+
+    function resolveCopperSheetPlacement(filename) {{
+      const fn = String(filename || '');
+      const op = findOperationByGCodeFile(fn);
+      const sheetW = Number(copperSheetWidthMm) || 210.0;
+      const sheetH = Number(copperSheetHeightMm) || 297.0;
+      const ySplit = Number(copperSheetYSplitMm) || 145.0;
+      const padMm = Number(copperSheetSvgPadMm) || 10.0;
+      const totalSheets = Math.max(1, Number(numCopperSheets) || 1);
+
+      let sheetNum = Math.min(totalSheets, Math.max(1, (typeof bedSheet !== 'undefined' ? Number(bedSheet) : 1) || 1));
+      let mirrored = false;
+      let bedHalf = 'front';
+      let yShiftMm = 0.0;
+
+      if (op) {{
+        sheetNum = Math.min(totalSheets, Math.max(1, Number(op.sheet_num) || 1));
+        mirrored = Boolean(op.mirrored || op.board_side === 'bottom');
+        if (op.y_shift_mm !== undefined && op.y_shift_mm !== null && isFinite(Number(op.y_shift_mm))) {{
+          yShiftMm = Number(op.y_shift_mm);
+          bedHalf = op.bed_half || (yShiftMm > 1 ? 'back' : 'front');
+        }} else {{
+          bedHalf = (op.bed_half === 'back') ? 'back' : 'front';
+          yShiftMm = (bedHalf === 'back') ? ySplit : 0.0;
+        }}
+      }} else {{
+        const mSheet = /Sheet(\\d+)/i.exec(fn);
+        if (mSheet) {{
+          sheetNum = Math.min(totalSheets, Math.max(1, parseInt(mSheet[1], 10) || 1));
+        }}
+        mirrored = /(Bottom|BackSide|Back_Cu|B_Cu|Mirrored)/i.test(fn);
+        if (/(BackHalf|Back_Half|Y_Shifted|Flipped_Confirm|Step0V|ClampPins_Confirm)/i.test(fn)) {{
+          bedHalf = 'back';
+          yShiftMm = ySplit;
+        }}
+      }}
+
+      const sPad = String(sheetNum).padStart(2, '0');
+      const svgFile = mirrored
+        ? `Sheet${{sPad}}_BackSide_Mirrored_Blueprint.svg`
+        : `Sheet${{sPad}}_Overview_Panel_Blueprint.svg`;
+
+      return {{
+        sheetNum,
+        mirrored,
+        bedHalf,
+        yShiftMm,
+        sheetW,
+        sheetH,
+        ySplit,
+        padMm,
+        svgFile,
+        opFound: Boolean(op),
+        yMinBed: -yShiftMm,
+        yMaxBed: sheetH - yShiftMm,
+        ySplitBed: ySplit - yShiftMm,
+      }};
+    }}
+
+    function getCopperSheetImageEntry(svgFile) {{
+      if (!svgFile) return {{ loaded: false, error: true, img: null }};
+      if (copperSheetImgCache[svgFile]) return copperSheetImgCache[svgFile];
+      if (typeof Image === 'undefined') {{
+        copperSheetImgCache[svgFile] = {{ loaded: false, error: true, img: null }};
+        return copperSheetImgCache[svgFile];
+      }}
+      const rec = {{ loaded: false, error: false, img: new Image() }};
+      rec.img.decoding = 'async';
+      rec.img.onload = () => {{
+        rec.loaded = true;
+        if (typeof renderGCodeCanvas === 'function') renderGCodeCanvas();
+        if (typeof drawLiveStreamCanvas === 'function') drawLiveStreamCanvas();
+      }};
+      rec.img.onerror = () => {{
+        rec.error = true;
+      }};
+      rec.img.src = imgPrefix + svgFile + svgCacheBust;
+      copperSheetImgCache[svgFile] = rec;
+      return rec;
+    }}
+
+    function syncCopperSheetToggleUI() {{
+      const chk = document.getElementById('gv-toggle-copper');
+      if (chk) chk.checked = Boolean(showCopperSheetPreview);
+      const liveBtn = document.getElementById('btn-live-copper-sheet');
+      if (liveBtn) {{
+        liveBtn.setAttribute('aria-pressed', showCopperSheetPreview ? 'true' : 'false');
+        liveBtn.className = showCopperSheetPreview
+          ? 'px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/50 font-semibold cursor-pointer'
+          : 'px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 border border-slate-700 cursor-pointer';
+      }}
+    }}
+
+    function setShowCopperSheet(enabled) {{
+      showCopperSheetPreview = Boolean(enabled);
+      try {{ localStorage.setItem('cnc_show_copper_sheet', showCopperSheetPreview ? '1' : '0'); }} catch (e) {{}}
+      if (typeof gcodeViewerState !== 'undefined' && gcodeViewerState) {{
+        gcodeViewerState.showCopperSheet = showCopperSheetPreview;
+      }}
+      if (typeof liveStreamState !== 'undefined' && liveStreamState && liveStreamState.view) {{
+        liveStreamState.view.showCopperSheet = showCopperSheetPreview;
+      }}
+      syncCopperSheetToggleUI();
+      if (typeof renderGCodeCanvas === 'function') renderGCodeCanvas();
+      if (typeof drawLiveStreamCanvas === 'function') drawLiveStreamCanvas();
+    }}
+
+    function _unitBoxInBedCoords(u, meta) {{
+      const uw = Number(u.w) || ((Number(u.rotation_deg) % 180 !== 0) ? Number(u.pcb_h) : Number(u.pcb_w));
+      const uh = Number(u.h) || ((Number(u.rotation_deg) % 180 !== 0) ? Number(u.pcb_w) : Number(u.pcb_h));
+      const ux0 = meta.mirrored ? (meta.sheetW - (Number(u.x) + uw)) : Number(u.x);
+      const uy0 = Number(u.y) - meta.yShiftMm;
+      return {{ ux0, uy0, uw, uh }};
+    }}
+
+    function drawCopperSheetCanvasOverlay(ctx, filename, toX, toY, scale, opts = {{}}) {{
+      const meta = resolveCopperSheetPlacement(filename);
+      const sx = toX(0);
+      const syTop = toY(meta.yMaxBed);
+      const sw = meta.sheetW * scale;
+      const sh = meta.sheetH * scale;
+      if (!isFinite(sx) || !isFinite(syTop) || sw <= 0 || sh <= 0) return;
+
+      const rec = getCopperSheetImageEntry(meta.svgFile);
+      const svgReady = Boolean(rec && rec.loaded && rec.img && (rec.img.naturalWidth > 0 || rec.img.width > 0));
+      const units = (allUnitRecords || []).filter(u => Number(u.sheet_num) === meta.sheetNum);
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(sx, syTop, sw, sh);
+      ctx.clip();
+
+      // Warm FR4 copper-clad substrate fill
+      ctx.fillStyle = svgReady ? 'rgba(180, 95, 44, 0.24)' : 'rgba(180, 95, 44, 0.16)';
+      ctx.fillRect(sx, syTop, sw, sh);
+
+      if (svgReady) {{
+        ctx.save();
+        ctx.globalCompositeOperation = 'screen';
+        ctx.globalAlpha = opts.compact ? 0.80 : 0.88;
+        const imgX = toX(-meta.padMm);
+        const imgY = toY(meta.sheetH + meta.padMm - meta.yShiftMm);
+        const imgW = (meta.sheetW + 2 * meta.padMm) * scale;
+        const imgH = (meta.sheetH + 2 * meta.padMm) * scale;
+        ctx.drawImage(rec.img, imgX, imgY, imgW, imgH);
+        ctx.restore();
+      }} else {{
+        units.forEach(u => {{
+          const {{ ux0, uy0, uw, uh }} = _unitBoxInBedCoords(u, meta);
+          const rx = toX(ux0);
+          const ry = toY(uy0 + uh);
+          const rw = uw * scale;
+          const rh = uh * scale;
+          ctx.fillStyle = 'rgba(16, 185, 129, 0.15)';
+          ctx.fillRect(rx, ry, rw, rh);
+          ctx.strokeStyle = 'rgba(217, 119, 6, 0.72)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(rx, ry, rw, rh);
+          if (rw > 26 && rh > 12) {{
+            ctx.fillStyle = 'rgba(253, 230, 138, 0.85)';
+            ctx.font = 'bold 9px monospace';
+            ctx.fillText(String(u.unit_id || ''), rx + 4, ry + 11);
+          }}
+        }});
+      }}
+
+      // Subtly dim inactive half of A4 sheet outside current CNC bed half
+      const splitY = toY(meta.ySplitBed);
+      if (meta.bedHalf === 'front') {{
+        const overH = splitY - syTop;
+        if (overH > 0) {{
+          ctx.fillStyle = 'rgba(4, 6, 11, 0.44)';
+          ctx.fillRect(sx, syTop, sw, overH);
+        }}
+      }} else {{
+        const overH = (syTop + sh) - splitY;
+        if (overH > 0) {{
+          ctx.fillStyle = 'rgba(4, 6, 11, 0.44)';
+          ctx.fillRect(sx, splitY, sw, overH);
+        }}
+      }}
+
+      // Sheet Y-split boundary line
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.78)';
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath();
+      ctx.moveTo(sx, splitY);
+      ctx.lineTo(sx + sw, splitY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+
+      // Copper sheet outer perimeter + compact corner badge
+      ctx.save();
+      ctx.strokeStyle = meta.mirrored ? 'rgba(167, 139, 250, 0.90)' : 'rgba(217, 119, 6, 0.92)';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(sx, syTop, sw, sh);
+
+      if (sw >= 100 && !opts.hideLabel) {{
+        const sTag = sw >= 230
+          ? `S${{String(meta.sheetNum).padStart(2, '0')}} COPPER ${{meta.sheetW.toFixed(0)}}x${{meta.sheetH.toFixed(0)}}mm · ${{meta.mirrored ? 'BACK MIRRORED' : 'FRONT'}}`
+          : `S${{String(meta.sheetNum).padStart(2, '0')}} ${{meta.mirrored ? 'BACK MIRROR' : 'COPPER'}}`;
+        ctx.font = 'bold 9px monospace';
+        const tw = ctx.measureText(sTag).width;
+        const activeTopBedY = (meta.bedHalf === 'front') ? meta.ySplitBed : meta.yMaxBed;
+        const lblX = sx + 5;
+        const lblY = toY(activeTopBedY) + 14;
+        ctx.fillStyle = 'rgba(9, 13, 22, 0.82)';
+        ctx.fillRect(lblX - 3, lblY - 10, tw + 6, 13);
+        ctx.fillStyle = meta.mirrored ? '#ddd6fe' : '#fcd34d';
+        ctx.fillText(sTag, lblX, lblY);
+      }}
+      ctx.restore();
+    }}
+
+    function drawCopperSheetCanvas3DOverlay(ctx, filename, p) {{
+      const meta = resolveCopperSheetPlacement(filename);
+      const yMin = meta.yMinBed;
+      const yMax = meta.yMaxBed;
+      const z = 0.03;
+
+      const c0 = p(0, yMin, z), c1 = p(meta.sheetW, yMin, z), c2 = p(meta.sheetW, yMax, z), c3 = p(0, yMax, z);
+      ctx.save();
+      ctx.fillStyle = 'rgba(180, 95, 44, 0.16)';
+      ctx.beginPath();
+      ctx.moveTo(c0.x, c0.y); ctx.lineTo(c1.x, c1.y); ctx.lineTo(c2.x, c2.y); ctx.lineTo(c3.x, c3.y);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.strokeStyle = meta.mirrored ? 'rgba(167, 139, 250, 0.88)' : 'rgba(217, 119, 6, 0.90)';
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+
+      const ys0 = p(0, meta.ySplitBed, z + 0.02);
+      const ys1 = p(meta.sheetW, meta.ySplitBed, z + 0.02);
+      ctx.strokeStyle = 'rgba(251, 113, 133, 0.78)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 4]);
+      ctx.beginPath(); ctx.moveTo(ys0.x, ys0.y); ctx.lineTo(ys1.x, ys1.y); ctx.stroke();
+      ctx.setLineDash([]);
+
+      const units = (allUnitRecords || []).filter(u => Number(u.sheet_num) === meta.sheetNum);
+      units.forEach(u => {{
+        const {{ ux0, uy0, uw, uh }} = _unitBoxInBedCoords(u, meta);
+        const p0 = p(ux0, uy0, z + 0.04);
+        const p1 = p(ux0 + uw, uy0, z + 0.04);
+        const p2 = p(ux0 + uw, uy0 + uh, z + 0.04);
+        const p3 = p(ux0, uy0 + uh, z + 0.04);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.14)';
+        ctx.beginPath();
+        ctx.moveTo(p0.x, p0.y); ctx.lineTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.lineTo(p3.x, p3.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = 'rgba(52, 211, 153, 0.65)';
+        ctx.lineWidth = 1.0;
+        ctx.stroke();
+      }});
+      ctx.restore();
+    }}
+
     function renderBedSubmenu() {{
       const el = document.getElementById('bed-ops-submenu');
       const cntEl = document.getElementById('bed-ops-count');
@@ -5890,17 +6307,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
       el.innerHTML = filteredBedOps.map(op => {{
         const active = (op.op_id === selectedBedOpId);
-        const isPinDrill = op.step_code === 'Step0P';
-        const isPinVerify = op.step_code === 'Step0V';
-        const isEdgeDrill = op.step_code === 'Step1E';
-        const specialBadge = isPinDrill
-          ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-teal-500/20 text-teal-300 border border-teal-500/40">Pin Drill</span>'
-          : (isPinVerify
-            ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40">4-Pt Clamp</span>'
-            : (isEdgeDrill
-              ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-orange-500/20 text-orange-300 border border-orange-500/40">Edge Drills</span>'
-              : ''));
-        const sideBadge = isPinVerify
+        const theme = getOperationVisualMeta(op);
+        const specialBadge = `<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${{theme.badgeCls}}" data-tip="${{theme.tip}}">${{theme.label}}</span>`;
+        const sideBadge = op.step_code === 'Step0V'
           ? '<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-violet-500/20 text-violet-300 border border-violet-500/40">CORRECT + FLIPPED</span>'
           : (op.mirrored
             ? '<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-violet-500/20 text-violet-300 border border-violet-500/40">BACK SIDE (MIRROR)</span>'
@@ -5911,18 +6320,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const serpBadge = op.started_back_same_tool
           ? '<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-cyan-500/20 text-cyan-300 border border-cyan-500/40">BACK FIRST (SERPENTINE)</span>'
           : '';
-        const idleBorder = isPinDrill
-          ? 'border-teal-500/40 bg-teal-950/20'
-          : (isPinVerify
-            ? 'border-fuchsia-500/40 bg-fuchsia-950/20'
-            : (isEdgeDrill
-              ? 'border-orange-500/40 bg-orange-950/20'
-              : 'border-slate-800/90 bg-[#0b101b]'));
         return `
           <button type="button" onclick="selectBedOp('${{op.op_id}}')" aria-current="${{active ? 'true' : 'false'}}"
-                  class="submenu-item ${{active ? 'active' : ''}} w-full text-left p-2.5 rounded-xl border ${{idleBorder}} hover:border-slate-600 transition cursor-pointer">
+                  class="submenu-item ${{active ? 'active' : ''}} w-full text-left p-2.5 rounded-xl border ${{theme.rowCls}} hover:border-slate-600 transition cursor-pointer">
             <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-mono font-semibold text-slate-100">Op #${{String(op.seq).padStart(2, '0')}} &bull; ${{op.tool_name}}</span>
+              <span class="text-xs font-mono font-semibold text-slate-100 inline-flex items-center gap-1.5">
+                <span class="w-2 h-2 rounded-full ${{theme.dotCls}} shrink-0"></span>
+                <span>Op #${{String(op.seq).padStart(2, '0')}} &bull; ${{op.tool_name}}</span>
+              </span>
             </div>
             <div class="text-[11px] text-slate-400 mt-0.5 truncate">${{op.step_title}}</div>
             <div class="flex flex-wrap items-center gap-1 mt-1.5">
@@ -6011,6 +6416,61 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       saveChecklistToDisk();
     }}
 
+    async function skipLockedBoardHomingStage() {{
+      const setupKeys = [
+        'check_bed_clean',
+        'check_z_switch_danger_zone',
+        'check_stock_washers',
+        'check_step0p_clamp_drill',
+        'check_step0v_clamp_verify',
+        'check_step0_sheet_data'
+      ];
+      let changed = false;
+      setupKeys.forEach(k => {{
+        if (checklistState && checklistState[k]) {{
+          checklistState[k].checked = true;
+          const cb = document.getElementById(k);
+          if (cb) cb.checked = true;
+          const lbl = document.getElementById('label-' + k);
+          if (lbl) {{
+            lbl.classList.add('line-through', 'text-slate-500');
+            lbl.classList.remove('text-slate-100');
+          }}
+          changed = true;
+        }}
+      }});
+      if (changed) {{
+        updateChecklistProgress();
+        saveChecklistToDisk();
+      }}
+
+      if (typeof bedOperationsBySheet === 'object' && typeof dispatchDoneSet !== 'undefined') {{
+        let dispChanged = false;
+        Object.values(bedOperationsBySheet).forEach(opsList => {{
+          (opsList || []).forEach(op => {{
+            if (op && op.step_code && op.step_code.startsWith('Step0') && op.gcode_file) {{
+              dispatchDoneSet.add(op.gcode_file);
+              dispChanged = true;
+            }}
+          }});
+        }});
+        if (dispChanged) {{
+          try {{ localStorage.setItem('pcb_dispatch_done', JSON.stringify([...dispatchDoneSet])); }} catch (e) {{}}
+          if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+        }}
+      }}
+
+      await saveUIConfigPartial({{ skip_workpiece_homing: true }});
+      const skipEl = document.getElementById('hml-skip-homing');
+      if (skipEl) skipEl.checked = true;
+      if (typeof fitHeightMapGridToSafeOffset === 'function') fitHeightMapGridToSafeOffset();
+      const stEl = document.getElementById('hm-status');
+      if (stEl) stEl.innerText = 'Locked A4: Homing/Step0 skipped · Grid set to Safe No-Holder Area';
+      if (typeof appendLiveHmProbeLog === 'function') {{
+        appendLiveHmProbeLog('Skipped workpiece homing stage (A4 locked) & fit grid to holder-free offset area.');
+      }}
+    }}
+
     function resetChecklist() {{
       Object.keys(checklistState).forEach(k => {{
         checklistState[k].checked = false;
@@ -6026,13 +6486,70 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       saveChecklistToDisk();
     }}
 
+    async function skipLockedBoardHomingStage() {{
+      const setupKeys = [
+        'check_bed_clean',
+        'check_z_switch_danger_zone',
+        'check_stock_washers',
+        'check_step0p_clamp_drill',
+        'check_step0v_clamp_verify',
+        'check_step0_sheet_data'
+      ];
+      let changed = false;
+      setupKeys.forEach(k => {{
+        if (checklistState && checklistState[k]) {{
+          checklistState[k].checked = true;
+          const cb = document.getElementById(k);
+          if (cb) cb.checked = true;
+          const lbl = document.getElementById('label-' + k);
+          if (lbl) {{
+            lbl.classList.add('line-through', 'text-slate-500');
+            lbl.classList.remove('text-slate-100');
+          }}
+          changed = true;
+        }}
+      }});
+      if (changed) {{
+        updateChecklistProgress();
+        saveChecklistToDisk();
+      }}
+
+      if (typeof bedOperationsBySheet === 'object' && typeof dispatchDoneSet !== 'undefined') {{
+        let dispChanged = false;
+        Object.values(bedOperationsBySheet).forEach(opsList => {{
+          (opsList || []).forEach(op => {{
+            if (op && op.step_code && op.step_code.startsWith('Step0') && op.gcode_file) {{
+              dispatchDoneSet.add(op.gcode_file);
+              dispChanged = true;
+            }}
+          }});
+        }});
+        if (dispChanged) {{
+          try {{ localStorage.setItem('pcb_dispatch_done', JSON.stringify([...dispatchDoneSet])); }} catch (e) {{}}
+          if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+        }}
+      }}
+
+      await saveUIConfigPartial({{ skip_workpiece_homing: true }});
+      const skipEl = document.getElementById('hml-skip-homing');
+      if (skipEl) skipEl.checked = true;
+      if (typeof fitHeightMapGridToSafeOffset === 'function') fitHeightMapGridToSafeOffset();
+      const stEl = document.getElementById('hm-status');
+      if (stEl) stEl.innerText = 'Locked A4: Homing/Step0 skipped · Grid set to Safe No-Holder Area';
+      if (typeof appendLiveHmProbeLog === 'function') {{
+        appendLiveHmProbeLog('Skipped workpiece homing stage (A4 locked) & fit grid to holder-free offset area.');
+      }}
+    }}
+
     function updateChecklistProgress() {{
       const keys = Object.keys(checklistState);
       const total = keys.length || 1;
       const checkedCount = Object.values(checklistState).filter(item => item.checked).length;
       const pct = Math.round((checkedCount / total) * 100);
-      document.getElementById('chk-progress-bar').style.width = pct + '%';
-      document.getElementById('chk-progress-text').innerText = `${{checkedCount}} / ${{keys.length}} Completed (${{pct}}%)`;
+      const chkBar = document.getElementById('chk-progress-bar');
+      if (chkBar) chkBar.style.width = pct + '%';
+      const chkTxt = document.getElementById('chk-progress-text');
+      if (chkTxt) chkTxt.innerText = `${{checkedCount}} / ${{keys.length}} Completed (${{pct}}%)`;
     }}
 
     async function saveChecklistToDisk() {{
@@ -6141,10 +6658,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (strip) {{
         const planTag = prof.process_plan_id ? `Plan ${{prof.process_plan_id}}` : 'Standard Plan';
         const zpStr = zp.enabled === false ? 'Probe Off' : `Z-Probe X${{Number(zp.x_mm ?? 272).toFixed(1)}} Y${{Number(zp.y_mm ?? 135).toFixed(1)}}`;
+        const kin = prof.kinematics || {{}};
+        const kinRx = Math.round(Number(kin.max_rate_x_mm_min || 2000));
+        const kinRy = Math.round(Number(kin.max_rate_y_mm_min || 2000));
+        const kinRz = Math.round(Number(kin.max_rate_z_mm_min || 600));
+        const kinAx = Math.round(Number(kin.accel_x_mm_s2 || 150));
+        const sumTxt = (dispatchTimeEstimates && dispatchTimeEstimates.summary && dispatchTimeEstimates.summary.machine_id === (prof.machine_id || prof._id))
+          ? `Est. Total: ${{dispatchTimeEstimates.summary.formatted}}`
+          : 'Est. Total: Calculating...';
         strip.innerHTML = `
           <span class="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200 font-semibold">${{prof.name}} (${{fwLbl}})</span>
           <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-cyan-300">Link: ${{tr}} · ${{ep}}</span>
           <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300">Bed ${{wa.bed_travel_x_mm ?? 275}}×${{wa.bed_travel_y_mm ?? 170}}mm · Safe Mill ${{wa.bed_milling_x_mm ?? 260}}×${{wa.bed_milling_y_mm ?? 165}}mm · Split Y${{wa.y_split_threshold_mm ?? 165}}mm</span>
+          <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300" data-tip="Imported controller kinematics used for time calculations">Max ${{kinRx}}×${{kinRy}} Z${{kinRz}} mm/min · A${{kinAx}} mm/s²</span>
+          <span id="dispatch-machine-time-summary" class="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/35 text-emerald-200 font-semibold" data-tip="Calculated from selected machine max rates, acceleration &amp; toolpaths">${{sumTxt}}</span>
           <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300">Max ${{wa.spindle_max_rpm ?? 10000}} RPM · ${{zpStr}} · ${{planTag}}</span>
         `;
       }}
@@ -6239,11 +6766,16 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         if (prof.live) applyFluidNCStatusPayload(prof.live);
         if (typeof drawLiveBedToolCanvas === 'function') drawLiveBedToolCanvas(prof.live || lastLiveToolPos);
         if (typeof drawLiveStreamCanvas === 'function') drawLiveStreamCanvas();
+        if (typeof renderGCodeViewerStatsBar === 'function' && gcodeViewerState && gcodeViewerState.segments && gcodeViewerState.segments.length) {{
+          renderGCodeViewerStatsBar();
+        }}
       }}
+      if (typeof refreshDispatchMachineTimeEstimates === 'function') refreshDispatchMachineTimeEstimates();
       scanCNCUsbPorts();
       initBridgeEventStream();
       testFluidNCConnection();
       loadDispatchRoutines();
+      if (typeof loadMacrosAndHeightMap === 'function') loadMacrosAndHeightMap();
 
       if (!opts.skipParentSync && window.CAM_JOB_ID && selectedMachineId) {{
         window.JOB_ASSIGNED_MACHINE_ID = selectedMachineId;
@@ -6411,6 +6943,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         lastX: 0,
         lastY: 0,
         followTool: false,
+        showCopperSheet: showCopperSheetPreview,
         fitKey: '',
         hoverMm: null
       }}
@@ -6448,6 +6981,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (liveStreamState && (liveStreamState.active || !document.getElementById('dispatch-live-stream-panel')?.classList.contains('hidden'))) {{
         if (typeof drawLiveStreamCanvas === 'function') drawLiveStreamCanvas();
       }}
+      window.lastMachineStatusPayload = data;
+      if (typeof updateProbePinBadges === 'function') updateProbePinBadges(data);
 
       if (data.online) {{
         fluidncMachineState = data.state || 'Online';
@@ -6458,6 +6993,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const pos = data.wpos || data.mpos;
         if (pos) {{
           fluidncMPos = `X:${{pos[0].toFixed(2)}} Y:${{pos[1].toFixed(2)}} Z:${{pos[2].toFixed(2)}}`;
+          if (typeof recordLiveHmTrailPoint === 'function') recordLiveHmTrailPoint(pos[0], pos[1], pos[2]);
         }}
         if (dot && text && badge) {{
           dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
@@ -6477,6 +7013,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           macroLbl.innerText = pos ? `${{fluidncMachineState}} | ${{fluidncMPos}}` : fluidncMachineState;
         }}
         if (typeof drawLiveBedToolCanvas === 'function') drawLiveBedToolCanvas(data);
+        if (typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
       }} else {{
         fluidncMachineState = 'Offline';
         if (dot && text && badge) {{
@@ -6490,6 +7027,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           connectBtn.innerText = 'Connect';
           connectBtn.dataset.connected = '0';
         }}
+        if (typeof drawLiveBedToolCanvas === 'function') drawLiveBedToolCanvas(data);
+        if (typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
       }}
     }}
 
@@ -6527,6 +7066,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           updateLiveStreamTracking(s);
           if (s.state === 'waiting_confirm') showM0ConfirmModal(s.prompt, s.filename, s.sent, s.total);
           else if (!s.active) hideM0ConfirmModal();
+        }} catch (e) {{}}
+      }});
+      bridgeEventSource.addEventListener('heightmap_progress', (evt) => {{
+        try {{
+          const p = JSON.parse(evt.data);
+          applyHeightMapScanProgress(p);
+        }} catch (e) {{}}
+      }});
+      bridgeEventSource.addEventListener('probe', (evt) => {{
+        try {{
+          const prb = JSON.parse(evt.data);
+          if (typeof appendLiveHmProbeLog === 'function' && prb) {{
+            appendLiveHmProbeLog(prb.raw || `[PRB:${{prb.x}},${{prb.y}},${{prb.z}}:${{prb.ok ? 1 : 0}}]`);
+          }}
         }} catch (e) {{}}
       }});
     }}
@@ -6707,8 +7260,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     async function confirmAndStream(filename, buttonEl, isMacro = false) {{
       const modal = document.getElementById('preflight-confirm-modal');
-      if (!modal) return _executeStreamStart(filename, buttonEl);
-      pendingPreflight = {{ filename, buttonEl }};
+      if (!modal) return _executeStreamStart(filename, buttonEl, '', '', Boolean(isMacro), isMacro ? 'flat' : 'auto');
+      pendingPreflight = {{ filename, buttonEl, isMacro: Boolean(isMacro) }};
       document.getElementById('pf-filename').innerText = filename;
       document.getElementById('pf-prompt').innerText = 'Confirm spindle is OFF, clamps are clear, and tool is safe before streaming to CNC.';
       document.getElementById('pf-meta').innerText = isMacro ? 'Custom Macro (macros/)' : 'Manufacturing G-Code';
@@ -6746,24 +7299,25 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       pendingPreflight = null;
       document.getElementById('preflight-confirm-modal')?.classList.add('hidden');
       if (job) {{
-        if (job.customGcode) _executeStreamStart(job.filename, job.buttonEl, job.customGcode, job.routineId, true);
-        else _executeStreamStart(job.filename, job.buttonEl);
+        if (job.customGcode) _executeStreamStart(job.filename, job.buttonEl, job.customGcode, job.routineId, true, 'flat');
+        else _executeStreamStart(job.filename, job.buttonEl, '', '', Boolean(job.isMacro), job.isMacro ? 'flat' : 'auto');
       }}
     }}
 
-    async function streamGCodeToFluidNC(filename, buttonEl) {{
-      return _executeStreamStart(filename, buttonEl);
+    function streamGCodeToFluidNC(filename, buttonEl) {{
+      return openDispatchHeightmapModal('stream', filename, buttonEl);
     }}
 
-    async function _executeStreamStart(filename, buttonEl, customGcode = '', routineId = '', forceMacro = false) {{
+    async function _executeStreamStart(filename, buttonEl, customGcode = '', routineId = '', forceMacro = false, gcodeMode = 'auto', heightmapId = '') {{
       if (buttonEl) {{
         buttonEl.disabled = true;
         buttonEl.classList.add('opacity-50');
       }}
       try {{
-        const reqExtra = {{ filename: filename }};
+        const reqExtra = {{ filename: filename, gcode_mode: gcodeMode || (forceMacro ? 'flat' : 'auto') }};
         if (customGcode) reqExtra.gcode = customGcode;
         if (routineId) reqExtra.routine_id = routineId;
+        if (heightmapId) reqExtra.heightmap_id = heightmapId;
         if (forceMacro || routineId) reqExtra.is_macro = true;
         const res = await fetch(`${{getApiBase()}}/api/fluidnc_stream_start`, {{
           method: 'POST',
@@ -6775,6 +7329,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           m0ShownKey = '';
           m0DismissedKey = '';
           liveStreamState.dismissed = false;
+          const effMode = data.gcode_mode || reqExtra.gcode_mode;
+          const effHm = data.heightmap_id || heightmapId || '';
+          const modeTag = (effMode === 'leveled')
+            ? ` [Leveled${{effHm ? ' · ' + effHm : ''}}]`
+            : ((forceMacro || isMacroFilename(filename)) ? ' [Macro]' : ' [FLAT]');
           updateLiveStreamTracking({{
             active: true,
             state: 'running',
@@ -6784,7 +7343,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             sent: 0,
             total: data.total || 0,
             started_at: Date.now() / 1000,
-            message: `Streaming ${{filename}}...`
+            message: `Streaming ${{filename}}${{modeTag}}...`
           }});
           startStreamStatusPolling(buttonEl);
         }} else {{
@@ -6954,6 +7513,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       liveStreamState.segments = parsed.segments;
       liveStreamState.drills = parsed.drills;
       liveStreamState.bounds = parsed.bounds;
+      liveStreamState.cutBounds = parsed.cutBounds;
       liveStreamState.view.fitKey = '';
       fitLivePreviewCamera('bed', false);
       drawLiveStreamCanvas();
@@ -6966,12 +7526,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const W = canvas.clientWidth || 640;
       const H = canvas.clientHeight || 300;
       const b = liveStreamState.bounds || {{ minX: 0, maxX: cncBedTravelX, minY: 0, maxY: cncBedTravelY }};
+      const cb = liveStreamState.cutBounds || b;
       let minX, maxX, minY, maxY;
       if (mode === 'path' && (liveStreamState.segments?.length || liveStreamState.drills?.length)) {{
-        const pMinX = Number.isFinite(b.minX) ? b.minX : 0;
-        const pMaxX = Number.isFinite(b.maxX) ? b.maxX : cncBedTravelX;
-        const pMinY = Number.isFinite(b.minY) ? b.minY : 0;
-        const pMaxY = Number.isFinite(b.maxY) ? b.maxY : cncBedTravelY;
+        const pMinX = Number.isFinite(cb.minX) ? cb.minX : 0;
+        const pMaxX = Number.isFinite(cb.maxX) ? cb.maxX : cncBedTravelX;
+        const pMinY = Number.isFinite(cb.minY) ? cb.minY : 0;
+        const pMaxY = Number.isFinite(cb.maxY) ? cb.maxY : cncBedTravelY;
         const mx = Math.max(4, (pMaxX - pMinX) * 0.08);
         const my = Math.max(4, (pMaxY - pMinY) * 0.08);
         minX = pMinX - mx; maxX = pMaxX + mx;
@@ -7052,6 +7613,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         updateLivePreviewZoomBadge();
         drawLiveStreamCanvas();
       }}
+    }}
+
+    function toggleLiveCopperSheet() {{
+      setShowCopperSheet(!showCopperSheetPreview);
     }}
 
     function initLiveStreamCanvasEvents() {{
@@ -7223,6 +7788,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       ctx.strokeRect(tx(0), ty(cncBedTravelY), cncBedMillingX * sc, cncBedTravelY * sc);
       ctx.setLineDash([]);
 
+      // Copper sheet layout & PCB underlay
+      if (liveStreamState.view.showCopperSheet) {{
+        drawCopperSheetCanvasOverlay(ctx, liveStreamState.loadedFilename || liveStreamState.jobFilename || liveStreamState.filename || '', tx, ty, sc, {{ compact: true }});
+      }}
+
       // Clamps & Z-Switch keep-outs
       (bedHoldersList || []).forEach(h => {{
         ctx.fillStyle = 'rgba(239, 68, 68, 0.16)';
@@ -7241,23 +7811,28 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       let targetPt = null;
+      const liveTheme = getOperationVisualMeta(liveStreamState.jobFilename || liveStreamState.filename || '');
       if (segs.length) {{
-        // 1. Future segments (dimmed)
+        // 1. Future segments (dimmed) with viewport culling for smooth zoom/pan on dense clearing files
         ctx.lineWidth = 1.0;
         for (const sg of segs) {{
           if (sg.lineIdx <= curRawLine) continue;
-          ctx.strokeStyle = sg.rapid ? 'rgba(56, 189, 248, 0.25)' : 'rgba(148, 163, 184, 0.36)';
-          ctx.beginPath(); ctx.moveTo(tx(sg.x1), ty(sg.y1)); ctx.lineTo(tx(sg.x2), ty(sg.y2)); ctx.stroke();
+          const x1 = tx(sg.x1), y1 = ty(sg.y1), x2 = tx(sg.x2), y2 = ty(sg.y2);
+          if ((x1 < -4 && x2 < -4) || (x1 > W + 4 && x2 > W + 4) || (y1 < -4 && y2 < -4) || (y1 > H + 4 && y2 > H + 4)) continue;
+          ctx.strokeStyle = sg.rapid ? 'rgba(56, 189, 248, 0.22)' : 'rgba(148, 163, 184, 0.36)';
+          ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
         }}
 
-        // 2. Completed segments (bright emerald / cyan for current)
+        // 2. Completed segments (operation-themed color / cyan for current)
         for (const sg of segs) {{
           if (sg.lineIdx > curRawLine) continue;
           const isCur = (sg.lineIdx === curRawLine);
-          ctx.strokeStyle = isCur ? '#22d3ee' : (sg.rapid ? 'rgba(56, 189, 248, 0.55)' : '#10b981');
-          ctx.lineWidth = isCur ? 2.5 : (sg.rapid ? 1.0 : 1.7);
-          ctx.beginPath(); ctx.moveTo(tx(sg.x1), ty(sg.y1)); ctx.lineTo(tx(sg.x2), ty(sg.y2)); ctx.stroke();
           targetPt = {{ x: sg.x2, y: sg.y2, z: sg.z2 }};
+          const x1 = tx(sg.x1), y1 = ty(sg.y1), x2 = tx(sg.x2), y2 = ty(sg.y2);
+          if ((x1 < -4 && x2 < -4) || (x1 > W + 4 && x2 > W + 4) || (y1 < -4 && y2 < -4) || (y1 > H + 4 && y2 > H + 4)) continue;
+          ctx.strokeStyle = isCur ? '#22d3ee' : (sg.rapid ? 'rgba(56, 189, 248, 0.50)' : (liveTheme.stroke || '#10b981'));
+          ctx.lineWidth = isCur ? 2.5 : (sg.rapid ? 1.0 : 1.7);
+          ctx.beginPath(); ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); ctx.stroke();
         }}
 
         // 3. Drills
@@ -7470,10 +8045,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function startStreamStatusPolling(buttonEl) {{
       if (streamPollTimer) clearInterval(streamPollTimer);
+      let pollInFlight = false;
       streamPollTimer = setInterval(async () => {{
+        if (pollInFlight || !streamPollTimer) return;
+        pollInFlight = true;
         try {{
           const sRes = await fetch(`${{getApiBase()}}/api/fluidnc_stream_status${{machineQuerySuffix(false)}}`, {{ cache: 'no-store' }});
           const s = await sRes.json();
+          if (!streamPollTimer) return;
           updateLiveStreamTracking(s);
           const mSt = document.getElementById('macros-status');
           if (mSt && s.active) mSt.innerText = s.message || s.state;
@@ -7492,12 +8071,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 buttonEl.classList.add('bg-emerald-600', 'text-white');
               }}
             }}
+            if (mSt && s.message) mSt.innerText = s.message;
             testFluidNCConnection();
             if (s.state === 'error') alert(s.message);
           }} else {{
             hideM0ConfirmModal();
           }}
-        }} catch (e) {{}}
+        }} catch (e) {{}} finally {{
+          pollInFlight = false;
+        }}
       }}, 350);
     }}
 
@@ -7722,6 +8304,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     async function fetchGCodeText(filename) {{
+      const tryMacro = async () => {{
+        if (!window.location.protocol.startsWith('http')) return null;
+        try {{
+          const mRes = await fetch(`${{getApiBase()}}/api/macros_file?file=${{encodeURIComponent(filename)}}`, {{ cache: 'no-store' }});
+          if (mRes.ok) {{
+            const mData = await mRes.json();
+            if (mData && typeof mData.content === 'string') return mData.content;
+          }}
+        }} catch (e) {{}}
+        return null;
+      }};
+      if (isMacroFilename(filename)) {{
+        const macroTxt = await tryMacro();
+        if (macroTxt !== null) return macroTxt;
+      }}
       const candidates = [
         `${{getApiBase()}}/manufacture_gcode/${{filename}}`,
         `../manufacture_gcode/${{filename}}`,
@@ -7734,10 +8331,22 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           if (res.ok) return await res.text();
         }} catch (e) {{}}
       }}
+      const fallbackMacro = await tryMacro();
+      if (fallbackMacro !== null) return fallbackMacro;
       throw new Error('Could not fetch G-code via HTTP. Start local server with: python3 gcode_paralel_manufacture.py --serve');
     }}
 
-    async function sendGCodeToFluidNC(filename, buttonEl, runAfterUpload = false) {{
+    function sendGCodeToFluidNC(filename, buttonEl, runAfterUpload = false) {{
+      return openDispatchHeightmapModal(runAfterUpload ? 'cut' : 'upload', filename, buttonEl);
+    }}
+
+    function sendExistingGCode(filename) {{
+      const clean = (filename || '').trim();
+      if (!clean || clean === '-') return;
+      return openDispatchHeightmapModal('upload', clean, null);
+    }}
+
+    async function _executeUploadOrCut(filename, buttonEl, runAfterUpload = false, gcodeMode = 'flat', customGcode = '', heightmapId = '') {{
       const ip = fluidncTargetIp;
       const targetSelect = document.getElementById('fluidnc-target-select');
       const target = targetSelect ? targetSelect.value : 'sd';
@@ -7745,7 +8354,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const supportsSd = activeMachineProfile?.firmware_info?.supports_sd_upload ?? true;
 
       if (!supportsSd) {{
-        alert(`${{activeMachineProfile?.name || fw.toUpperCase()}} (${{fw.toUpperCase()}}) streams directly over USB/TCP. Click the "Stream Live" arrow button instead of Upload.`);
+        alert(`${{activeMachineProfile?.name || fw.toUpperCase()}} (${{fw.toUpperCase()}}) streams directly over USB/TCP. Choose Stream Live instead of SD Upload.`);
         return false;
       }}
 
@@ -7754,8 +8363,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           `FluidNC at ${{ip}} reports 'No SD card' mounted in the TF/SD slot.\\n\\n` +
           `To upload and run files on FluidNC:\\n` +
           `1. Insert a FAT32 micro-SD card into the MKS-DLC32 board, OR\\n` +
-          `2. Click '📋 Copy Path' and load the file into FluidNC FigUI, OR\\n` +
-          `3. Click '👁️ View G-Code' to inspect the toolpath directly in this dashboard.`
+          `2. Click 'Preview & Stream' to stream live without an SD card, OR\\n` +
+          `3. Click 'Copy Path' to inspect locally.`
         );
         return false;
       }}
@@ -7764,36 +8373,52 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (buttonEl) {{
         origText = buttonEl.innerHTML;
         buttonEl.disabled = true;
-        buttonEl.innerHTML = `<svg class="animate-spin w-3 h-3 text-white inline" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg> ${{runAfterUpload ? 'Uploading & Starting...' : 'Uploading...'}}`;
+        buttonEl.innerHTML = `<svg class="animate-spin w-3 h-3 text-white inline" viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg>`;
       }}
 
       try {{
+        const payload = {{
+          filename: filename,
+          target: target,
+          run: runAfterUpload,
+          gcode_mode: gcodeMode || 'flat',
+        }};
+        if (customGcode) payload.gcode = customGcode;
+        if (heightmapId) payload.heightmap_id = heightmapId;
         const res = await fetch(`${{getApiBase()}}/api/send_existing_gcode`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
-          body: JSON.stringify(getSelectedMachinePayload({{ filename: filename, target: target, run: runAfterUpload }}))
+          body: JSON.stringify(getSelectedMachinePayload(payload))
         }});
         const data = await res.json();
         if (data.success) {{
           fluidncSentFiles.add(filename);
           if (buttonEl) {{
-            buttonEl.innerHTML = runAfterUpload ? '▶ Running on CNC' : `✓ Uploaded (/${{target}}/)`;
+            buttonEl.innerHTML = runAfterUpload ? '&#9654; Cut Started' : `&#10003; Uploaded`;
             buttonEl.className = 'px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-medium text-xs flex items-center gap-1 shadow-sm';
             buttonEl.disabled = false;
+          }}
+          if (runAfterUpload) {{
+            updateLiveStreamTracking({{
+              active: false,
+              state: 'done',
+              filename: filename,
+              message: data.message || `Uploaded & started Cut on SD (/${{target}}/${{filename}})`
+            }});
           }}
           return true;
         }} else {{
           if (buttonEl) {{
             buttonEl.disabled = false;
-            buttonEl.innerHTML = `⚠️ Retry`;
+            buttonEl.innerHTML = origText || 'Retry';
             buttonEl.className = 'px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs flex items-center gap-1 shadow-sm';
           }}
-          alert(`FluidNC upload failed for ${{filename}}: ${{data.message || data.error}}`);
+          alert(`CNC upload/cut failed for ${{filename}}: ${{data.message || data.error}}`);
           return false;
         }}
       }} catch (err) {{
         try {{
-          const text = await fetchGCodeText(filename);
+          const text = customGcode || await fetchGCodeText(filename);
           const blob = new Blob([text], {{ type: 'application/octet-stream' }});
           const remoteName = `/${{filename}}`;
           const formData = new FormData();
@@ -7804,16 +8429,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           const direct = await fetch(endpoint, {{ method: 'POST', body: formData }});
           if (direct.ok) {{
             const respTxt = await direct.text();
-            if (respTxt.includes('No SD card')) {{
-              throw new Error('No SD card mounted on FluidNC');
-            }}
+            if (respTxt.includes('No SD card')) throw new Error('No SD card mounted on FluidNC');
             if (runAfterUpload) {{
               const runCmd = (target === 'sd') ? `$SD/Run=${{remoteName}}` : `$LocalFS/Run=${{remoteName}}`;
               await sendFluidNCRealtime(runCmd);
             }}
             fluidncSentFiles.add(filename);
             if (buttonEl) {{
-              buttonEl.innerHTML = runAfterUpload ? '▶ Running on CNC' : `✓ Uploaded (/${{target}}/)`;
+              buttonEl.innerHTML = runAfterUpload ? '&#9654; Cut Started' : `&#10003; Uploaded`;
               buttonEl.className = 'px-2.5 py-1 rounded-lg bg-emerald-600 text-white font-medium text-xs flex items-center gap-1 shadow-sm';
               buttonEl.disabled = false;
             }}
@@ -7823,12 +8446,283 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
         if (buttonEl) {{
           buttonEl.disabled = false;
-          buttonEl.innerHTML = origText || '⚠️ Error';
+          buttonEl.innerHTML = origText || 'Error';
           buttonEl.className = 'px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-500 text-white font-medium text-xs flex items-center gap-1 shadow-sm';
         }}
-        alert(`Cannot upload to FluidNC at ${{ip}}. Ensure the controller is online, a FAT32 micro-SD card is inserted, or run 'python3 gcode_paralel_manufacture.py --serve'.`);
+        alert(`Cannot upload to CNC at ${{ip}}. Ensure controller is online and SD card is mounted.`);
         return false;
       }}
+    }}
+
+    // -------------------------------------------------------------------
+    // Height-Map Decision Modal & Preview-Before-Dispatch Workflow
+    // -------------------------------------------------------------------
+    let pendingDispatchAction = null;
+
+    function _populateHeightmapSelect(selEl, selectedHmId = '') {{
+      if (!selEl) return;
+      const list = Array.isArray(savedHeightmapsList) ? [...savedHeightmapsList] : [];
+      if (currentHeightmap && currentHeightmap.probed_count >= 2) {{
+        const curId = currentHeightmap.heightmap_id || 'active-heightmap';
+        if (!list.some(h => h.heightmap_id === curId)) {{
+          list.unshift({{
+            heightmap_id: curId,
+            nx: currentHeightmap.nx,
+            ny: currentHeightmap.ny,
+            range_mm: currentHeightmap.range_mm,
+            scanned_at: currentHeightmap.scanned_at,
+            probe_method: currentHeightmap.probe_method || '',
+            machine_id: currentHeightmap.machine_id || selectedMachineId,
+          }});
+        }}
+      }}
+      if (!list.length) {{
+        selEl.innerHTML = '<option value="">No scanned bed height-map in bucket yet</option>';
+        return;
+      }}
+      selEl.innerHTML = list.map(h => {{
+        const hid = h.heightmap_id || '';
+        const mTag = h.probe_method === 'conductive' ? ' · Cond' : (h.probe_method === 'switch' ? ' · Sw' : '');
+        const lbl = `${{hid}}${{mTag}} · ${{h.nx || 0}}x${{h.ny || 0}} · ΔZ ${{Number(h.range_mm || 0).toFixed(3)}}mm (${{h.scanned_at || 'Saved'}})`;
+        return `<option value="${{hid}}" ${{(selectedHmId && hid === selectedHmId) ? 'selected' : ''}}>${{lbl}}</option>`;
+      }}).join('');
+    }}
+
+    async function openDispatchHeightmapModal(actionType, filename, buttonEl = null, extraOps = null) {{
+      const modal = document.getElementById('dispatch-heightmap-modal');
+      if (!modal) {{
+        if (actionType === 'stream') return _executeStreamStart(filename, buttonEl, '', '', false, 'auto');
+        return _executeUploadOrCut(filename, buttonEl, actionType === 'cut', 'auto');
+      }}
+      pendingDispatchAction = {{ actionType, filename, buttonEl, extraOps }};
+
+      // Refresh heightmap catalog & bucket status silently so choices reflect latest bucket state
+      let bdActiveHmId = '';
+      try {{
+        const url = filename
+          ? `${{getApiBase()}}/api/gcode/bucket_status?filename=${{encodeURIComponent(filename)}}${{machineQuerySuffix(true)}}`
+          : `${{getApiBase()}}/api/heightmaps${{machineQuerySuffix(false)}}`;
+        const bRes = await fetch(url, {{ cache: 'no-store' }});
+        if (bRes.ok) {{
+          const bd = await bRes.json();
+          if (Array.isArray(bd.saved_heightmaps)) savedHeightmapsList = bd.saved_heightmaps;
+          if (bd.active_heightmap_id) bdActiveHmId = bd.active_heightmap_id;
+          if (filename) {{
+            if (bd.has_leveled_in_bucket && bd.leveled_meta) bucketLeveledMap[filename] = bd.leveled_meta;
+            else delete bucketLeveledMap[filename];
+          }}
+        }}
+      }} catch (e) {{}}
+
+      const actionLabels = {{
+        stream: 'Stream Live to CNC',
+        upload: 'Send G-Code to SD Card',
+        cut: 'Upload to SD & Cut ($SD/Run)',
+        batch_upload: `Batch Send ${{extraOps ? extraOps.length : 0}} Files to SD`,
+      }};
+      const pillEl = document.getElementById('dhm-action-pill');
+      const fnEl = document.getElementById('dhm-filename');
+      const machEl = document.getElementById('dhm-machine-info');
+      const hmSel = document.getElementById('dhm-hm-select');
+      const bucketInfo = document.getElementById('dhm-bucket-status');
+      const noHmWarn = document.getElementById('dhm-no-hm-warn');
+      const btnGen = document.getElementById('dhm-btn-gen-preview');
+      const btnUseSaved = document.getElementById('dhm-btn-use-saved');
+      const btnFlatSend = document.getElementById('dhm-btn-send-flat');
+
+      if (pillEl) pillEl.innerText = actionLabels[actionType] || actionType;
+      if (fnEl) fnEl.innerText = actionType === 'batch_upload' ? `${{extraOps ? extraOps.length : 0}} filtered sheet step(s)` : filename;
+      if (machEl) {{
+        const ep = activeMachineProfile ? `${{activeMachineProfile.name}} (${{(activeMachineProfile.firmware || 'fluidnc').toUpperCase()}} · ${{fluidncTargetIp}})` : fluidncTargetIp;
+        machEl.innerText = `Target Machine: ${{ep}}`;
+      }}
+
+      const savedMeta = filename ? bucketLeveledMap[filename] : null;
+      const latestBucketHmId = (savedHeightmapsList && savedHeightmapsList.length) ? (savedHeightmapsList[0].heightmap_id || '') : '';
+      const preferredHmId = bdActiveHmId || latestBucketHmId || (currentHeightmap && currentHeightmap.heightmap_id) || (savedMeta && savedMeta.heightmap_id) || '';
+      _populateHeightmapSelect(hmSel, preferredHmId);
+      const selectedHmId = (hmSel && hmSel.value) || preferredHmId;
+      const bucketFresh = !!(
+        savedMeta
+        && !savedMeta.is_stale
+        && (!selectedHmId || !savedMeta.heightmap_id || savedMeta.heightmap_id === selectedHmId)
+      );
+
+      const hasValidHm = (savedHeightmapsList && savedHeightmapsList.length > 0) || (currentHeightmap && currentHeightmap.probed_count >= 2);
+      if (noHmWarn) noHmWarn.classList.toggle('hidden', hasValidHm);
+      if (btnGen) {{
+        btnGen.disabled = !hasValidHm;
+        btnGen.classList.toggle('opacity-50', !hasValidHm);
+      }}
+      if (bucketInfo) {{
+        if (bucketFresh && actionType !== 'batch_upload') {{
+          bucketInfo.innerHTML = `<span class="text-emerald-300 font-semibold">&#10003; Bucket Leveled Copy Ready:</span> <span class="font-mono text-slate-300">${{savedMeta.heightmap_id || 'HM'}} (${{Number(savedMeta.z_offset_min_mm || 0).toFixed(3)}}..${{Number(savedMeta.z_offset_max_mm || 0).toFixed(3)}}mm Z)</span>`;
+          bucketInfo.classList.remove('hidden');
+        }} else if (savedMeta && actionType !== 'batch_upload') {{
+          bucketInfo.innerHTML = `<span class="text-amber-300 font-semibold">Saved bucket copy is out of date</span> <span class="font-mono text-slate-400">(${{savedMeta.heightmap_id || 'old'}}). Click Generate &amp; Preview to update with ${{selectedHmId || 'latest mesh'}}.</span>`;
+          bucketInfo.classList.remove('hidden');
+        }} else {{
+          bucketInfo.innerHTML = '<span class="text-slate-400">No height-map leveled copy saved in job bucket for this file yet. Generating will save it automatically to the bucket.</span>';
+          bucketInfo.classList.remove('hidden');
+        }}
+      }}
+      if (btnUseSaved) {{
+        btnUseSaved.classList.toggle('hidden', !(bucketFresh && actionType !== 'batch_upload'));
+      }}
+      if (btnFlatSend) {{
+        btnFlatSend.innerText = actionType === 'stream'
+          ? 'Stream Flat G-Code'
+          : (actionType === 'cut' ? 'Upload & Cut Flat G-Code' : (actionType === 'batch_upload' ? 'Batch Send Flat G-Code' : 'Send Flat to SD'));
+      }}
+
+      modal.classList.remove('hidden');
+    }}
+
+    function closeDispatchHeightmapModal() {{
+      pendingDispatchAction = null;
+      document.getElementById('dispatch-heightmap-modal')?.classList.add('hidden');
+    }}
+
+    function dhmJumpToHeightmapScan() {{
+      const modal = document.getElementById('dispatch-heightmap-modal');
+      if (modal) modal.classList.add('hidden');
+      pendingDispatchAction = null;
+      openLiveHeightMapScannerModal();
+    }}
+
+    async function dispatchGenerateHeightmapAndPreview(forceRegenerate = true) {{
+      if (!pendingDispatchAction) return;
+      const req = pendingDispatchAction;
+      const hmId = document.getElementById('dhm-hm-select')?.value || '';
+      const targetFile = req.actionType === 'batch_upload'
+        ? (req.extraOps && req.extraOps[0] ? req.extraOps[0].gcode_file : '')
+        : req.filename;
+      if (!targetFile) return;
+
+      const btn = document.getElementById('dhm-btn-gen-preview');
+      if (btn) {{ btn.disabled = true; btn.classList.add('opacity-50'); }}
+      try {{
+        if (req.actionType === 'batch_upload' && Array.isArray(req.extraOps)) {{
+          let genCount = 0;
+          let firstData = null;
+          for (const op of req.extraOps) {{
+            const res = await fetch(`${{getApiBase()}}/api/gcode/apply_heightmap`, {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/json' }},
+              body: JSON.stringify(getSelectedMachinePayload({{
+                filename: op.gcode_file,
+                heightmap_id: hmId,
+                save_to_bucket: true,
+              }}))
+            }});
+            const d = await res.json();
+            if (d.success) {{
+              genCount++;
+              if (d.leveled_meta) bucketLeveledMap[op.gcode_file] = d.leveled_meta;
+              if (!firstData) firstData = d;
+            }} else if (d.needs_scan) {{
+              alert(d.error || 'No bed height-map scanned yet.');
+              return;
+            }}
+          }}
+          closeDispatchHeightmapModal();
+          renderFluidNCDispatcher();
+          if (firstData) {{
+            openGCodeViewerWithContent(firstData.gcode, firstData.filename, {{
+              variant: 'leveled',
+              bucketUrl: firstData.leveled_bucket_url || '',
+              stats: firstData.stats || null,
+              dispatchIntent: {{ ...req, gcodeMode: 'leveled', heightmapId: hmId, batchCount: genCount }},
+            }});
+          }}
+          return;
+        }}
+
+        const res = await fetch(`${{getApiBase()}}/api/gcode/apply_heightmap`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{
+            filename: targetFile,
+            heightmap_id: hmId,
+            force_regenerate: forceRegenerate,
+            save_to_bucket: true,
+          }}))
+        }});
+        const d = await res.json();
+        if (!d.success) {{
+          alert(d.error || 'Height-map generation failed.');
+          return;
+        }}
+        if (d.leveled_meta) bucketLeveledMap[targetFile] = d.leveled_meta;
+        closeDispatchHeightmapModal();
+        renderFluidNCDispatcher();
+        // Required workflow: Preview generated height-map G-code before streaming/sending/cutting!
+        openGCodeViewerWithContent(d.gcode, targetFile, {{
+          variant: 'leveled',
+          bucketUrl: d.leveled_bucket_url || '',
+          stats: d.stats || null,
+          dispatchIntent: {{ ...req, gcodeMode: 'leveled', heightmapId: hmId }},
+        }});
+      }} catch (err) {{
+        alert('Height-map generation failed: ' + err);
+      }} finally {{
+        if (btn) {{ btn.disabled = false; btn.classList.remove('opacity-50'); }}
+      }}
+    }}
+
+    async function dispatchPreviewSavedBucketAndSend() {{
+      if (!pendingDispatchAction || !pendingDispatchAction.filename) return;
+      const req = pendingDispatchAction;
+      const hmId = document.getElementById('dhm-hm-select')?.value || '';
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/gcode/inspect`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{ filename: req.filename, mode: 'leveled', heightmap_id: hmId }}))
+        }});
+        const d = await res.json();
+        if (!d.success) {{
+          return dispatchGenerateHeightmapAndPreview(true);
+        }}
+        if (d.leveled_meta && req.filename) bucketLeveledMap[req.filename] = d.leveled_meta;
+        const effHmId = (d.leveled_meta && d.leveled_meta.heightmap_id) || d.active_heightmap_id || hmId;
+        closeDispatchHeightmapModal();
+        openGCodeViewerWithContent(d.gcode, req.filename, {{
+          variant: d.mode || 'leveled',
+          bucketUrl: (d.leveled_meta && d.leveled_meta.bucket_url) || '',
+          stats: d.leveled_meta || null,
+          dispatchIntent: {{ ...req, gcodeMode: d.mode || 'leveled', heightmapId: effHmId }},
+        }});
+      }} catch (err) {{
+        return dispatchGenerateHeightmapAndPreview(true);
+      }}
+    }}
+
+    async function dispatchPreviewFlat() {{
+      if (!pendingDispatchAction) return;
+      const req = pendingDispatchAction;
+      const targetFile = req.actionType === 'batch_upload'
+        ? (req.extraOps && req.extraOps[0] ? req.extraOps[0].gcode_file : '')
+        : req.filename;
+      if (!targetFile) return;
+      closeDispatchHeightmapModal();
+      await openGCodeViewer(targetFile, {{
+        initialVariant: 'flat',
+        dispatchIntent: {{ ...req, gcodeMode: 'flat' }},
+      }});
+    }}
+
+    async function dispatchExecuteFlatNow() {{
+      if (!pendingDispatchAction) return;
+      const req = pendingDispatchAction;
+      closeDispatchHeightmapModal();
+      if (req.actionType === 'batch_upload' && Array.isArray(req.extraOps)) {{
+        return _executeBatchUpload(req.extraOps, 'flat', '');
+      }}
+      if (req.actionType === 'stream') {{
+        return _executeStreamStart(req.filename, req.buttonEl, '', '', false, 'flat', '');
+      }}
+      return _executeUploadOrCut(req.filename, req.buttonEl, req.actionType === 'cut', 'flat', '', '');
     }}
 
     // -------------------------------------------------------------------
@@ -7841,17 +8735,24 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     let gcodeViewerState = {{
       filename: '',
+      variant: 'flat',
+      gcodeText: '',
+      bucketUrl: '',
+      hmStats: null,
+      dispatchIntent: null,
       rawLines: [],
       segments: [],
       drills: [],
       bounds: {{ minX: 0, maxX: BED_TOTAL_W, minY: 0, maxY: BED_TOTAL_H, minZ: 0, maxZ: 5 }},
+      cutBounds: {{ minX: 0, maxX: BED_TOTAL_W, minY: 0, maxY: BED_TOTAL_H }},
       stats: {{ cutDist: 0, rapidDist: 0, drillCount: 0 }},
       viewMode: '2d', // '2d' or '3d'
-      view: {{ ox: 40, oy: 40, scale: 2.0 }},
-      cam3d: {{ yaw: -0.65, pitch: 0.72, zoom: 2.4, panX: 0, panY: 0, zExag: 4.0 }},
+      view: {{ ox: 40, oy: 40, scale: 2.0, baseScale: 2.0 }},
+      cam3d: {{ yaw: -0.65, pitch: 0.72, zoom: 2.4, baseZoom: 2.4, panX: 0, panY: 0, zExag: 4.0 }},
       showRapids: true,
       showDrills: true,
       showBed: true,
+      showCopperSheet: showCopperSheetPreview,
       progressIdx: 0,
       simT: 1.0, // fractional interpolation along active segment [0..1]
       speedPct: 100,
@@ -7863,7 +8764,71 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       lastMouse: {{ x: 0, y: 0 }}
     }};
 
-    async function openGCodeViewer(filename) {{
+    function _syncGCodeViewerMetaBar() {{
+      const v = gcodeViewerState.variant === 'leveled' ? 'leveled' : 'flat';
+      const btnFlat = document.getElementById('gv-var-flat');
+      const btnLev = document.getElementById('gv-var-leveled');
+      const hmBanner = document.getElementById('gv-hm-banner');
+      if (btnFlat && btnLev) {{
+        btnFlat.className = v === 'flat'
+          ? 'px-2.5 py-1 bg-blue-600 text-white font-semibold text-xs cursor-pointer'
+          : 'px-2.5 py-1 bg-slate-800 text-slate-300 hover:text-white font-semibold text-xs cursor-pointer';
+        btnLev.className = v === 'leveled'
+          ? 'px-2.5 py-1 bg-emerald-600 text-white font-semibold text-xs cursor-pointer'
+          : 'px-2.5 py-1 bg-slate-800 text-slate-300 hover:text-white font-semibold text-xs cursor-pointer';
+      }}
+      if (hmBanner) {{
+        const st = gcodeViewerState.hmStats;
+        if (v === 'leveled' && st) {{
+          const minDz = Number(st.z_offset_min_mm || 0).toFixed(4);
+          const maxDz = Number(st.z_offset_max_mm || 0).toFixed(4);
+          const bUrl = gcodeViewerState.bucketUrl || st.bucket_url || '';
+          hmBanner.innerHTML = `<span class="text-emerald-300 font-bold">HEIGHT-MAP LEVELED</span> &bull; Z Offset [<span class="font-mono">${{minDz}} .. ${{maxDz}} mm</span>]`
+            + (st.subdivided_segments !== undefined ? ` &bull; Subdivided: <span class="font-mono">${{st.subdivided_segments}} segs</span>` : '')
+            + (bUrl ? ` &bull; <a href="${{getApiBase()}}${{bUrl}}" target="_blank" class="underline text-cyan-300">Saved in Bucket</a>` : ' &bull; Saved in Bucket');
+          hmBanner.classList.remove('hidden');
+        }} else if (v === 'flat') {{
+          hmBanner.innerHTML = '<span class="text-blue-300 font-semibold">FLAT BED G-CODE (Unmodified Z)</span> &bull; Switch to Height-Map Leveled to preview mesh compensation or generate &amp; save to bucket.';
+          hmBanner.classList.remove('hidden');
+        }} else {{
+          hmBanner.classList.add('hidden');
+        }}
+      }}
+      const intent = gcodeViewerState.dispatchIntent;
+      const bStream = document.getElementById('gv-act-stream');
+      const bUpload = document.getElementById('gv-act-upload');
+      const bCut = document.getElementById('gv-act-cut');
+      const bDl = document.getElementById('gv-act-download');
+      const actModeTxt = v === 'leveled' ? 'Leveled' : 'Flat';
+      if (bStream) {{
+        const isPrimary = intent && intent.actionType === 'stream';
+        bStream.innerText = isPrimary ? `Confirm & Stream (${{actModeTxt}})` : `Stream (${{actModeTxt}})`;
+        bStream.className = isPrimary
+          ? 'px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs cursor-pointer ring-2 ring-sky-300/60 shadow-lg'
+          : 'px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600 text-sky-200 hover:text-white border border-sky-500/40 text-xs font-semibold cursor-pointer';
+      }}
+      if (bUpload) {{
+        const isPrimary = intent && (intent.actionType === 'upload' || intent.actionType === 'batch_upload');
+        bUpload.innerText = isPrimary
+          ? (intent.actionType === 'batch_upload' ? `Confirm Batch Upload (${{intent.batchCount || ''}} Leveled)` : `Confirm & Send SD (${{actModeTxt}})`)
+          : `Send to SD (${{actModeTxt}})`;
+        bUpload.className = isPrimary
+          ? 'px-3 py-1.5 rounded-lg bg-blue-500 hover:bg-blue-400 text-white font-bold text-xs cursor-pointer ring-2 ring-blue-300/60 shadow-lg'
+          : 'px-2.5 py-1.5 rounded-lg bg-blue-600/25 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 text-xs font-semibold cursor-pointer';
+      }}
+      if (bCut) {{
+        const isPrimary = intent && intent.actionType === 'cut';
+        bCut.innerText = isPrimary ? `Confirm & Cut (${{actModeTxt}})` : `Upload & Cut (${{actModeTxt}})`;
+        bCut.className = isPrimary
+          ? 'px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer ring-2 ring-emerald-300/60 shadow-lg'
+          : 'px-2.5 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600 text-emerald-200 hover:text-white border border-emerald-500/40 text-xs font-semibold cursor-pointer';
+      }}
+      if (bDl) {{
+        bDl.innerText = `Download (${{actModeTxt}})`;
+      }}
+    }}
+
+    function openGCodeViewerWithContent(gcodeText, filename, opts = {{}}) {{
       const modal = document.getElementById('gcode-viewer-modal');
       const titleEl = document.getElementById('gv-filename');
       const pathEl = document.getElementById('gv-filepath');
@@ -7871,6 +8836,118 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (!modal) return;
 
       gcodeViewerState.filename = filename;
+      gcodeViewerState.variant = opts.variant || 'flat';
+      gcodeViewerState.gcodeText = gcodeText || '';
+      gcodeViewerState.bucketUrl = opts.bucketUrl || '';
+      gcodeViewerState.hmStats = opts.stats || null;
+      gcodeViewerState.dispatchIntent = opts.dispatchIntent || null;
+
+      if (titleEl) titleEl.innerText = filename;
+      if (pathEl) pathEl.innerText = gcodeViewerState.bucketUrl || getFullGCodePath(filename);
+      if (fallbackBanner) fallbackBanner.classList.add('hidden');
+      stopGCodePlayback();
+      modal.classList.remove('hidden');
+      document.body.style.overflow = 'hidden';
+
+      loadGCodeIntoViewer(gcodeViewerState.gcodeText, filename);
+      syncCopperSheetToggleUI();
+      if (gcodeViewerState.variant === 'leveled') {{
+        setGCodeViewMode('3d');
+      }}
+      _syncGCodeViewerMetaBar();
+    }}
+
+    async function switchGCodeViewerVariant(targetVariant) {{
+      const fname = gcodeViewerState.filename;
+      if (!fname) return;
+      if (targetVariant === 'leveled') {{
+        const hmId = (gcodeViewerState.dispatchIntent && gcodeViewerState.dispatchIntent.heightmapId)
+          || (currentHeightmap && currentHeightmap.heightmap_id)
+          || ((savedHeightmapsList && savedHeightmapsList.length) ? savedHeightmapsList[0].heightmap_id : '')
+          || document.getElementById('hm-bucket-select')?.value
+          || '';
+        try {{
+          const res = await fetch(`${{getApiBase()}}/api/gcode/apply_heightmap`, {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify(getSelectedMachinePayload({{ filename: fname, heightmap_id: hmId, save_to_bucket: true }}))
+          }});
+          const d = await res.json();
+          if (!d.success) {{
+            alert(d.error || 'No scanned height-map available yet. Scan Bed first.');
+            return;
+          }}
+          if (d.leveled_meta) bucketLeveledMap[fname] = d.leveled_meta;
+          openGCodeViewerWithContent(d.gcode, fname, {{
+            variant: 'leveled',
+            bucketUrl: d.leveled_bucket_url || '',
+            stats: d.stats || null,
+            dispatchIntent: gcodeViewerState.dispatchIntent ? {{ ...gcodeViewerState.dispatchIntent, gcodeMode: 'leveled', heightmapId: hmId }} : null,
+          }});
+          renderFluidNCDispatcher();
+        }} catch (e) {{
+          alert('Could not generate leveled preview: ' + e);
+        }}
+        return;
+      }}
+      try {{
+        const flatText = await fetchGCodeText(fname);
+        openGCodeViewerWithContent(flatText, fname, {{
+          variant: 'flat',
+          bucketUrl: '',
+          stats: null,
+          dispatchIntent: gcodeViewerState.dispatchIntent ? {{ ...gcodeViewerState.dispatchIntent, gcodeMode: 'flat' }} : null,
+        }});
+      }} catch (e) {{
+        alert('Could not load flat G-code: ' + e);
+      }}
+    }}
+
+    function downloadCurrentViewerGCode() {{
+      const txt = gcodeViewerState.gcodeText || (gcodeViewerState.rawLines || []).join('\\n');
+      if (!txt) return;
+      const prefix = gcodeViewerState.variant === 'leveled' ? 'HM_' : '';
+      const blob = new Blob([txt], {{ type: 'text/plain;charset=utf-8' }});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = prefix + (gcodeViewerState.filename || 'toolpath.gcode');
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }}
+
+    async function confirmViewerDispatch(actionType, btnEl) {{
+      const fname = gcodeViewerState.filename;
+      if (!fname) return;
+      const mode = gcodeViewerState.variant === 'leveled' ? 'leveled' : 'flat';
+      const intent = gcodeViewerState.dispatchIntent;
+      const hmId = (intent && intent.heightmapId) || (gcodeViewerState.hmStats && gcodeViewerState.hmStats.heightmap_id) || '';
+      const isMacro = isMacroFilename(fname);
+      const textToSend = isMacro ? (gcodeViewerState.gcodeText || '') : '';
+      closeGCodeViewer();
+      if (intent && intent.actionType === 'batch_upload' && Array.isArray(intent.extraOps) && actionType === 'upload') {{
+        return _executeBatchUpload(intent.extraOps, mode, hmId);
+      }}
+      if (actionType === 'stream') {{
+        return _executeStreamStart(fname, (intent && intent.buttonEl) || btnEl, textToSend, '', isMacro, mode, hmId);
+      }}
+      return _executeUploadOrCut(fname, (intent && intent.buttonEl) || btnEl, actionType === 'cut', mode, textToSend, hmId);
+    }}
+
+    async function openGCodeViewer(filename, opts = {{}}) {{
+      const modal = document.getElementById('gcode-viewer-modal');
+      const titleEl = document.getElementById('gv-filename');
+      const pathEl = document.getElementById('gv-filepath');
+      const fallbackBanner = document.getElementById('gv-file-fallback');
+      if (!modal) return;
+
+      const wantedVariant = opts.initialVariant || 'flat';
+      gcodeViewerState.filename = filename;
+      gcodeViewerState.variant = wantedVariant;
+      gcodeViewerState.bucketUrl = '';
+      gcodeViewerState.hmStats = null;
+      gcodeViewerState.dispatchIntent = opts.dispatchIntent || null;
+
       if (titleEl) titleEl.innerText = filename;
       if (pathEl) pathEl.innerText = getFullGCodePath(filename);
       stopGCodePlayback();
@@ -7878,12 +8955,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       document.body.style.overflow = 'hidden';
 
       try {{
-        const text = await fetchGCodeText(filename);
+        let text = '';
+        if (wantedVariant === 'leveled') {{
+          await switchGCodeViewerVariant('leveled');
+          return;
+        }}
+        text = await fetchGCodeText(filename);
+        gcodeViewerState.gcodeText = text;
         if (fallbackBanner) fallbackBanner.classList.add('hidden');
         loadGCodeIntoViewer(text, filename);
+        _syncGCodeViewerMetaBar();
       }} catch (err) {{
         if (fallbackBanner) fallbackBanner.classList.remove('hidden');
         loadGCodeIntoViewer('; Could not auto-fetch via file:// CORS.\\n; Click "Load Local File" above or run: python3 gcode_paralel_manufacture.py --serve\\n', filename);
+        _syncGCodeViewerMetaBar();
       }}
     }}
 
@@ -7909,6 +8994,159 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       reader.readAsText(file);
     }}
 
+    let dispatchTimeEstimates = {{ summary: null, perFile: {{}} }};
+
+    function formatDurationHms(seconds) {{
+      const s = Math.max(0, Math.round(Number(seconds) || 0));
+      if (s < 60) return `${{s}}s`;
+      const m = Math.floor(s / 60);
+      const sec = s % 60;
+      if (m < 60) return sec ? `${{m}}m ${{String(sec).padStart(2, '0')}}s` : `${{m}}m`;
+      const h = Math.floor(m / 60);
+      const remM = m % 60;
+      return remM ? `${{h}}h ${{String(remM).padStart(2, '0')}}m` : `${{h}}h`;
+    }}
+
+    function getActiveMachineKinematics() {{
+      const k = (activeMachineProfile && activeMachineProfile.kinematics) || {{}};
+      return {{
+        max_rate_x_mm_min: Math.max(30, Number(k.max_rate_x_mm_min || 2000)),
+        max_rate_y_mm_min: Math.max(30, Number(k.max_rate_y_mm_min || 2000)),
+        max_rate_z_mm_min: Math.max(15, Number(k.max_rate_z_mm_min || 600)),
+        accel_x_mm_s2: Math.max(5, Number(k.accel_x_mm_s2 || 150)),
+        accel_y_mm_s2: Math.max(5, Number(k.accel_y_mm_s2 || 150)),
+        accel_z_mm_s2: Math.max(2, Number(k.accel_z_mm_s2 || 50)),
+        junction_deviation_mm: Math.max(0.0005, Number(k.junction_deviation_mm || 0.01)),
+        m0_confirm_sec: Math.max(0, Number(k.m0_confirm_sec ?? 15)),
+        time_calibration_factor: Math.max(0.5, Number(k.time_calibration_factor || 1.0)),
+      }};
+    }}
+
+    function estimateSegmentsTimeForMachine(segments, dwellSec = 0, m0Count = 0, kinOverride = null) {{
+      const kin = kinOverride || getActiveMachineKinematics();
+      const segs = segments || [];
+      const n = segs.length;
+      if (!n) {{
+        const tot = (Number(dwellSec) || 0) + (Number(m0Count) || 0) * kin.m0_confirm_sec;
+        return {{ totalSec: tot, motionSec: Number(dwellSec) || 0, cutSec: 0, rapidSec: 0, setupSec: (Number(m0Count) || 0) * kin.m0_confirm_sec, formatted: formatDurationHms(tot) }};
+      }}
+      const rxS = kin.max_rate_x_mm_min / 60.0;
+      const ryS = kin.max_rate_y_mm_min / 60.0;
+      const rzS = kin.max_rate_z_mm_min / 60.0;
+      const ax = kin.accel_x_mm_s2;
+      const ay = kin.accel_y_mm_s2;
+      const az = kin.accel_z_mm_s2;
+      const jd = kin.junction_deviation_mm;
+
+      const lens = new Float64Array(n);
+      const vmaxArr = new Float64Array(n);
+      const accArr = new Float64Array(n);
+      const uxArr = new Float64Array(n);
+      const uyArr = new Float64Array(n);
+      const uzArr = new Float64Array(n);
+      const juncV = new Float64Array(n + 1);
+
+      for (let i = 0; i < n; i++) {{
+        const s = segs[i];
+        const dx = s.x2 - s.x1;
+        const dy = s.y2 - s.y1;
+        const dz = s.z2 - s.z1;
+        const L = Math.max(1e-6, Math.hypot(dx, dy, dz));
+        const invL = 1.0 / L;
+        const vx = dx * invL, vy = dy * invL, vz = dz * invL;
+        uxArr[i] = vx; uyArr[i] = vy; uzArr[i] = vz;
+        lens[i] = L;
+
+        let vCap = 1e9, aEff = 1e9;
+        const avx = Math.abs(vx), avy = Math.abs(vy), avz = Math.abs(vz);
+        if (avx > 1e-7) {{ vCap = Math.min(vCap, rxS / avx); aEff = Math.min(aEff, ax / avx); }}
+        if (avy > 1e-7) {{ vCap = Math.min(vCap, ryS / avy); aEff = Math.min(aEff, ay / avy); }}
+        if (avz > 1e-7) {{ vCap = Math.min(vCap, rzS / avz); aEff = Math.min(aEff, az / avz); }}
+        const isRapid = (s.motion === 0);
+        const feedS = Math.max(0.1, (Number(s.feed) || 300) / 60.0);
+        vmaxArr[i] = Math.max(0.05, isRapid ? vCap : Math.min(feedS, vCap));
+        accArr[i] = Math.max(0.5, aEff);
+      }}
+
+      for (let i = 1; i < n; i++) {{
+        if ((segs[i - 1].motion === 0) !== (segs[i].motion === 0)) continue;
+        let dot = uxArr[i - 1] * uxArr[i] + uyArr[i - 1] * uyArr[i] + uzArr[i - 1] * uzArr[i];
+        if (dot > 1) dot = 1; else if (dot < -1) dot = -1;
+        const sinHalf = Math.sqrt(Math.max(0, (1 + dot) * 0.5));
+        const pv = Math.min(vmaxArr[i - 1], vmaxArr[i]);
+        if (sinHalf >= 0.999) juncV[i] = pv;
+        else if (sinHalf <= 1e-4) juncV[i] = 0;
+        else {{
+          const ac = Math.min(accArr[i - 1], accArr[i]);
+          juncV[i] = Math.min(pv, Math.sqrt(Math.max(0, ac * jd * sinHalf / (1 - sinHalf))));
+        }}
+      }}
+      for (let i = n - 1; i >= 0; i--) {{
+        const mr = Math.sqrt(juncV[i + 1] * juncV[i + 1] + 2 * accArr[i] * lens[i]);
+        if (juncV[i] > mr) juncV[i] = mr;
+      }}
+      for (let i = 0; i < n; i++) {{
+        const mr = Math.sqrt(juncV[i] * juncV[i] + 2 * accArr[i] * lens[i]);
+        if (juncV[i + 1] > mr) juncV[i + 1] = mr;
+      }}
+
+      let cutSec = 0, rapidSec = 0;
+      for (let i = 0; i < n; i++) {{
+        const L = lens[i], vm = vmaxArr[i], a = accArr[i], vi = Math.min(juncV[i], vm), vo = Math.min(juncV[i + 1], vm);
+        const reachD = ((vm * vm - vi * vi) + (vm * vm - vo * vo)) / (2 * a);
+        let dt = 0;
+        if (L >= reachD) {{
+          dt = (vm - vi) / a + (vm - vo) / a + (L - reachD) / vm;
+        }} else {{
+          const vp = Math.sqrt(Math.max(vi * vi, vo * vo, a * L + 0.5 * (vi * vi + vo * vo)));
+          dt = (vp - vi) / a + (vp - vo) / a;
+        }}
+        if (segs[i].motion === 0) rapidSec += dt;
+        else cutSec += dt;
+      }}
+
+      const cal = kin.time_calibration_factor || 1.0;
+      const motionSec = (cutSec + rapidSec + (Number(dwellSec) || 0)) * cal;
+      const setupSec = (Number(m0Count) || 0) * kin.m0_confirm_sec;
+      const totalSec = motionSec + setupSec;
+      return {{
+        totalSec,
+        motionSec,
+        cutSec: cutSec * cal,
+        rapidSec: rapidSec * cal,
+        setupSec,
+        formatted: formatDurationHms(totalSec),
+      }};
+    }}
+
+    async function refreshDispatchMachineTimeEstimates() {{
+      const jobId = window.CAM_JOB_ID || '';
+      const sumEl = document.getElementById('dispatch-machine-time-summary');
+      if (jobId && window.location.protocol.startsWith('http')) {{
+        try {{
+          const qs = new URLSearchParams({{ job_id: jobId }});
+          if (selectedMachineId) qs.set('machine_id', selectedMachineId);
+          const res = await fetch(`${{getApiBase()}}/api/jobs/estimate_time?${{qs.toString()}}`, {{ cache: 'no-store' }});
+          if (res.ok) {{
+            const data = await res.json();
+            if (data.success && data.estimate) {{
+              dispatchTimeEstimates = {{
+                summary: data.estimate,
+                perFile: data.estimate.per_file || {{}},
+              }};
+              if (sumEl) {{
+                sumEl.innerText = `Est. Total: ${{data.estimate.formatted}}`;
+                sumEl.setAttribute('data-tip', `${{data.estimate.machine_name}} · Motion ${{data.estimate.motion_formatted}} + Setup/M0 ${{data.estimate.setup_formatted}} (${{data.estimate.kinematics_summary}})`);
+              }}
+              renderFluidNCDispatcher();
+              return;
+            }}
+          }}
+        }} catch (_) {{}}
+      }}
+      if (sumEl) sumEl.innerText = 'Est. Total: Open G-code or use Web Studio';
+    }}
+
     function parseGCodeToolpath(text) {{
       const lines = text.split(/\\r?\\n/);
       const segments = [];
@@ -7918,7 +9156,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       let feed = 300;
       let absMode = true;
       let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-      let cutDist = 0, rapidDist = 0;
+      let cMinX = Infinity, cMaxX = -Infinity, cMinY = Infinity, cMaxY = -Infinity;
+      let cutDist = 0, rapidDist = 0, dwellSec = 0, m0Count = 0;
 
       for (let i = 0; i < lines.length; i++) {{
         let raw = lines[i].trim().split(';')[0];
@@ -7926,13 +9165,27 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const stripped = raw.trim().toUpperCase();
         if (!stripped) continue;
 
+        if (/\\bM0*[01]\\b/.test(stripped)) m0Count++;
         if (/\\bG90\\b/.test(stripped)) absMode = true;
         if (/\\bG91\\b/.test(stripped)) absMode = false;
-        const gMatch = stripped.match(/\\bG0*([0-3])\\b/);
+        const gMatch = stripped.match(/\\bG0*([0-4])\\b/);
         if (gMatch) motion = parseInt(gMatch[1], 10);
 
         const fm = stripped.match(/F(\\d+(?:\\.\\d+)?)/);
         if (fm) feed = Math.max(10, parseFloat(fm[1]));
+
+        if (gMatch && parseInt(gMatch[1], 10) === 4) {{
+          const pm = stripped.match(/P(\\d+(?:\\.\\d+)?)/);
+          const sm = stripped.match(/S(\\d+(?:\\.\\d+)?)/);
+          if (pm) {{
+            const pv = Math.max(0, parseFloat(pm[1]));
+            dwellSec += (pv > 200 ? pv / 1000 : pv);
+          }} else if (sm) {{
+            dwellSec += Math.max(0, parseFloat(sm[1]));
+          }}
+          motion = 0;
+          continue;
+        }}
 
         const xm = stripped.match(/X(-?\\d+(?:\\.\\d+)?)/);
         const ym = stripped.match(/Y(-?\\d+(?:\\.\\d+)?)/);
@@ -7956,10 +9209,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             drills.push({{ x: nx, y: ny, z: nz, zTop: z, lineIdx: i }});
           }}
 
+          const segRapid = isRapid || (!movedXY && nz > z);
           segments.push({{
             x1: x, y1: y, z1: z,
             x2: nx, y2: ny, z2: nz,
-            rapid: isRapid || (!movedXY && nz > z),
+            rapid: segRapid,
             motion: motion,
             feed: isRapid ? 1500 : feed,
             len: Math.max(0.05, dist3d),
@@ -7972,30 +9226,112 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           maxY = Math.max(maxY, y, ny);
           minZ = Math.min(minZ, z, nz);
           maxZ = Math.max(maxZ, z, nz);
+          if (!segRapid && (nz <= 0.05 || z <= 0.05) && movedXY) {{
+            cMinX = Math.min(cMinX, x, nx);
+            cMaxX = Math.max(cMaxX, x, nx);
+            cMinY = Math.min(cMinY, y, ny);
+            cMaxY = Math.max(cMaxY, y, ny);
+          }}
           x = nx; y = ny; z = nz;
         }}
       }}
 
       if (!isFinite(minX)) {{ minX = 0; maxX = BED_TOTAL_W; minY = 0; maxY = BED_TOTAL_H; }}
       if (!isFinite(minZ)) {{ minZ = 0; maxZ = 5; }}
+      if (!isFinite(cMinX)) {{
+        if (drills.length) {{
+          for (const d of drills) {{
+            cMinX = Math.min(cMinX, d.x); cMaxX = Math.max(cMaxX, d.x);
+            cMinY = Math.min(cMinY, d.y); cMaxY = Math.max(cMaxY, d.y);
+          }}
+        }} else {{
+          cMinX = minX; cMaxX = maxX; cMinY = minY; cMaxY = maxY;
+        }}
+      }}
       return {{
         lines,
         segments,
         drills,
         bounds: {{ minX, maxX, minY, maxY, minZ, maxZ }},
-        stats: {{ cutDist, rapidDist, drillCount: drills.length }}
+        cutBounds: {{ minX: cMinX, maxX: cMaxX, minY: cMinY, maxY: cMaxY }},
+        stats: {{ cutDist, rapidDist, drillCount: drills.length, dwellSec, m0Count }}
       }};
+    }}
+
+    function formatGCodeSourceLine(rawLine, cutAccentHex) {{
+      const s = String(rawLine || '');
+      const esc = s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+      const trimmed = s.trim();
+      if (!trimmed) return `<span class="text-slate-600">&nbsp;</span>`;
+      if (trimmed.startsWith(';') || (trimmed.startsWith('(') && trimmed.endsWith(')'))) {{
+        return `<span class="text-slate-500 italic">${{esc}}</span>`;
+      }}
+      const up = trimmed.toUpperCase();
+      if (/\\bM0*[035]\\b/.test(up)) return `<span class="text-fuchsia-300 font-semibold">${{esc}}</span>`;
+      if (/\\bG0*0\\b/.test(up)) return `<span class="text-sky-400">${{esc}}</span>`;
+      if (/Z-\\d/.test(up)) return `<span class="text-amber-300">${{esc}}</span>`;
+      if (/\\bG0*[123]\\b/.test(up) || /[XY]-?\\d/.test(up)) {{
+        return `<span style="color:${{cutAccentHex || '#34d399'}}">${{esc}}</span>`;
+      }}
+      return `<span class="text-slate-200">${{esc}}</span>`;
+    }}
+
+    function renderGCodeSourceRows(maxRows = 600) {{
+      const codeBox = document.getElementById('gv-source-code');
+      if (!codeBox) return;
+      const lines = gcodeViewerState.rawLines || [];
+      const theme = getOperationVisualMeta(gcodeViewerState.filename);
+      const shown = lines.slice(0, maxRows);
+      const previewLines = shown.map((l, idx) =>
+        `<div id="gv-line-${{idx}}" class="flex gap-2 px-2 py-0.5 hover:bg-slate-800/70"><span class="text-slate-600 select-none w-10 text-right shrink-0">${{idx + 1}}</span><span class="whitespace-pre">${{formatGCodeSourceLine(l, theme.stroke)}}</span></div>`
+      ).join('');
+      const remaining = lines.length - shown.length;
+      const extra = remaining > 0
+        ? `<div class="p-2 flex items-center justify-between gap-2 text-amber-400 italic"><span>... showing ${{shown.length}} of ${{lines.length}} lines</span><button type="button" onclick="renderGCodeSourceRows(${{Math.min(lines.length, maxRows + 2000)}})" class="not-italic px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[10px] cursor-pointer">+ Load 2,000 more</button></div>`
+        : '';
+      codeBox.innerHTML = previewLines + extra;
+    }}
+
+    function renderGCodeViewerStatsBar() {{
+      const statsEl = document.getElementById('gv-stats');
+      if (!statsEl) return;
+      const st = gcodeViewerState.stats || {{ cutDist: 0, rapidDist: 0, drillCount: 0, dwellSec: 0, m0Count: 0 }};
+      const b = gcodeViewerState.cutBounds || gcodeViewerState.bounds;
+      const linesCount = (gcodeViewerState.rawLines || []).length;
+      const theme = getOperationVisualMeta(gcodeViewerState.filename);
+      const kin = getActiveMachineKinematics();
+      const srvOpEst = dispatchTimeEstimates?.perFile?.[gcodeViewerState.filename];
+      const est = (gcodeViewerState.variant === 'flat' && srvOpEst && srvOpEst.formatted)
+        ? {{ formatted: srvOpEst.formatted, motionSec: srvOpEst.motion_sec, cutSec: srvOpEst.cut_sec, rapidSec: srvOpEst.rapid_sec, setupSec: srvOpEst.setup_pause_sec }}
+        : estimateSegmentsTimeForMachine(gcodeViewerState.segments, st.dwellSec || 0, st.m0Count || 0, kin);
+      const mName = (activeMachineProfile && activeMachineProfile.name) || 'CNC';
+      const estTip = `${{mName}}: X/Y ${{Math.round(kin.max_rate_x_mm_min)}}×${{Math.round(kin.max_rate_y_mm_min)}} Z${{Math.round(kin.max_rate_z_mm_min)}} mm/min, Accel ${{Math.round(kin.accel_x_mm_s2)}} mm/s² | Motion ${{formatDurationHms(est.motionSec)}} (Cut ${{formatDurationHms(est.cutSec)}}, Rapid ${{formatDurationHms(est.rapidSec)}}) + Setup/M0 ${{formatDurationHms(est.setupSec)}}`;
+      statsEl.innerHTML =
+        `<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-200">Lines: <b>${{linesCount}}</b></span>` +
+        `<span class="px-2 py-0.5 rounded border font-semibold ${{theme.badgeCls}}">Cut: <b>${{(st.cutDist || 0).toFixed(1)}} mm</b></span>` +
+        `<span class="px-2 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-500/30">Rapid: <b>${{(st.rapidDist || 0).toFixed(1)}} mm</b></span>` +
+        `<span class="px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-500/30">Plunges: <b>${{st.drillCount || 0}}</b></span>` +
+        `<span class="px-2 py-0.5 rounded bg-emerald-950/70 text-emerald-300 border border-emerald-500/40 font-semibold" data-tip="${{estTip}}">Est (${{mName}}): <b>${{est.formatted}}</b></span>` +
+        `<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">Path X:[${{b.minX.toFixed(1)}}..${{b.maxX.toFixed(1)}}] Y:[${{b.minY.toFixed(1)}}..${{b.maxY.toFixed(1)}}] Z:[${{gcodeViewerState.bounds.minZ.toFixed(2)}}..${{gcodeViewerState.bounds.maxZ.toFixed(2)}}]</span>`;
     }}
 
     function loadGCodeIntoViewer(text, filename) {{
       const parsed = parseGCodeToolpath(text);
+      const theme = getOperationVisualMeta(filename);
       gcodeViewerState.rawLines = parsed.lines;
       gcodeViewerState.segments = parsed.segments;
       gcodeViewerState.drills = parsed.drills;
       gcodeViewerState.bounds = parsed.bounds;
+      gcodeViewerState.cutBounds = parsed.cutBounds;
       gcodeViewerState.stats = parsed.stats;
       gcodeViewerState.progressIdx = parsed.segments.length;
       gcodeViewerState.simT = 1.0;
+
+      const opBadge = document.getElementById('gv-op-badge');
+      if (opBadge) {{
+        opBadge.innerText = theme.label;
+        opBadge.className = `px-2 py-0.5 text-[10px] font-mono font-semibold rounded border shrink-0 ${{theme.badgeCls}}`;
+      }}
 
       const slider = document.getElementById('gv-progress-slider');
       if (slider) {{
@@ -8003,29 +9339,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         slider.value = parsed.segments.length;
       }}
 
-      const statsEl = document.getElementById('gv-stats');
-      if (statsEl) {{
-        const b = parsed.bounds;
-        statsEl.innerHTML =
-          `<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-200">Lines: <b>${{parsed.lines.length}}</b></span>` +
-          `<span class="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-300 border border-emerald-500/30">Cut: <b>${{parsed.stats.cutDist.toFixed(1)}} mm</b></span>` +
-          `<span class="px-2 py-0.5 rounded bg-sky-950/60 text-sky-300 border border-sky-500/30">Rapid: <b>${{parsed.stats.rapidDist.toFixed(1)}} mm</b></span>` +
-          `<span class="px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 border border-amber-500/30">Plunges: <b>${{parsed.stats.drillCount}}</b></span>` +
-          `<span class="px-2 py-0.5 rounded bg-indigo-950/60 text-indigo-300 border border-indigo-500/30">Mill Bed: <b>260&times;170</b> / Total: <b>275&times;170</b></span>` +
-          `<span class="px-2 py-0.5 rounded bg-slate-800 text-slate-300">X:[${{b.minX.toFixed(1)}}..${{b.maxX.toFixed(1)}}] Y:[${{b.minY.toFixed(1)}}..${{b.maxY.toFixed(1)}}] Z:[${{b.minZ.toFixed(2)}}..${{b.maxZ.toFixed(2)}}]</span>`;
-      }}
+      renderGCodeViewerStatsBar();
 
-      const codeBox = document.getElementById('gv-source-code');
-      if (codeBox) {{
-        const previewLines = parsed.lines.slice(0, 600).map((l, idx) =>
-          `<div id="gv-line-${{idx}}" class="flex gap-2 px-2 py-0.5 hover:bg-slate-800/70"><span class="text-slate-600 select-none w-10 text-right">${{idx + 1}}</span><span class="text-slate-200 whitespace-pre">${{l.replace(/</g, '&lt;')}}</span></div>`
-        ).join('');
-        const extra = parsed.lines.length > 600 ? `<div class="p-2 text-amber-400 italic">... showing first 600 of ${{parsed.lines.length}} lines</div>` : '';
-        codeBox.innerHTML = previewLines + extra;
-      }}
-
+      renderGCodeSourceRows(600);
       setGCodeSpeedPct(gcodeViewerState.speedPct);
-      fitGCodeView();
+      fitGCodeView('bed');
       updateSimTelemetry();
     }}
 
@@ -8067,7 +9385,41 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }});
     }}
 
-    function fitGCodeView() {{
+    function updateGCodeZoomBadge() {{
+      const lbl = document.getElementById('gv-zoom-lbl');
+      if (!lbl) return;
+      if (gcodeViewerState.viewMode === '3d') {{
+        const mult = gcodeViewerState.cam3d.zoom / Math.max(0.1, gcodeViewerState.cam3d.baseZoom || 2.4);
+        lbl.textContent = `${{mult >= 10 ? mult.toFixed(0) : mult.toFixed(1)}}x`;
+      }} else {{
+        const mult = gcodeViewerState.view.scale / Math.max(0.1, gcodeViewerState.view.baseScale || 2.0);
+        lbl.textContent = `${{mult >= 10 ? mult.toFixed(0) : mult.toFixed(1)}}x`;
+      }}
+    }}
+
+    function zoomGCodeView(factor, cx = null, cy = null) {{
+      const canvas = document.getElementById('gv-canvas');
+      if (!canvas) return;
+      if (gcodeViewerState.viewMode === '3d') {{
+        gcodeViewerState.cam3d.zoom = Math.max(0.3, Math.min(40, gcodeViewerState.cam3d.zoom * factor));
+        renderGCodeCanvas();
+        return;
+      }}
+      const W = canvas.width || canvas.clientWidth || 720;
+      const H = canvas.height || canvas.clientHeight || 460;
+      const anchorX = (cx != null) ? cx : (W / 2);
+      const anchorY = (cy != null) ? cy : (H / 2);
+      const oldScale = gcodeViewerState.view.scale;
+      const minScale = Math.max(0.2, (gcodeViewerState.view.baseScale || 2.0) * 0.4);
+      const maxScale = Math.max(80, (gcodeViewerState.view.baseScale || 2.0) * 80);
+      const newScale = Math.max(minScale, Math.min(maxScale, oldScale * factor));
+      gcodeViewerState.view.ox = anchorX - (anchorX - gcodeViewerState.view.ox) * (newScale / oldScale);
+      gcodeViewerState.view.oy = anchorY - (anchorY - gcodeViewerState.view.oy) * (newScale / oldScale);
+      gcodeViewerState.view.scale = newScale;
+      renderGCodeCanvas();
+    }}
+
+    function fitGCodeView(mode = 'bed') {{
       const canvas = document.getElementById('gv-canvas');
       if (!canvas) return;
       const rect = canvas.getBoundingClientRect();
@@ -8075,21 +9427,34 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       canvas.height = Math.max(320, rect.height || 460);
 
       const b = gcodeViewerState.bounds;
-      const minX = Math.min(0, b.minX);
-      const maxX = Math.max(BED_TOTAL_W, b.maxX);
-      const minY = Math.min(0, b.minY);
-      const maxY = Math.max(BED_TOTAL_H, b.maxY);
+      const cb = gcodeViewerState.cutBounds || b;
+      const bedMinX = Math.min(0, b.minX), bedMaxX = Math.max(BED_TOTAL_W, b.maxX);
+      const bedMinY = Math.min(0, b.minY), bedMaxY = Math.max(BED_TOTAL_H, b.maxY);
+
+      let minX = bedMinX, maxX = bedMaxX, minY = bedMinY, maxY = bedMaxY;
+      if (mode === 'path' && cb && isFinite(cb.minX) && isFinite(cb.maxX)) {{
+        const padX = Math.max(4, (cb.maxX - cb.minX) * 0.08);
+        const padY = Math.max(4, (cb.maxY - cb.minY) * 0.08);
+        minX = cb.minX - padX; maxX = cb.maxX + padX;
+        minY = cb.minY - padY; maxY = cb.maxY + padY;
+      }}
 
       if (gcodeViewerState.viewMode === '2d') {{
-        const w = Math.max(10, maxX - minX);
-        const h = Math.max(10, maxY - minY);
         const pad = 34;
+        const bedSpanW = Math.max(10, bedMaxX - bedMinX);
+        const bedSpanH = Math.max(10, bedMaxY - bedMinY);
+        const baseScale = Math.min((canvas.width - 2 * pad) / bedSpanW, (canvas.height - 2 * pad) / bedSpanH);
+        const w = Math.max(4, maxX - minX);
+        const h = Math.max(4, maxY - minY);
         const scale = Math.min((canvas.width - 2 * pad) / w, (canvas.height - 2 * pad) / h);
+        gcodeViewerState.view.baseScale = baseScale;
         gcodeViewerState.view.scale = scale;
         gcodeViewerState.view.ox = (canvas.width - w * scale) / 2 - minX * scale;
         gcodeViewerState.view.oy = (canvas.height + h * scale) / 2 + minY * scale;
       }} else {{
-        gcodeViewerState.cam3d.zoom = Math.min(canvas.width / 360, canvas.height / 260) * 1.15;
+        const baseZoom = Math.min(canvas.width / 360, canvas.height / 260) * 1.15;
+        gcodeViewerState.cam3d.baseZoom = baseZoom;
+        gcodeViewerState.cam3d.zoom = mode === 'path' ? baseZoom * 1.65 : baseZoom;
         gcodeViewerState.cam3d.panX = 0;
         gcodeViewerState.cam3d.panY = 0;
       }}
@@ -8161,13 +9526,16 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }} else {{
         renderGCodeCanvas2D(canvas);
       }}
+      updateGCodeZoomBadge();
       updateSimTelemetry();
     }}
 
     function renderGCodeCanvas2D(canvas) {{
       const ctx = canvas.getContext('2d');
-      const {{ ox, oy, scale }} = gcodeViewerState.view;
+      const {{ ox, oy, scale, baseScale }} = gcodeViewerState.view;
       const w = canvas.width, h = canvas.height;
+      const zoomMult = scale / Math.max(0.1, baseScale || 2.0);
+      const theme = getOperationVisualMeta(gcodeViewerState.filename);
 
       ctx.fillStyle = '#070a10';
       ctx.fillRect(0, 0, w, h);
@@ -8185,15 +9553,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.fillStyle = 'rgba(245, 158, 11, 0.10)';
         ctx.fillRect(toX(BED_MILL_W), toY(BED_TOTAL_H), (BED_TOTAL_W - BED_MILL_W) * scale, BED_TOTAL_H * scale);
 
-        // Bed Grid (10mm minor, 50mm major) strictly on 0..275 x 0..170
+        // Adaptive Bed Grid (10mm -> 5mm -> 2mm -> 1mm as user zooms in)
+        const gridStep = zoomMult >= 16 ? 1 : (zoomMult >= 7 ? 2 : (zoomMult >= 2.8 ? 5 : 10));
         ctx.lineWidth = 1;
-        for (let gx = 0; gx <= BED_TOTAL_W; gx += 10) {{
-          ctx.strokeStyle = (gx % 50 === 0) ? 'rgba(56,189,248,0.22)' : 'rgba(148,163,184,0.08)';
-          ctx.beginPath(); ctx.moveTo(toX(gx), toY(0)); ctx.lineTo(toX(gx), toY(BED_TOTAL_H)); ctx.stroke();
+        for (let gx = 0; gx <= BED_TOTAL_W; gx += gridStep) {{
+          const sx = toX(gx);
+          if (sx < -2 || sx > w + 2) continue;
+          ctx.strokeStyle = (gx % 50 === 0) ? 'rgba(56,189,248,0.24)' : (gx % 10 === 0 ? 'rgba(148,163,184,0.11)' : 'rgba(148,163,184,0.05)');
+          ctx.beginPath(); ctx.moveTo(sx, toY(0)); ctx.lineTo(sx, toY(BED_TOTAL_H)); ctx.stroke();
         }}
-        for (let gy = 0; gy <= BED_TOTAL_H; gy += 10) {{
-          ctx.strokeStyle = (gy % 50 === 0) ? 'rgba(56,189,248,0.22)' : 'rgba(148,163,184,0.08)';
-          ctx.beginPath(); ctx.moveTo(toX(0), toY(gy)); ctx.lineTo(toX(BED_TOTAL_W), toY(gy)); ctx.stroke();
+        for (let gy = 0; gy <= BED_TOTAL_H; gy += gridStep) {{
+          const sy = toY(gy);
+          if (sy < -2 || sy > h + 2) continue;
+          ctx.strokeStyle = (gy % 50 === 0) ? 'rgba(56,189,248,0.24)' : (gy % 10 === 0 ? 'rgba(148,163,184,0.11)' : 'rgba(148,163,184,0.05)');
+          ctx.beginPath(); ctx.moveTo(toX(0), sy); ctx.lineTo(toX(BED_TOTAL_W), sy); ctx.stroke();
         }}
 
         // Total Bed Border (0..275 x 0..170)
@@ -8225,6 +9598,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.fillText('Total: 275x170', toX(BED_MILL_W - 20), toY(BED_TOTAL_H) - 8);
       }}
 
+      if (gcodeViewerState.showCopperSheet) {{
+        drawCopperSheetCanvasOverlay(ctx, gcodeViewerState.filename || '', toX, toY, scale, {{ compact: false }});
+      }}
+
       // Origin (0,0) axes
       ctx.strokeStyle = 'rgba(239,68,68,0.85)';
       ctx.lineWidth = 2;
@@ -8235,9 +9612,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const segs = gcodeViewerState.segments;
       const limit = Math.min(segs.length, gcodeViewerState.progressIdx);
 
-      // Draw rapids
+      // Draw rapids (culled to visible viewport)
       if (gcodeViewerState.showRapids && limit > 0) {{
-        ctx.strokeStyle = 'rgba(56,189,248,0.40)';
+        ctx.strokeStyle = 'rgba(56,189,248,0.38)';
         ctx.lineWidth = 1;
         ctx.setLineDash([4, 4]);
         ctx.beginPath();
@@ -8245,36 +9622,53 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           const s = segs[i];
           if (!s.rapid) continue;
           const endT = (i === limit - 1) ? gcodeViewerState.simT : 1.0;
-          ctx.moveTo(toX(s.x1), toY(s.y1));
-          ctx.lineTo(toX(s.x1 + (s.x2 - s.x1) * endT), toY(s.y1 + (s.y2 - s.y1) * endT));
+          const x1 = toX(s.x1), y1 = toY(s.y1);
+          const x2 = toX(s.x1 + (s.x2 - s.x1) * endT), y2 = toY(s.y1 + (s.y2 - s.y1) * endT);
+          if ((x1 < -6 && x2 < -6) || (x1 > w + 6 && x2 > w + 6) || (y1 < -6 && y2 < -6) || (y1 > h + 6 && y2 > h + 6)) continue;
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
         }}
         ctx.stroke();
         ctx.setLineDash([]);
       }}
 
-      // Draw cuts
+      // Draw cuts using operation color theme & zoomed kerf scaling
       if (limit > 0) {{
-        ctx.strokeStyle = '#10b981';
-        ctx.lineWidth = Math.max(1.3, Math.min(3.5, scale * 0.25));
+        ctx.strokeStyle = theme.stroke || '#10b981';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        ctx.lineWidth = (zoomMult >= 5 && theme.toolDiaMm > 0)
+          ? Math.max(1.0, Math.min(6.0, scale * theme.toolDiaMm * 0.85))
+          : Math.max(1.2, Math.min(3.0, scale * 0.22));
         ctx.beginPath();
         for (let i = 0; i < limit; i++) {{
           const s = segs[i];
           if (s.rapid) continue;
           const endT = (i === limit - 1) ? gcodeViewerState.simT : 1.0;
-          ctx.moveTo(toX(s.x1), toY(s.y1));
-          ctx.lineTo(toX(s.x1 + (s.x2 - s.x1) * endT), toY(s.y1 + (s.y2 - s.y1) * endT));
+          const x1 = toX(s.x1), y1 = toY(s.y1);
+          const x2 = toX(s.x1 + (s.x2 - s.x1) * endT), y2 = toY(s.y1 + (s.y2 - s.y1) * endT);
+          if ((x1 < -6 && x2 < -6) || (x1 > w + 6 && x2 > w + 6) || (y1 < -6 && y2 < -6) || (y1 > h + 6 && y2 > h + 6)) continue;
+          ctx.moveTo(x1, y1);
+          ctx.lineTo(x2, y2);
         }}
         ctx.stroke();
       }}
 
       // Draw drill plunges
       if (gcodeViewerState.showDrills) {{
-        ctx.fillStyle = '#f59e0b';
+        ctx.fillStyle = (theme.key === 'drill' || theme.key === 'pin_drill' || theme.key === 'edge_drill')
+          ? theme.stroke
+          : '#f59e0b';
         const maxLine = limit > 0 ? segs[limit - 1].lineIdx : -1;
+        const rPt = (zoomMult >= 5 && theme.toolDiaMm > 0)
+          ? Math.max(2.0, Math.min(18.0, (theme.toolDiaMm / 2) * scale))
+          : Math.max(2.2, Math.min(5.0, scale * 0.4));
         for (const d of gcodeViewerState.drills) {{
           if (d.lineIdx > maxLine) continue;
+          const dx = toX(d.x), dy = toY(d.y);
+          if (dx < -rPt || dx > w + rPt || dy < -rPt || dy > h + rPt) continue;
           ctx.beginPath();
-          ctx.arc(toX(d.x), toY(d.y), Math.max(2.2, Math.min(5, scale * 0.4)), 0, Math.PI * 2);
+          ctx.arc(dx, dy, rPt, 0, Math.PI * 2);
           ctx.fill();
         }}
       }}
@@ -8348,6 +9742,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.closePath(); ctx.stroke();
       }}
 
+      if (gcodeViewerState.showCopperSheet) {{
+        drawCopperSheetCanvas3DOverlay(ctx, gcodeViewerState.filename || '', p);
+      }}
+
       // 3D Origin Axes (X=red, Y=green, Z=blue)
       const o = p(0, 0, 0), ax = p(25, 0, 0), ay = p(0, 25, 0), az = p(0, 0, 15);
       ctx.lineWidth = 2.2;
@@ -8376,9 +9774,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.setLineDash([]);
       }}
 
-      // Draw 3D cuts
+      // Draw 3D cuts in operation theme color
       if (limit > 0) {{
-        ctx.strokeStyle = '#10b981';
+        const theme3d = getOperationVisualMeta(gcodeViewerState.filename);
+        ctx.strokeStyle = theme3d.stroke || '#10b981';
         ctx.lineWidth = 1.8;
         ctx.beginPath();
         for (let i = 0; i < limit; i++) {{
@@ -8431,6 +9830,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     function toggleGCodeBed(el) {{
       gcodeViewerState.showBed = !!el.checked;
       renderGCodeCanvas();
+    }}
+
+    function toggleGCodeCopperSheet(el) {{
+      setShowCopperSheet(Boolean(el && el.checked));
     }}
 
     function scrubGCodeProgress(val) {{
@@ -8529,32 +9932,42 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const canvas = document.getElementById('gv-canvas');
       if (!canvas || canvas.dataset.bound) return;
       canvas.dataset.bound = '1';
+      canvas.style.touchAction = 'none';
 
       canvas.addEventListener('contextmenu', e => e.preventDefault());
 
       canvas.addEventListener('wheel', (e) => {{
         e.preventDefault();
-        const factor = e.deltaY < 0 ? 1.15 : 0.87;
-        if (gcodeViewerState.viewMode === '3d') {{
-          gcodeViewerState.cam3d.zoom = Math.max(0.3, Math.min(25, gcodeViewerState.cam3d.zoom * factor));
-          renderGCodeCanvas();
-          return;
-        }}
+        const factor = e.deltaY < 0 ? 1.2 : 0.83;
         const rect = canvas.getBoundingClientRect();
-        const mx = e.clientX - rect.left;
-        const my = e.clientY - rect.top;
-        const oldScale = gcodeViewerState.view.scale;
-        const newScale = Math.max(0.2, Math.min(50, oldScale * factor));
-        gcodeViewerState.view.ox = mx - (mx - gcodeViewerState.view.ox) * (newScale / oldScale);
-        gcodeViewerState.view.oy = my - (my - gcodeViewerState.view.oy) * (newScale / oldScale);
-        gcodeViewerState.view.scale = newScale;
-        renderGCodeCanvas();
+        zoomGCodeView(factor, e.clientX - rect.left, e.clientY - rect.top);
       }}, {{ passive: false }});
+
+      canvas.addEventListener('dblclick', (e) => {{
+        const rect = canvas.getBoundingClientRect();
+        zoomGCodeView(2.2, e.clientX - rect.left, e.clientY - rect.top);
+      }});
 
       canvas.addEventListener('mousedown', (e) => {{
         gcodeViewerState.dragging = true;
         gcodeViewerState.dragMode = (gcodeViewerState.viewMode === '3d' && e.button === 0 && !e.shiftKey) ? 'orbit' : 'pan';
         gcodeViewerState.lastMouse = {{ x: e.clientX, y: e.clientY }};
+      }});
+      canvas.addEventListener('mousemove', (e) => {{
+        const xyLbl = document.getElementById('gv-cursor-mm');
+        if (!xyLbl) return;
+        if (gcodeViewerState.viewMode === '2d' && gcodeViewerState.view.scale > 0) {{
+          const rect = canvas.getBoundingClientRect();
+          const mx = (e.clientX - rect.left - gcodeViewerState.view.ox) / gcodeViewerState.view.scale;
+          const my = (gcodeViewerState.view.oy - (e.clientY - rect.top)) / gcodeViewerState.view.scale;
+          xyLbl.textContent = `X:${{mx.toFixed(2)}} Y:${{my.toFixed(2)}} mm`;
+        }} else {{
+          xyLbl.textContent = 'Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom';
+        }}
+      }});
+      canvas.addEventListener('mouseleave', () => {{
+        const xyLbl = document.getElementById('gv-cursor-mm');
+        if (xyLbl) xyLbl.textContent = 'Wheel: Zoom · Drag: Pan · DblClick: 2.2x';
       }});
       window.addEventListener('mousemove', (e) => {{
         if (!gcodeViewerState.dragging) return;
@@ -8576,9 +9989,104 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       window.addEventListener('mouseup', () => {{ gcodeViewerState.dragging = false; }});
     }}
 
-    async function uploadAllSheetGCodeToFluidNC() {{
-      const targetOps = getFilteredDispatcherOps();
+    // Shared Zoom & Drag-Pan Controller for SVG Preview Stages (Gerber / Units / CNC Bed)
+    const svgStageStates = {{}};
+
+    function _applySvgStageTransform(key) {{
+      const st = svgStageStates[key];
+      if (!st || !st.img) return;
+      st.img.style.transformOrigin = 'center center';
+      st.img.style.transform = `translate(${{st.tx.toFixed(1)}}px, ${{st.ty.toFixed(1)}}px) scale(${{st.scale.toFixed(3)}})`;
+      if (st.badge) st.badge.textContent = `${{st.scale >= 10 ? st.scale.toFixed(0) : st.scale.toFixed(1)}}x`;
+      if (st.stage) st.stage.style.cursor = st.scale > 1.02 ? 'grab' : 'default';
+    }}
+
+    function svgStageZoom(key, factor) {{
+      const st = svgStageStates[key];
+      if (!st) return;
+      st.scale = Math.max(1.0, Math.min(18.0, st.scale * factor));
+      if (st.scale <= 1.01) {{ st.scale = 1.0; st.tx = 0; st.ty = 0; }}
+      _applySvgStageTransform(key);
+    }}
+
+    function resetSvgStageZoom(key) {{
+      const st = svgStageStates[key];
+      if (!st) return;
+      st.scale = 1.0; st.tx = 0; st.ty = 0;
+      _applySvgStageTransform(key);
+    }}
+
+    function initSvgPanZoomStages() {{
+      [
+        ['circuit', 'circuit-svg-stage', 'circuit-svg-img', 'circuit-zoom-lbl'],
+        ['unit', 'unit-svg-stage', 'unit-stage-img', 'unit-zoom-lbl'],
+        ['bed', 'bed-svg-stage', 'bed-op-img', 'bed-zoom-lbl'],
+      ].forEach(([key, stageId, imgId, badgeId]) => {{
+        const stage = document.getElementById(stageId);
+        const img = document.getElementById(imgId);
+        const badge = document.getElementById(badgeId);
+        if (!stage || !img || stage.dataset.zoomBound) return;
+        stage.dataset.zoomBound = '1';
+        svgStageStates[key] = {{ stage, img, badge, scale: 1.0, tx: 0, ty: 0, dragging: false, lx: 0, ly: 0 }};
+        const st = svgStageStates[key];
+
+        stage.addEventListener('wheel', (e) => {{
+          e.preventDefault();
+          const factor = e.deltaY < 0 ? 1.2 : 0.83;
+          const prev = st.scale;
+          const next = Math.max(1.0, Math.min(18.0, prev * factor));
+          if (next <= 1.01) {{
+            st.scale = 1.0; st.tx = 0; st.ty = 0;
+          }} else {{
+            const r = stage.getBoundingClientRect();
+            const cx = e.clientX - r.left - r.width / 2;
+            const cy = e.clientY - r.top - r.height / 2;
+            st.tx = cx - (cx - st.tx) * (next / prev);
+            st.ty = cy - (cy - st.ty) * (next / prev);
+            st.scale = next;
+          }}
+          _applySvgStageTransform(key);
+        }}, {{ passive: false }});
+
+        stage.addEventListener('dblclick', () => {{
+          if (st.scale > 1.05) resetSvgStageZoom(key);
+          else svgStageZoom(key, 2.5);
+        }});
+
+        stage.addEventListener('mousedown', (e) => {{
+          if (e.target.closest('button') || st.scale <= 1.02) return;
+          e.preventDefault();
+          st.dragging = true;
+          st.lx = e.clientX;
+          st.ly = e.clientY;
+          stage.style.cursor = 'grabbing';
+        }});
+
+        window.addEventListener('mousemove', (e) => {{
+          if (!st.dragging) return;
+          st.tx += e.clientX - st.lx;
+          st.ty += e.clientY - st.ly;
+          st.lx = e.clientX;
+          st.ly = e.clientY;
+          _applySvgStageTransform(key);
+        }});
+
+        window.addEventListener('mouseup', () => {{
+          if (!st.dragging) return;
+          st.dragging = false;
+          _applySvgStageTransform(key);
+        }});
+      }});
+    }}
+
+    function uploadAllSheetGCodeToFluidNC() {{
+      const targetOps = getFilteredDispatcherOps().filter(op => !op.step_code.startsWith('Step6'));
       if (!targetOps.length) return;
+      return openDispatchHeightmapModal('batch_upload', targetOps[0].gcode_file, document.getElementById('btn-batch-upload'), targetOps);
+    }}
+
+    async function _executeBatchUpload(targetOps, gcodeMode = 'flat', heightmapId = '') {{
+      if (!targetOps || !targetOps.length) return;
 
       const progressWrap = document.getElementById('fluidnc-batch-progress-wrap');
       const progressBar = document.getElementById('fluidnc-batch-progress-bar');
@@ -8586,26 +10094,24 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const statusText = document.getElementById('fluidnc-batch-status-text');
       const batchBtn = document.getElementById('btn-batch-upload');
 
-      progressWrap.classList.remove('hidden');
-      batchBtn.disabled = true;
-      batchBtn.classList.add('opacity-50');
+      if (progressWrap) progressWrap.classList.remove('hidden');
+      if (batchBtn) {{ batchBtn.disabled = true; batchBtn.classList.add('opacity-50'); }}
 
       let successCount = 0;
       for (let i = 0; i < targetOps.length; i++) {{
         const op = targetOps[i];
         const pct = Math.round(((i + 1) / targetOps.length) * 100);
-        progressBar.style.width = pct + '%';
-        progressPct.innerText = pct + '%';
-        statusText.innerHTML = `<span class="flex items-center gap-2"><svg class="animate-spin w-3.5 h-3.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg>Uploading file ${{i + 1}} of ${{targetOps.length}}: <strong class="font-mono text-white">${{op.gcode_file}}</strong></span>`;
+        if (progressBar) progressBar.style.width = pct + '%';
+        if (progressPct) progressPct.innerText = pct + '%';
+        if (statusText) statusText.innerHTML = `<span class="flex items-center gap-2"><svg class="animate-spin w-3.5 h-3.5 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="12" cy="12" r="10" stroke-opacity="0.25"/><path d="M12 2a10 10 0 0 1 10 10" stroke-linecap="round"/></svg>Uploading (${{gcodeMode}}) ${{i + 1}}/${{targetOps.length}}: <strong class="font-mono text-white">${{op.gcode_file}}</strong></span>`;
 
         const btn = document.getElementById(`btn-send-${{op.sheet_num}}-${{op.seq}}`);
-        const ok = await sendGCodeToFluidNC(op.gcode_file, btn);
+        const ok = await _executeUploadOrCut(op.gcode_file, btn, false, gcodeMode, '', heightmapId);
         if (ok) successCount++;
       }}
 
-      batchBtn.disabled = false;
-      batchBtn.classList.remove('opacity-50');
-      statusText.innerHTML = `<span class="text-emerald-400 font-bold flex items-center gap-1.5"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>Batch Upload Complete: Successfully sent ${{successCount}} of ${{targetOps.length}} files to FluidNC SD Card!</span>`;
+      if (batchBtn) {{ batchBtn.disabled = false; batchBtn.classList.remove('opacity-50'); }}
+      if (statusText) statusText.innerHTML = `<span class="text-emerald-400 font-bold flex items-center gap-1.5"><svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"/></svg>Batch Upload Complete (${{gcodeMode}}): ${{successCount}}/${{targetOps.length}} files sent to SD Card!</span>`;
       renderFluidNCDispatcher();
     }}
 
@@ -8637,8 +10143,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       document.querySelectorAll('.fnc-sheet-btn').forEach(btn => {{
         const active = (btn.id === `btn-sheet-${{sheetNum}}`);
         btn.className = active
-          ? 'fnc-sheet-btn active px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer bg-blue-600 text-white shadow-sm'
-          : 'fnc-sheet-btn px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer bg-slate-800/90 text-slate-300 hover:text-white border border-slate-700/70';
+          ? 'fnc-sheet-btn active h-7 px-2.5 inline-flex items-center rounded-lg font-semibold transition cursor-pointer bg-blue-600 text-white shadow-sm'
+          : 'fnc-sheet-btn h-7 px-2.5 inline-flex items-center rounded-lg font-semibold transition cursor-pointer bg-slate-800/90 text-slate-300 hover:text-white border border-slate-700/70';
       }});
 
       const batchLbl = document.getElementById('fluidnc-batch-sheet-lbl');
@@ -8655,10 +10161,12 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     function setFluidNCDispatcherCat(cat) {{
       fluidncDispatcherCat = cat;
       document.querySelectorAll('.fnc-cat-btn').forEach(btn => {{
-        const active = (btn.innerText.toLowerCase().includes(cat.toLowerCase()) || (cat === 'ALL' && btn.innerText === 'All'));
-        btn.className = active
-          ? 'fnc-cat-btn px-2 py-1 rounded bg-slate-800 text-blue-300 border border-blue-500/30'
-          : 'fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white';
+        const bCat = btn.dataset.cat || '';
+        const active = (bCat === cat);
+        btn.classList.toggle('ring-2', active);
+        btn.classList.toggle('ring-white/40', active);
+        btn.classList.toggle('opacity-65', !active);
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       }});
       renderFluidNCDispatcher();
     }}
@@ -8707,22 +10215,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const isStreamingThis = !!(liveStreamState && liveStreamState.active && liveStreamState.filename === op.gcode_file);
         const isJustFinishedThis = !isStreamingThis && !!(liveStreamState && liveStreamState.lastCompletedFile === op.gcode_file);
         const btnClass = isSent
-          ? 'p-1.5 rounded-lg bg-emerald-600 text-white shadow-sm transition cursor-pointer'
-          : 'p-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition cursor-pointer';
+          ? 'w-8 h-8 inline-flex items-center justify-center rounded-lg bg-emerald-600 text-white shadow-sm transition cursor-pointer shrink-0'
+          : 'w-8 h-8 inline-flex items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 text-white shadow-sm transition cursor-pointer shrink-0';
         const btnTip = isSent ? 'Uploaded to /sd/ (click to re-upload)' : 'Upload to FluidNC';
 
-        const isPinDrill = op.step_code === 'Step0P';
-        const isPinVerify = op.step_code === 'Step0V';
-        const isEdgeDrill = op.step_code === 'Step1E';
-        const specialBadge = isPinDrill
-          ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-teal-500/20 text-teal-300 border border-teal-500/40" data-tip="Initial 4-point single-face physical clamp hole drill">Pin Drill</span>'
-          : (isPinVerify
-            ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-fuchsia-500/20 text-fuchsia-300 border border-fuchsia-500/40" data-tip="4x M0 confirmations to verify & clamp Front + Flipped side">4-Pt Clamp</span>'
-            : (isEdgeDrill
-              ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-orange-500/20 text-orange-300 border border-orange-500/40" data-tip="Drills corner & slot cutting-edge points around each PCB">Edge Drills</span>'
-              : ''));
+        const theme = getOperationVisualMeta(op);
+        const specialBadge = `<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded border ${{theme.badgeCls}}" data-tip="${{theme.tip}}">${{theme.label}}</span>`;
 
-        const halfBadge = isPinVerify
+        const halfBadge = op.step_code === 'Step0V'
           ? '<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-violet-500/20 text-violet-300 border border-violet-500/35" data-tip="Works on BOTH Correct (Front) and Flipped (Bottom) sides">Correct + Flipped</span>'
           : (op.bed_half === 'front'
             ? '<span class="px-1.5 py-0.5 text-[10px] font-mono rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/25" data-tip="Front Bed Half (Y 0-{y_split:.0f}mm)">Front</span>'
@@ -8738,27 +10238,24 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             ? `<span class="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-mono font-bold rounded bg-amber-500/25 text-amber-200 border border-amber-400/60" data-tip="Most recently completed stream">JUST FINISHED</span>`
             : '');
 
-        const idleRowStyle = isPinDrill
-          ? 'border-teal-500/40 bg-teal-950/20'
-          : (isPinVerify
-            ? 'border-fuchsia-500/40 bg-fuchsia-950/20'
-            : (isEdgeDrill
-              ? 'border-orange-500/40 bg-orange-950/20'
-              : 'border-slate-800/90 bg-[#0b101b]/90'));
-
         const rowStyle = isStreamingThis
-          ? 'border-cyan-400 bg-cyan-950/35 ring-2 ring-cyan-500/40 shadow-lg shadow-cyan-950/40'
+          ? 'border-l-4 border-l-cyan-400 border-cyan-400 bg-cyan-950/35 ring-2 ring-cyan-500/40 shadow-lg shadow-cyan-950/40'
           : (isJustFinishedThis
-            ? 'border-amber-400 bg-amber-950/30 ring-2 ring-amber-500/40 shadow-md shadow-amber-950/30'
-            : (isDone ? 'border-emerald-500/30 bg-emerald-950/15 opacity-70' : idleRowStyle));
+            ? 'border-l-4 border-l-amber-400 border-amber-400 bg-amber-950/30 ring-2 ring-amber-500/40 shadow-md shadow-amber-950/30'
+            : (isDone ? `${{theme.rowCls}} opacity-60` : theme.rowCls));
 
         const numColor = isStreamingThis
           ? 'text-cyan-300'
-          : (isJustFinishedThis ? 'text-amber-300' : (isDone ? 'text-emerald-400/70' : (isPinDrill ? 'text-teal-300' : (isPinVerify ? 'text-fuchsia-300' : (isEdgeDrill ? 'text-orange-300' : 'text-cyan-400')))));
+          : (isJustFinishedThis ? 'text-amber-300' : (isDone ? 'text-emerald-400/70' : theme.numCls));
+
+        const opTimeEst = dispatchTimeEstimates?.perFile?.[op.gcode_file];
+        const opTimeBadge = opTimeEst && opTimeEst.formatted
+          ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 font-mono text-[10px]" data-tip="Motion ${{opTimeEst.motion_formatted || opTimeEst.formatted}} + Setup ${{formatDurationHms(opTimeEst.setup_pause_sec || 0)}} using ${{activeMachineProfile?.name || 'CNC'}}">⏱ ${{opTimeEst.formatted}}</span>`
+          : '';
 
         html += `
-          <div class="p-2.5 rounded-xl border ${{rowStyle}} hover:border-slate-700 transition flex items-center justify-between gap-3 text-xs">
-            <div class="flex items-center gap-2.5 min-w-0">
+          <div class="p-2.5 rounded-xl border ${{rowStyle}} hover:border-slate-700 transition flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 text-xs">
+            <div class="flex items-center gap-2.5 min-w-0 flex-1">
               <span class="text-xs font-mono font-bold ${{numColor}} w-6 text-right shrink-0 select-none" data-tip="File #${{idx + 1}} (Op #${{String(op.seq).padStart(2, '0')}})">${{rowNum}}.</span>
               <input type="checkbox" ${{isDone ? 'checked' : ''}}
                      onchange="toggleDispatchDone('${{op.gcode_file}}', this.checked); syncLiveDoneButton();"
@@ -8766,19 +10263,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                      data-tip="Mark step done">
               <div draggable="true"
                    ondragstart="onGCodeDragStart(event, '${{op.gcode_file}}')"
-                   class="cursor-grab active:cursor-grabbing p-1.5 rounded-lg bg-slate-800/80 hover:bg-blue-600/20 text-slate-400 hover:text-blue-300 border border-slate-700/70 select-none shrink-0"
+                   class="cursor-grab active:cursor-grabbing w-7 h-7 inline-flex items-center justify-center rounded-lg bg-slate-800/80 hover:bg-blue-600/20 text-slate-400 hover:text-blue-300 border border-slate-700/70 select-none shrink-0"
                    data-tip="Drag to FluidNC">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="9" cy="5" r="1"/><circle cx="9" cy="12" r="1"/><circle cx="9" cy="19" r="1"/><circle cx="15" cy="5" r="1"/><circle cx="15" cy="12" r="1"/><circle cx="15" cy="19" r="1"/></svg>
               </div>
 
-              <div class="min-w-0">
+              <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-2 flex-wrap">
+                  <span class="w-2 h-2 rounded-full ${{theme.dotCls}} shrink-0"></span>
                   <button type="button" onclick="openGCodeViewer('${{op.gcode_file}}')"
-                          class="font-mono font-semibold ${{isStreamingThis ? 'text-cyan-200' : (isJustFinishedThis ? 'text-amber-200' : (isDone ? 'line-through text-slate-400' : 'text-slate-100'))}} hover:text-cyan-300 transition truncate max-w-xs sm:max-w-md text-left cursor-pointer"
-                          data-tip="Inspect toolpath in 2D/3D Viewer">
+                          class="font-mono font-semibold ${{isStreamingThis ? 'text-cyan-200' : (isJustFinishedThis ? 'text-amber-200' : (isDone ? 'line-through text-slate-400' : theme.titleCls))}} hover:text-white transition truncate max-w-xs sm:max-w-md text-left cursor-pointer"
+                          data-tip="Zoom, Color Inspect &amp; Preview toolpath in 2D/3D Viewer">
                     ${{op.gcode_file}}
                   </button>
                   ${{streamingBadge}} ${{specialBadge}}
+                  ${{bucketLeveledMap[op.gcode_file] ? '<span class="px-1.5 py-0.5 text-[10px] font-mono font-semibold rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40" data-tip="Height-Map leveled G-code saved in Job Bucket">HM Bucket</span>' : ''}}
                   <span class="text-[10px] font-mono px-1.5 py-0.5 rounded bg-slate-800/80 text-slate-400">S${{op.sheet_num}} #${{String(op.seq).padStart(2, '0')}}</span>
                   ${{halfBadge}} ${{mirrorBadge}}
                 </div>
@@ -8788,14 +10287,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                   <span class="text-amber-300/90">${{op.tool_name}}</span>
                   <span class="text-slate-600">&bull;</span>
                   <span class="font-mono text-slate-400">Z${{op.depth_mm.toFixed(2)}} F${{op.feed_mm_min}}</span>
+                  ${{opTimeBadge}}
                 </div>
               </div>
             </div>
 
-            <div class="flex items-center gap-1.5 shrink-0">
+            <div class="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
               ${{isStreamingThis ? `
               <button type="button" onclick="stopOngoingStream()"
-                      class="px-2 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold shadow-sm transition cursor-pointer inline-flex items-center gap-1 text-[11px]"
+                      class="h-8 px-2.5 inline-flex items-center gap-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-semibold shadow-sm transition cursor-pointer text-[11px] shrink-0"
                       data-tip="Stop this ongoing stream" aria-label="Stop Stream">
                 <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>
                 <span>Stop</span>
@@ -8803,40 +10303,40 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               ` : ''}}
               ${{op.step_code.startsWith('Step6') ? `
               <button type="button" onclick="printSilkscreenViaSTM32('${{op.gcode_file}}', this)"
-                      class="p-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white shadow-sm transition cursor-pointer"
+                      class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-purple-600 hover:bg-purple-500 text-white shadow-sm transition cursor-pointer shrink-0"
                       data-tip="Print Silkscreen via STM32 USB" aria-label="Print Silkscreen">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
               </button>
               ` : `
               <button type="button" onclick="openGCodeViewer('${{op.gcode_file}}')"
-                      class="p-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 transition cursor-pointer"
-                      data-tip="2D/3D G-Code Viewer" aria-label="View G-Code">
+                      class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 transition cursor-pointer shrink-0"
+                      data-tip="Preview G-Code (Flat / Height-Map)" aria-label="View G-Code">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
               </button>
               <button type="button" onclick="copyGCodePath('${{op.gcode_file}}', this)"
-                      class="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition cursor-pointer"
+                      class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition cursor-pointer shrink-0"
                       data-tip="Copy File Path" aria-label="Copy Path">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
               </button>
               <button type="button" onclick="streamGCodeToFluidNC('${{op.gcode_file}}', this)"
-                      class="p-1.5 rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 transition cursor-pointer"
-                      data-tip="Stream Live to CNC (Telnet :23)" aria-label="Stream to CNC">
+                      class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 transition cursor-pointer shrink-0"
+                      data-tip="Stream Live (Choose Height-Map / Flat + Preview)" aria-label="Stream to CNC">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12h14"/><path d="M12 5l7 7-7 7"/></svg>
               </button>
               <button type="button" id="btn-send-${{op.sheet_num}}-${{op.seq}}"
                       onclick="sendGCodeToFluidNC('${{op.gcode_file}}', this, false)"
                       class="${{btnClass}}"
-                      data-tip="${{btnTip}}" aria-label="Upload to FluidNC">
+                      data-tip="Send to SD Card (Choose Height-Map / Flat + Preview)" aria-label="Upload to SD Card">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
               </button>
               <button type="button" onclick="sendGCodeToFluidNC('${{op.gcode_file}}', this, true)"
-                      class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition cursor-pointer"
-                      data-tip="Upload & Run ($SD/Run)" aria-label="Upload and Run">
+                      class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm transition cursor-pointer shrink-0"
+                      data-tip="Cut / Upload &amp; Run (Choose Height-Map / Flat + Preview)" aria-label="Upload and Cut">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
               </button>
               `}}
               <a href="${{getApiBase()}}/manufacture_gcode/${{op.gcode_file}}" download="${{op.gcode_file}}"
-                 class="p-1.5 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition"
+                 class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700/80 transition shrink-0"
                  data-tip="Download" aria-label="Download">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               </a>
@@ -8876,33 +10376,47 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     // -------------------------------------------------------------------
     let macrosCatalog = [];
     let currentHeightmap = null;
+    let savedHeightmapsList = [];
+    let bucketLeveledMap = {{}};
+    let hmScanPollTimer = null;
     let hmViewMode = '2d';
 
     async function loadMacrosAndHeightMap() {{
       try {{
-        const mRes = await fetch(`${{getApiBase()}}/api/macros`);
-        const mData = await mRes.json();
-        macrosCatalog = mData.macros || [];
-        renderMacrosList();
-        renderDispatchMacrosBar();
+        const mRes = await fetch(`${{getApiBase()}}/api/macros`, {{ cache: 'no-store' }});
+        if (mRes.ok) {{
+          const mData = await mRes.json();
+          macrosCatalog = mData.macros || [];
+          renderMacrosList();
+          renderDispatchMacrosBar();
+        }}
       }} catch (e) {{}}
       try {{
-        const hRes = await fetch(`${{getApiBase()}}/api/heightmap`);
-        const hData = await hRes.json();
-        if (hData.defaults) {{
-          const d = hData.defaults;
-          if (document.getElementById('hm-xmin')) document.getElementById('hm-xmin').value = d.x_min_mm ?? 25;
-          if (document.getElementById('hm-xmax')) document.getElementById('hm-xmax').value = d.x_max_mm ?? 185;
-          if (document.getElementById('hm-ymin')) document.getElementById('hm-ymin').value = d.y_min_mm ?? 25;
-          if (document.getElementById('hm-ymax')) document.getElementById('hm-ymax').value = d.y_max_mm ?? 130;
-          if (document.getElementById('hm-nx')) document.getElementById('hm-nx').value = d.nx ?? 5;
-          if (document.getElementById('hm-ny')) document.getElementById('hm-ny').value = d.ny ?? 4;
-          if (document.getElementById('hm-zmin')) document.getElementById('hm-zmin').value = d.probe_min_z_mm ?? -3.0;
-          if (document.getElementById('hm-feed')) document.getElementById('hm-feed').value = d.feed_mm_min ?? 60;
-        }}
-        if (hData.heightmap) {{
-          currentHeightmap = hData.heightmap;
-          renderHeightMap();
+        const hRes = await fetch(`${{getApiBase()}}/api/heightmap${{machineQuerySuffix(false)}}`, {{ cache: 'no-store' }});
+        if (hRes.ok) {{
+          const hData = await hRes.json();
+          if (hData.defaults && activeHmPreset !== 'custom') {{
+            const d = hData.defaults;
+            if (document.getElementById('hm-xmin')) document.getElementById('hm-xmin').value = d.x_min_mm ?? 25;
+            if (document.getElementById('hm-xmax')) document.getElementById('hm-xmax').value = d.x_max_mm ?? 185;
+            if (document.getElementById('hm-ymin')) document.getElementById('hm-ymin').value = d.y_min_mm ?? 25;
+            if (document.getElementById('hm-ymax')) document.getElementById('hm-ymax').value = d.y_max_mm ?? 130;
+            if (document.getElementById('hm-nx')) document.getElementById('hm-nx').value = d.nx ?? 5;
+            if (document.getElementById('hm-ny')) document.getElementById('hm-ny').value = d.ny ?? 4;
+            if (document.getElementById('hm-zmin')) document.getElementById('hm-zmin').value = d.probe_min_z_mm ?? -3.0;
+            if (document.getElementById('hm-feed')) document.getElementById('hm-feed').value = d.feed_mm_min ?? 60;
+          }}
+          if (Array.isArray(hData.saved_heightmaps)) {{
+            savedHeightmapsList = hData.saved_heightmaps;
+          }}
+          if (hData.leveled_files && typeof hData.leveled_files === 'object') {{
+            bucketLeveledMap = hData.leveled_files;
+          }}
+          if (hData.heightmap) {{
+            currentHeightmap = hData.heightmap;
+            renderHeightMap();
+          }}
+          renderSavedHeightmapDropdown();
         }}
       }} catch (e) {{}}
     }}
@@ -8921,13 +10435,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             <div class="text-[11px] font-mono text-slate-400 truncate">${{m.file}} &middot; ${{m.lines}} lines</div>
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
-            <button type="button" onclick="viewMacroInModal('${{m.file}}')" class="p-1.5 rounded-lg bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 cursor-pointer" data-tip="Inspect in 2D/3D Viewer">
+            <button type="button" onclick="viewMacroInModal('${{m.file}}')" class="w-7 h-7 inline-flex items-center justify-center rounded-lg bg-cyan-600/20 hover:bg-cyan-600 text-cyan-300 hover:text-white border border-cyan-500/30 cursor-pointer shrink-0" data-tip="Inspect in 2D/3D Viewer">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
             </button>
-            <button type="button" onclick="editMacroFile('${{m.file}}')" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer" data-tip="Edit Macro">
+            <button type="button" onclick="editMacroFile('${{m.file}}')" class="w-7 h-7 inline-flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer shrink-0" data-tip="Edit Macro">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
             </button>
-            <button type="button" onclick="runMacroOnCNC('${{m.file}}', this)" class="p-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer" data-tip="Run Macro on CNC">
+            <button type="button" onclick="runMacroOnCNC('${{m.file}}', this)" class="w-7 h-7 inline-flex items-center justify-center rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer shrink-0" data-tip="Run Macro on CNC">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             </button>
           </div>
@@ -8984,10 +10498,434 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     async function runMacroOnCNC(fname, btn) {{
+      if (fname === 'bed_height_scan.gcode' || fname === 'edge_4pt_align.gcode') {{
+        const okCond = await confirmConductiveProbeSetup(`Conductive Probe Macro: ${{fname}}`);
+        if (!okCond) return;
+      }}
       if (liveStreamState.active && !liveStreamState.isMacro) {{
         if (!confirm(`PCB job "${{liveStreamState.jobFilename || liveStreamState.filename}}" is currently streaming. Stop it and run macro "${{fname}}"?`)) return;
       }}
-      return _executeStreamStart(fname, btn);
+      const mSt = document.getElementById('macros-status');
+      if (mSt) mSt.innerText = `Starting ${{fname}}...`;
+      return _executeStreamStart(fname, btn, '', '', true);
+    }}
+
+    function renderSavedHeightmapDropdown() {{
+      const sel = document.getElementById('hm-bucket-select');
+      if (sel) {{
+        const curId = (currentHeightmap && currentHeightmap.heightmap_id) || '';
+        _populateHeightmapSelect(sel, curId);
+      }}
+      const dhmSel = document.getElementById('dhm-hm-select');
+      if (dhmSel && !document.getElementById('dispatch-heightmap-modal')?.classList.contains('hidden')) {{
+        _populateHeightmapSelect(dhmSel, dhmSel.value || (currentHeightmap && currentHeightmap.heightmap_id) || '');
+      }}
+    }}
+
+    async function selectSavedHeightmap(hmId) {{
+      if (!hmId) return;
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/heightmap/select`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{ heightmap_id: hmId }}))
+        }});
+        const d = await res.json();
+        if (d.success && d.heightmap) {{
+          currentHeightmap = d.heightmap;
+          if (Array.isArray(d.saved_heightmaps)) savedHeightmapsList = d.saved_heightmaps;
+          renderSavedHeightmapDropdown();
+          renderHeightMap();
+        }}
+      }} catch (e) {{}}
+    }}
+
+    async function deleteSelectedHeightmap() {{
+      const sel = document.getElementById('hm-bucket-select');
+      const hmId = sel ? sel.value : '';
+      if (!hmId) return;
+      if (!confirm(`Delete saved height-map "${{hmId}}" from bucket?`)) return;
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/heightmap/delete`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{ heightmap_id: hmId }}))
+        }});
+        const d = await res.json();
+        if (Array.isArray(d.saved_heightmaps)) savedHeightmapsList = d.saved_heightmaps;
+        renderSavedHeightmapDropdown();
+      }} catch (e) {{}}
+    }}
+
+    const STD_HM_LIMITS = {{
+      max_nx: 20,
+      max_ny: 20,
+      max_search_depth_mm: 45,
+      min_probe_z: -10,
+      max_feed: 300,
+    }};
+    let activeHmPreset = 'safe_area';
+
+    function _normalizeCustomHmPreset(raw) {{
+      const r = (raw && typeof raw === 'object') ? raw : {{}};
+      const num = (v, def, lo, hi) => {{
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def;
+      }};
+      const maxNx = Math.round(num(r.max_nx, 20, 2, 60));
+      const maxNy = Math.round(num(r.max_ny, 20, 2, 60));
+      const maxSearch = num(r.max_search_depth_mm, 45.0, 3.0, 120.0);
+      const minProbeZ = num(r.min_probe_z, -10.0, -50.0, -0.5);
+      const maxFeed = num(r.max_feed, 300.0, 10.0, 1000.0);
+      let xMin = num(r.x_min, 20.0, 0.0, 500.0);
+      let xMax = num(r.x_max, 185.0, 1.0, 500.0);
+      if (xMax < xMin) [xMin, xMax] = [xMax, xMin];
+      let yMin = num(r.y_min, 20.0, 0.0, 500.0);
+      let yMax = num(r.y_max, 135.0, 1.0, 500.0);
+      if (yMax < yMin) [yMin, yMax] = [yMax, yMin];
+      return {{
+        x_min: xMin,
+        x_max: xMax,
+        y_min: yMin,
+        y_max: yMax,
+        offset_x: num(r.offset_x, 0.0, -250.0, 250.0),
+        offset_y: num(r.offset_y, 0.0, -250.0, 250.0),
+        nx: Math.round(num(r.nx, 5, 2, maxNx)),
+        ny: Math.round(num(r.ny, 4, 2, maxNy)),
+        max_nx: maxNx,
+        max_ny: maxNy,
+        probe_min_z: num(r.probe_min_z, -3.0, minProbeZ, 0.0),
+        min_probe_z: minProbeZ,
+        search_depth_mm: num(r.search_depth_mm, 30.0, 3.0, maxSearch),
+        max_search_depth_mm: maxSearch,
+        feed: num(r.feed, 60.0, 5.0, maxFeed),
+        max_feed: maxFeed,
+        hop_z: num(r.hop_z, 2.0, 0.5, 10.0),
+        fine_feed: num(r.fine_feed, 25.0, 5.0, maxFeed),
+        retract_mm: num(r.retract_mm, 0.6, 0.1, 5.0),
+        probe_method: (String(r.probe_method || 'conductive').toLowerCase() === 'switch') ? 'switch' : 'conductive',
+        double_tap: r.double_tap !== false,
+        zero_on_first: r.zero_on_first !== false,
+        skip_homing: r.skip_homing !== false,
+        updated_at: String(r.updated_at || ''),
+      }};
+    }}
+
+    function _syncHmPresetBadgeAndLimits() {{
+      const isCustom = (activeHmPreset === 'custom');
+      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const lim = isCustom ? cp : STD_HM_LIMITS;
+      [['hm-nx', 'max', lim.max_nx], ['hml-nx', 'max', lim.max_nx],
+       ['hm-ny', 'max', lim.max_ny], ['hml-ny', 'max', lim.max_ny],
+       ['hml-search-z', 'max', lim.max_search_depth_mm],
+       ['hm-zmin', 'min', lim.min_probe_z], ['hml-zmin', 'min', lim.min_probe_z],
+       ['hm-feed', 'max', lim.max_feed], ['hml-feed', 'max', lim.max_feed],
+       ['hml-hopz', 'max', isCustom ? 10 : 5],
+       ['hml-retract', 'max', isCustom ? 5 : 2]].forEach(([id, attr, val]) => {{
+        const el = document.getElementById(id);
+        if (el) el.setAttribute(attr, String(val));
+      }});
+      const labels = {{
+        safe_area: 'Safe Area (Std Limits)',
+        fit_pcb: 'Fit PCB (Std Limits)',
+        fit_bed: 'Fit Bed (Std Limits)',
+        custom: `Custom Preset (Max ${{cp.max_nx}}x${{cp.max_ny}} · Pt1 ≤${{cp.max_search_depth_mm}}mm)`,
+      }};
+      ['hm-preset-badge', 'hml-preset-badge'].forEach(id => {{
+        const el = document.getElementById(id);
+        if (!el) return;
+        el.textContent = labels[activeHmPreset] || 'Auto Preset';
+        el.className = isCustom
+          ? 'px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-200 border border-violet-500/40 font-mono text-[10px]'
+          : 'px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[10px]';
+      }});
+      const limMap = [['hml-lim-nx', cp.max_nx], ['hml-lim-ny', cp.max_ny], ['hml-lim-searchz', cp.max_search_depth_mm], ['hml-lim-zmin', cp.min_probe_z], ['hml-lim-feed', cp.max_feed]];
+      limMap.forEach(([id, val]) => {{
+        const el = document.getElementById(id);
+        if (el && document.activeElement !== el) el.value = String(val);
+      }});
+    }}
+
+    function applyCustomHmPreset(fromModal = false) {{
+      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      activeHmPreset = 'custom';
+      const setV = (id, v) => {{ const el = document.getElementById(id); if (el) el.value = String(v); }};
+      const setChk = (id, v) => {{ const el = document.getElementById(id); if (el) el.checked = !!v; }};
+      [['xmin', cp.x_min], ['xmax', cp.x_max], ['ymin', cp.y_min], ['ymax', cp.y_max],
+       ['nx', cp.nx], ['ny', cp.ny], ['zmin', cp.probe_min_z], ['feed', cp.feed]].forEach(([k, v]) => {{
+        setV(`hm-${{k}}`, v);
+        setV(`hml-${{k}}`, v);
+      }});
+      setV('hml-offx', cp.offset_x);
+      setV('hml-offy', cp.offset_y);
+      setV('hml-search-z', cp.search_depth_mm);
+      setV('hml-hopz', cp.hop_z);
+      setV('hml-fine-feed', cp.fine_feed);
+      setV('hml-retract', cp.retract_mm);
+      setV('hm-probe-method', cp.probe_method);
+      setV('hml-probe-method', cp.probe_method);
+      setChk('hml-double-tap', cp.double_tap);
+      setChk('hml-zero-first', cp.zero_on_first);
+      setChk('hml-skip-homing', cp.skip_homing);
+      _syncHmPresetBadgeAndLimits();
+      if (typeof _syncConductiveUiState === 'function') _syncConductiveUiState();
+      const stEl = document.getElementById('hm-status');
+      if (stEl) stEl.innerText = `Loaded Custom Preset (${{cp.nx}}x${{cp.ny}}, Pt1≤${{cp.max_search_depth_mm}}mm)`;
+      if (typeof renderHeightMap === 'function') renderHeightMap();
+      if (fromModal && typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
+    }}
+
+    async function saveCustomHmPreset(fromModal = false) {{
+      const g = (a, b, def) => {{
+        const el = document.getElementById(fromModal ? a : b) || document.getElementById(fromModal ? b : a);
+        const v = el ? Number(el.value) : NaN;
+        return Number.isFinite(v) ? v : def;
+      }};
+      const curCp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const nextRaw = {{
+        x_min: g('hml-xmin', 'hm-xmin', curCp.x_min),
+        x_max: g('hml-xmax', 'hm-xmax', curCp.x_max),
+        y_min: g('hml-ymin', 'hm-ymin', curCp.y_min),
+        y_max: g('hml-ymax', 'hm-ymax', curCp.y_max),
+        offset_x: Number(document.getElementById('hml-offx')?.value ?? curCp.offset_x),
+        offset_y: Number(document.getElementById('hml-offy')?.value ?? curCp.offset_y),
+        nx: g('hml-nx', 'hm-nx', curCp.nx),
+        ny: g('hml-ny', 'hm-ny', curCp.ny),
+        max_nx: Number(document.getElementById('hml-lim-nx')?.value ?? curCp.max_nx),
+        max_ny: Number(document.getElementById('hml-lim-ny')?.value ?? curCp.max_ny),
+        probe_min_z: g('hml-zmin', 'hm-zmin', curCp.probe_min_z),
+        min_probe_z: Number(document.getElementById('hml-lim-zmin')?.value ?? curCp.min_probe_z),
+        search_depth_mm: Number(document.getElementById('hml-search-z')?.value ?? curCp.search_depth_mm),
+        max_search_depth_mm: Number(document.getElementById('hml-lim-searchz')?.value ?? curCp.max_search_depth_mm),
+        feed: g('hml-feed', 'hm-feed', curCp.feed),
+        max_feed: Number(document.getElementById('hml-lim-feed')?.value ?? curCp.max_feed),
+        hop_z: Number(document.getElementById('hml-hopz')?.value ?? curCp.hop_z),
+        fine_feed: Number(document.getElementById('hml-fine-feed')?.value ?? curCp.fine_feed),
+        retract_mm: Number(document.getElementById('hml-retract')?.value ?? curCp.retract_mm),
+        probe_method: _getActiveProbeMethod(),
+        double_tap: !!(document.getElementById('hml-double-tap')?.checked ?? curCp.double_tap),
+        zero_on_first: !!(document.getElementById('hml-zero-first')?.checked ?? curCp.zero_on_first),
+        skip_homing: !!(document.getElementById('hml-skip-homing')?.checked ?? curCp.skip_homing),
+      }};
+      const norm = _normalizeCustomHmPreset(nextRaw);
+      activeHmPreset = 'custom';
+      await saveUIConfigPartial({{ bed_mesh_custom_preset: norm }});
+      applyCustomHmPreset(fromModal);
+      const stEl = document.getElementById('hm-status');
+      if (stEl) stEl.innerText = `Updated Custom Preset (${{norm.nx}}x${{norm.ny}}, max ${{norm.max_nx}}x${{norm.max_ny}}, Pt1≤${{norm.max_search_depth_mm}}mm)`;
+      if (fromModal && typeof appendLiveHmProbeLog === 'function') {{
+        appendLiveHmProbeLog(`Updated Custom Preset ONLY: X[${{norm.x_min}}..${{norm.x_max}}] Y[${{norm.y_min}}..${{norm.y_max}}] ${{norm.nx}}x${{norm.ny}} (max ${{norm.max_nx}}x${{norm.max_ny}}), Pt1≤${{norm.max_search_depth_mm}}mm, Z≥${{norm.min_probe_z}}mm.`);
+      }}
+    }}
+
+    function fitHeightMapGridToBed() {{
+      activeHmPreset = 'fit_bed';
+      _syncHmPresetBadgeAndLimits();
+      const xMinEl = document.getElementById('hm-xmin');
+      const xMaxEl = document.getElementById('hm-xmax');
+      const yMinEl = document.getElementById('hm-ymin');
+      const yMaxEl = document.getElementById('hm-ymax');
+      const mx = Number(typeof cncBedMillingX !== 'undefined' ? cncBedMillingX : 260) || 260;
+      const by = Number(typeof cncBedTravelY !== 'undefined' ? cncBedTravelY : 170) || 170;
+      if (xMinEl) xMinEl.value = '20';
+      if (xMaxEl) xMaxEl.value = String(Math.max(40, Math.round(mx - 15)));
+      if (yMinEl) yMinEl.value = '15';
+      if (yMaxEl) yMaxEl.value = String(Math.max(35, Math.min(145, Math.round(by - 15))));
+      if (typeof renderHeightMap === 'function') renderHeightMap();
+    }}
+
+    function _computeHolderFreeBounds(baseX0, baseX1, baseY0, baseY1, clearanceMargin = 2.0) {{
+      let rx0 = Math.max(2.0, Number(baseX0 || 0));
+      let rx1 = Math.max(rx0 + 15.0, Number(baseX1 || {sheet_w:.1f}));
+      let ry0 = Math.max(2.0, Number(baseY0 || 0));
+      let ry1 = Math.max(ry0 + 15.0, Number(baseY1 || {y_split:.1f}));
+      const extra = 2.5 + Number(clearanceMargin || 0);
+      const boxes = [];
+      (bedHoldersList || []).forEach(h => {{
+        const hx = Number(h.x || 0), hy = Number(h.y || 0);
+        const gap = Number(h.holder_gap ?? 3.0);
+        if ((h.shape || 'circle').toLowerCase() === 'circle') {{
+          const r = Number(h.diameter || 12) / 2 + gap + extra;
+          boxes.push([hx - r, hx + r, hy - r, hy + r]);
+        }} else {{
+          const hw = Number(h.width || 12) / 2 + gap + extra;
+          const hl = Number(h.length || 22) / 2 + gap + extra;
+          boxes.push([hx - hw, hx + hw, hy - hl, hy + hl]);
+        }}
+      }});
+      if (bedZSwitch && bedZSwitch.enabled !== false) {{
+        const sx = Number(bedZSwitch.x_mm || 272.001), sy = Number(bedZSwitch.y_mm || 135.002);
+        const sw = Number(bedZSwitch.width_mm || 7) / 2 + Number(bedZSwitch.danger_margin_mm || 6) + extra;
+        const sl = Number(bedZSwitch.length_mm || 20) / 2 + Number(bedZSwitch.danger_margin_mm || 6) + extra;
+        boxes.push([sx - sw, sx + sw, sy - sl, sy + sl]);
+      }}
+      for (let pass = 0; pass < 2; pass++) {{
+        for (const [bx0, bx1, by0, by1] of boxes) {{
+          if (bx1 <= rx0 || bx0 >= rx1 || by1 <= ry0 || by0 >= ry1) continue;
+          const cands = [];
+          if (bx1 < rx1 - 15) cands.push([bx1, rx1, ry0, ry1]);
+          if (bx0 > rx0 + 15) cands.push([rx0, bx0, ry0, ry1]);
+          if (by1 < ry1 - 15) cands.push([rx0, rx1, by1, ry1]);
+          if (by0 > ry0 + 15) cands.push([rx0, rx1, ry0, by0]);
+          if (cands.length) {{
+            cands.sort((a, b) => ((b[1] - b[0]) * (b[3] - b[2])) - ((a[1] - a[0]) * (a[3] - a[2])));
+            [rx0, rx1, ry0, ry1] = cands[0];
+          }}
+        }}
+      }}
+      const r05 = (v) => Math.round(v * 2) / 2;
+      return {{
+        x0: r05(rx0),
+        x1: r05(rx1),
+        y0: r05(ry0),
+        y1: r05(ry1),
+      }};
+    }}
+
+    function fitHeightMapGridToSafeOffset() {{
+      activeHmPreset = 'safe_area';
+      _syncHmPresetBadgeAndLimits();
+      const margin = 2.0;
+      const b = _computeHolderFreeBounds(margin, {sheet_w:.1f} - margin, margin, {y_split:.1f} - margin, margin);
+      const setV = (id, v) => {{ const el = document.getElementById(id); if (el) el.value = String(v); }};
+      setV('hm-xmin', b.x0);
+      setV('hm-xmax', b.x1);
+      setV('hm-ymin', b.y0);
+      setV('hm-ymax', b.y1);
+      setV('hml-offx', 0);
+      setV('hml-offy', 0);
+      const stEl = document.getElementById('hm-status');
+      if (stEl) stEl.innerText = `Holder-Free Offset Zone: X${{b.x0}}..${{b.x1}} Y${{b.y0}}..${{b.y1}} mm`;
+      if (typeof renderHeightMap === 'function') renderHeightMap();
+    }}
+
+    function fitHeightMapGridToCopper() {{
+      activeHmPreset = 'fit_pcb';
+      _syncHmPresetBadgeAndLimits();
+      const xMinEl = document.getElementById('hm-xmin');
+      const xMaxEl = document.getElementById('hm-xmax');
+      const yMinEl = document.getElementById('hm-ymin');
+      const yMaxEl = document.getElementById('hm-ymax');
+      const allU = (typeof allUnitRecords !== 'undefined' && Array.isArray(allUnitRecords)) ? allUnitRecords : [];
+      const sheet1Front = allU.filter(u => (u.half || 'front') === 'front' && Number(u.sheet_num || 1) === 1);
+      const units = sheet1Front.length ? sheet1Front : allU.filter(u => (u.half || 'front') === 'front');
+      let x0, x1, y0, y1;
+      if (units.length) {{
+        const ux0 = Math.min(...units.map(u => Number(u.x || 0)));
+        const ux1 = Math.max(...units.map(u => Number(u.x || 0) + Number(u.w || u.pcb_w || 0)));
+        const uy0 = Math.min(...units.map(u => Number(u.y || 0)));
+        const uy1 = Math.max(...units.map(u => Number(u.y || 0) + Number(u.h || u.pcb_h || 0)));
+        const inX = Math.min(2.0, Math.max(0.5, (ux1 - ux0) * 0.08));
+        const inY = Math.min(2.0, Math.max(0.5, (uy1 - uy0) * 0.08));
+        const b = _computeHolderFreeBounds(ux0 + inX, ux1 - inX, uy0 + inY, uy1 - inY, 1.0);
+        x0 = b.x0; x1 = b.x1; y0 = b.y0; y1 = b.y1;
+      }} else {{
+        const b = _computeHolderFreeBounds(4, {sheet_w:.1f} - 4, 4, {y_split:.1f} - 4, 2.0);
+        x0 = b.x0; x1 = b.x1; y0 = b.y0; y1 = b.y1;
+      }}
+      if (xMinEl) xMinEl.value = String(x0);
+      if (xMaxEl) xMaxEl.value = String(x1);
+      if (yMinEl) yMinEl.value = String(y0);
+      if (yMaxEl) yMaxEl.value = String(y1);
+      const ox = document.getElementById('hml-offx'); if (ox) ox.value = '0';
+      const oy = document.getElementById('hml-offy'); if (oy) oy.value = '0';
+      if (typeof renderHeightMap === 'function') renderHeightMap();
+    }}
+
+    function updateProbePinBadges(data) {{
+      const d = data || window.lastMachineStatusPayload || {{}};
+      const online = !!d.online;
+      const pinsRaw = String(d.pins || '');
+      const trig = !!d.probe_triggered || pinsRaw.includes('P');
+      ['hm-pin-badge', 'hml-probe-pin-badge', 'cp-probe-pin-badge'].forEach(id => {{
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (!online) {{
+          el.innerText = 'PROBE: --';
+          el.className = 'px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono text-[10px]';
+          return;
+        }}
+        if (trig) {{
+          el.innerText = `CONTACT [Pn:${{pinsRaw || 'P'}}]`;
+          el.className = 'px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 border border-amber-400/70 font-mono text-[10px] font-bold animate-pulse';
+        }} else {{
+          el.innerText = 'PROBE: OPEN';
+          el.className = 'px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono text-[10px] font-semibold';
+        }}
+      }});
+      const cpWarn = document.getElementById('cp-contact-warn');
+      if (cpWarn) cpWarn.classList.toggle('hidden', !(online && trig));
+    }}
+
+    function _getActiveProbeMethod() {{
+      return document.getElementById('hml-probe-method')?.value
+        || document.getElementById('hm-probe-method')?.value
+        || 'conductive';
+    }}
+
+    function _syncConductiveUiState() {{
+      const method = _getActiveProbeMethod();
+      const isCond = (method === 'conductive');
+      const opts = document.getElementById('hml-conductive-opts');
+      const guide = document.getElementById('hml-conductive-guide');
+      if (opts) opts.classList.toggle('hidden', !isCond);
+      if (guide) guide.classList.toggle('hidden', !isCond);
+
+      const scanBtn = document.getElementById('btn-hm-scan');
+      if (scanBtn) {{
+        scanBtn.innerText = isCond ? 'Scan Copper (Conductive)' : 'Scan Bed (Z-Switch)';
+        scanBtn.disabled = false;
+        scanBtn.classList.remove('opacity-40', 'cursor-not-allowed');
+      }}
+      const startBtn = document.getElementById('hm-live-start-btn');
+      if (startBtn && !liveHmModalState.scanning) {{
+        const swAllowed = isCond || !!(uiConfigState && uiConfigState.touch_probe_enabled);
+        startBtn.innerText = isCond ? 'Start Conductive Copper Scan' : 'Start Z-Switch Bed Scan';
+        startBtn.disabled = !swAllowed;
+        startBtn.classList.toggle('opacity-40', !swAllowed);
+        startBtn.classList.toggle('cursor-not-allowed', !swAllowed);
+        startBtn.setAttribute('data-tip', swAllowed
+          ? 'Run G38.2 bed heightmap scan'
+          : 'Enable Mechanical Touch Probe in UI Config or switch to Conductive (Copper)');
+      }}
+    }}
+
+    function onProbeMethodChange(val, fromModal = false) {{
+      const method = (val === 'switch') ? 'switch' : 'conductive';
+      const s = document.getElementById('hm-probe-method');
+      const m = document.getElementById('hml-probe-method');
+      if (s && s.value !== method) s.value = method;
+      if (m && m.value !== method) m.value = method;
+      _syncConductiveUiState();
+      if (fromModal && typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
+    }}
+
+    async function testConductiveProbePin() {{
+      const payload = getSelectedMachinePayload({{ ip: fluidncTargetIp }});
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/heightmap/probe_test`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(payload)
+        }});
+        const d = await res.json();
+        updateProbePinBadges(d);
+        if (d.online) {{
+          const msg = d.probe_triggered
+            ? `Probe Test: CONTACT [Pn:${{d.pins || 'P'}}] — separate clip/bit so probe is OPEN before scanning!`
+            : `Probe Test: OPEN (ready) · Controller ${{d.state || 'Online'}}`;
+          if (typeof appendLiveHmProbeLog === 'function') appendLiveHmProbeLog(msg);
+          const st = document.getElementById('hm-status');
+          if (st) st.innerText = msg;
+        }} else {{
+          const msg = `Probe Test: Controller offline (${{d.error || 'Connect CNC bridge first'}})`;
+          if (typeof appendLiveHmProbeLog === 'function') appendLiveHmProbeLog(msg);
+          const st = document.getElementById('hm-status');
+          if (st) st.innerText = msg;
+        }}
+      }} catch (e) {{
+        if (typeof appendLiveHmProbeLog === 'function') appendLiveHmProbeLog(`Probe Test error: ${{e}}`);
+      }}
     }}
 
     let jogStepMm = 1.0;
@@ -9602,7 +11540,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         if (res.ok) {{
           uiConfigState = await res.json();
           applyUIConfig();
-          loadMacrosAndHeightMap();
+          const onlyPresetPatch = patch && typeof patch === 'object' && Object.keys(patch).length === 1 && ('bed_mesh_custom_preset' in patch);
+          if (!onlyPresetPatch && typeof loadMacrosAndHeightMap === 'function') loadMacrosAndHeightMap();
         }}
       }} catch (e) {{}}
     }}
@@ -9616,6 +11555,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       setChk('cfg-enable-unlock', u.enable_unlock_btn);
       setChk('cfg-enable-zero', u.enable_zero_work_btn);
       setChk('cfg-enable-hmap', u.enable_heightmap_leveling);
+      setChk('cfg-skip-homing', u.skip_workpiece_homing !== false);
+      setChk('hml-skip-homing', u.skip_workpiece_homing !== false);
       const tIn = document.getElementById('cfg-pcb-thickness');
       if (tIn) tIn.value = Number(u.pcb_thickness_mm ?? 1.6).toFixed(2);
       const swIn = document.getElementById('cfg-z-switch-offset');
@@ -9631,17 +11572,17 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       toggleVis(['btn-dispatch-zero', 'btn-macro-zero-xy', 'btn-macro-zero-z'], u.enable_zero_work_btn);
       renderFigUIJogPad();
 
-      // Gate Touch-Probe buttons when touch_probe_enabled is false
-      ['btn-hm-scan', 'btn-align-probe'].forEach(id => {{
-        const b = document.getElementById(id);
-        if (!b) return;
-        b.disabled = !u.touch_probe_enabled;
-        b.classList.toggle('opacity-40', !u.touch_probe_enabled);
-        b.classList.toggle('cursor-not-allowed', !u.touch_probe_enabled);
-        b.setAttribute('data-tip', u.touch_probe_enabled
+      // Keep Mechanical Align Probe gated on touch_probe_enabled; allow opening Conductive Mesh modal anytime
+      const alignBtn = document.getElementById('btn-align-probe');
+      if (alignBtn) {{
+        alignBtn.disabled = !u.touch_probe_enabled;
+        alignBtn.classList.toggle('opacity-40', !u.touch_probe_enabled);
+        alignBtn.classList.toggle('cursor-not-allowed', !u.touch_probe_enabled);
+        alignBtn.setAttribute('data-tip', u.touch_probe_enabled
           ? 'Run G38.2 Touch Probe'
           : 'Touch Probe disabled in ui_config.json');
-      }});
+      }}
+      if (typeof _syncConductiveUiState === 'function') _syncConductiveUiState();
 
       // Sync CNC Bridge Transport controls
       const trSel = document.getElementById('cnc-transport-select');
@@ -9655,6 +11596,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       // Show/hide Quick Macros strip in Dispatch
       const dBar = document.getElementById('dispatch-macros-bar');
       if (dBar) dBar.style.display = u.show_macros_in_dispatch ? 'flex' : 'none';
+      if (typeof _syncHmPresetBadgeAndLimits === 'function') _syncHmPresetBadgeAndLimits();
     }}
 
     function renderDispatchMacrosBar() {{
@@ -9678,18 +11620,18 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}).join('');
     }}
 
-    async function applyPcbThicknessZero() {{
+    async function applyPcbThicknessZero(btn = null) {{
       const t = Number(document.getElementById('cfg-pcb-thickness')?.value || 1.6);
       const sw = Number(document.getElementById('cfg-z-switch-offset')?.value ?? 5.5);
       await saveUIConfigPartial({{ pcb_thickness_mm: t, z_switch_above_bed_mm: sw }});
-      await runMacroOnCNC('pcb_z_zero_thickness.gcode', null);
+      await runMacroOnCNC('pcb_z_zero_thickness.gcode', btn);
     }}
 
-    async function applyPcbSwitchZero() {{
+    async function applyPcbSwitchZero(btn = null) {{
       const t = Number(document.getElementById('cfg-pcb-thickness')?.value || 1.6);
       const sw = Number(document.getElementById('cfg-z-switch-offset')?.value ?? 5.5);
       await saveUIConfigPartial({{ pcb_thickness_mm: t, z_switch_above_bed_mm: sw }});
-      await runMacroOnCNC('pcb_z_zero_switch.gcode', null);
+      await runMacroOnCNC('pcb_z_zero_switch.gcode', btn);
     }}
 
     let liveBedTimer = null;
@@ -9712,43 +11654,198 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }} catch (e) {{}}
     }}
 
-    function drawLiveBedToolCanvas(statusObj) {{
-      const canvas = document.getElementById('macro-live-bed-canvas');
+    let liveHmModalState = {{
+      viewMode: '2d',
+      showGrid: true,
+      respectHolders: true,
+      scanning: false,
+      pollTimer: null,
+      liveProg: null,
+      trail: [],
+    }};
+
+    function recordLiveHmTrailPoint(x, y, z) {{
+      if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+      const tr = liveHmModalState.trail;
+      const last = tr.length ? tr[tr.length - 1] : null;
+      if (!last || Math.hypot(last.x - x, last.y - y) >= 0.4) {{
+        tr.push({{ x: Number(x), y: Number(y), z: Number(z || 0) }});
+        if (tr.length > 180) tr.shift();
+      }}
+    }}
+
+    function _isPointBlockedByHolders(x, y) {{
+      if (!liveHmModalState.respectHolders) return false;
+      return (bedHoldersList || []).some(h => {{
+        if ((h.shape || '').toLowerCase() === 'circle') {{
+          const r = ((h.diameter || 12) / 2) + (h.holder_gap || 3) + 2.5;
+          return Math.hypot(x - h.x, y - h.y) <= r;
+        }}
+        const hw = ((h.width || 12) / 2) + (h.holder_gap || 3.5) + 2.5;
+        const hl = ((h.length || 22) / 2) + (h.holder_gap || 3.5) + 2.5;
+        return Math.abs(x - h.x) <= hw && Math.abs(y - h.y) <= hl;
+      }});
+    }}
+
+    function _getLiveHmGridParams() {{
+      const g = (id, def) => {{
+        const el = document.getElementById(id);
+        return el ? Number(el.value) : def;
+      }};
+      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const isCustom = (activeHmPreset === 'custom');
+      const lim = isCustom ? cp : STD_HM_LIMITS;
+      const xMin = g('hml-xmin', g('hm-xmin', 25));
+      const xMax = g('hml-xmax', g('hm-xmax', 185));
+      const yMin = g('hml-ymin', g('hm-ymin', 25));
+      const yMax = g('hml-ymax', g('hm-ymax', 130));
+      const offsetX = g('hml-offx', 0) || 0;
+      const offsetY = g('hml-offy', 0) || 0;
+      const nx = Math.max(2, Math.min(lim.max_nx, Math.round(g('hml-nx', g('hm-nx', 5)))));
+      const ny = Math.max(2, Math.min(lim.max_ny, Math.round(g('hml-ny', g('hm-ny', 4)))));
+      const zMin = Math.max(lim.min_probe_z, Math.min(0, g('hml-zmin', g('hm-zmin', -3))));
+      const feed = Math.max(5, Math.min(lim.max_feed, g('hml-feed', g('hm-feed', 60))));
+      const probeMethod = _getActiveProbeMethod();
+      const hopMax = isCustom ? 10.0 : 5.0;
+      const hopMin = isCustom ? 0.5 : 1.0;
+      const retMax = isCustom ? 5.0 : 2.0;
+      const retMin = isCustom ? 0.1 : 0.2;
+      const hopZ = Math.max(hopMin, Math.min(hopMax, g('hml-hopz', 2.0) || 2.0));
+      const searchZ = Math.max(3.0, Math.min(lim.max_search_depth_mm, Math.abs(g('hml-search-z', 30.0) || 30.0)));
+      const fineFeed = Math.max(5, Math.min(feed || 60, g('hml-fine-feed', 25) || 25));
+      const retractMm = Math.max(retMin, Math.min(retMax, g('hml-retract', 0.6) || 0.6));
+      const doubleTapEl = document.getElementById('hml-double-tap');
+      const zeroFirstEl = document.getElementById('hml-zero-first');
+      const skipHomeEl = document.getElementById('hml-skip-homing');
+      const doubleTap = doubleTapEl ? !!doubleTapEl.checked : true;
+      const zeroOnFirst = zeroFirstEl ? !!zeroFirstEl.checked : true;
+      const skipHoming = skipHomeEl ? !!skipHomeEl.checked : true;
+      return {{
+        xMin, xMax, yMin, yMax, offsetX, offsetY, nx, ny, zMin, feed, probeMethod,
+        hopZ, searchZ, fineFeed, retractMm, doubleTap, zeroOnFirst, skipHoming,
+        presetMode: activeHmPreset,
+        maxNx: lim.max_nx, maxNy: lim.max_ny, maxSearchZ: lim.max_search_depth_mm,
+        minProbeZ: lim.min_probe_z, maxFeed: lim.max_feed,
+      }};
+    }}
+
+    function _computePlannedSerpentinePoints(gp) {{
+      const ox = Number(gp.offsetX || 0), oy = Number(gp.offsetY || 0);
+      const xs = [], ys = [];
+      for (let i = 0; i < gp.nx; i++) xs.push(gp.xMin + ox + i * (gp.xMax - gp.xMin) / Math.max(1, gp.nx - 1));
+      for (let j = 0; j < gp.ny; j++) ys.push(gp.yMin + oy + j * (gp.yMax - gp.yMin) / Math.max(1, gp.ny - 1));
+      const pts = [];
+      let seq = 0;
+      for (let iy = 0; iy < ys.length; iy++) {{
+        const rowXs = (iy % 2 === 0) ? xs.map((x, ix) => ({{ ix, x }})) : xs.map((x, ix) => ({{ ix, x }})).reverse();
+        for (const item of rowXs) {{
+          seq++;
+          const blocked = _isPointBlockedByHolders(item.x, ys[iy]);
+          pts.push({{ seq, ix: item.ix, iy, x: item.x, y: ys[iy], skipped: blocked }});
+        }}
+      }}
+      return {{ xs, ys, pts }};
+    }}
+
+    function _drawBedCanvasTo(canvas, statusObj, opts = {{}}) {{
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
-      const W = canvas.width = canvas.clientWidth || 420;
-      const H = canvas.height = 220;
+      const W = canvas.width = Math.max(360, canvas.clientWidth || (opts.defaultW || 420));
+      const H = canvas.height = opts.height || 220;
       ctx.fillStyle = '#070a10';
       ctx.fillRect(0, 0, W, H);
 
-      const pad = 18;
-      const sc = Math.min((W - 2 * pad) / cncBedTravelX, (H - 2 * pad) / cncBedTravelY);
-      const ox = (W - cncBedTravelX * sc) / 2;
-      const oy = H - (H - cncBedTravelY * sc) / 2;
+      const zBarW = opts.showZBar ? 34 : 0;
+      const pad = opts.showGridTicks ? 24 : 18;
+      const drawW = W - zBarW - 2 * pad;
+      const drawH = H - 2 * pad;
+      const sc = Math.min(drawW / cncBedTravelX, drawH / cncBedTravelY);
+      const ox = pad + (drawW - cncBedTravelX * sc) / 2;
+      const oy = H - pad - (drawH - cncBedTravelY * sc) / 2;
       const tx = (x) => ox + x * sc;
       const ty = (y) => oy - y * sc;
 
-      // Bed outline (0..275 x 0..170)
+      // Subtle 25mm background grid inside bed travel
+      if (opts.showGridTicks) {{
+        ctx.strokeStyle = 'rgba(51, 65, 85, 0.28)';
+        ctx.lineWidth = 0.8;
+        for (let gx = 0; gx <= cncBedTravelX; gx += 25) {{
+          ctx.beginPath(); ctx.moveTo(tx(gx), ty(0)); ctx.lineTo(tx(gx), ty(cncBedTravelY)); ctx.stroke();
+          if (gx % 50 === 0) {{
+            ctx.fillStyle = '#64748b'; ctx.font = '9px monospace'; ctx.textAlign = 'center';
+            ctx.fillText(String(gx), tx(gx), ty(0) + 11);
+          }}
+        }}
+        for (let gy = 0; gy <= cncBedTravelY; gy += 25) {{
+          ctx.beginPath(); ctx.moveTo(tx(0), ty(gy)); ctx.lineTo(tx(cncBedTravelX), ty(gy)); ctx.stroke();
+          if (gy % 50 === 0) {{
+            ctx.fillStyle = '#64748b'; ctx.font = '9px monospace'; ctx.textAlign = 'right';
+            ctx.fillText(String(gy), tx(0) - 4, ty(gy) + 3);
+          }}
+        }}
+      }}
+
+      // Bed outline (0..bedTravelX x 0..bedTravelY)
       ctx.strokeStyle = '#334155';
       ctx.lineWidth = 1.2;
       ctx.strokeRect(tx(0), ty(cncBedTravelY), cncBedTravelX * sc, cncBedTravelY * sc);
 
-      // Milling zone (0..260)
+      // Safe Milling zone
       ctx.setLineDash([4, 3]);
       ctx.strokeStyle = '#0284c7';
       ctx.strokeRect(tx(0), ty(cncBedTravelY), cncBedMillingX * sc, cncBedTravelY * sc);
       ctx.setLineDash([]);
 
-      // Front Half outline (0..{sheet_w:.0f} x 0..{y_split:.0f})
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
+      // Front Half copper sheet outline (0..{sheet_w:.0f} x 0..{y_split:.0f})
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.07)';
       ctx.fillRect(tx(0), ty({y_split:.1f}), {sheet_w:.1f} * sc, {y_split:.1f} * sc);
-      ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+      ctx.strokeStyle = 'rgba(16, 185, 129, 0.42)';
       ctx.strokeRect(tx(0), ty({y_split:.1f}), {sheet_w:.1f} * sc, {y_split:.1f} * sc);
+
+      // Mounted Front-Half PCB Copper Footprints (helps verify conductive probe hits copper)
+      if (typeof allUnitRecords !== 'undefined' && Array.isArray(allUnitRecords)) {{
+        const frontPcbs = allUnitRecords.filter(u => (u.half || 'front') === 'front' && Number(u.sheet_num || 1) === 1);
+        frontPcbs.forEach(u => {{
+          const ux = Number(u.x || 0), uy = Number(u.y || 0);
+          const uw = Number(u.w || u.pcb_w || 0), uh = Number(u.h || u.pcb_h || 0);
+          if (uw <= 0 || uh <= 0) return;
+          ctx.fillStyle = 'rgba(217, 119, 6, 0.14)';
+          ctx.fillRect(tx(ux), ty(uy + uh), uw * sc, uh * sc);
+          ctx.strokeStyle = 'rgba(245, 158, 11, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tx(ux), ty(uy + uh), uw * sc, uh * sc);
+        }});
+      }}
+
+      // Live Probed Height-Map Cells Overlay (drawn beneath clamps & spindle so both are clear!)
+      const hmObj = opts.hmObj;
+      if (opts.showHeatmapOverlay && hmObj && Array.isArray(hmObj.points) && hmObj.points.length) {{
+        const validPts = hmObj.points.filter(p => p.dz !== null && !p.skipped);
+        const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
+        const xs = hmObj.xs && hmObj.xs.length ? hmObj.xs : [...new Set(hmObj.points.map(p => p.x))].sort((a, b) => a - b);
+        const ys = hmObj.ys && hmObj.ys.length ? hmObj.ys : [...new Set(hmObj.points.map(p => p.y))].sort((a, b) => a - b);
+        const stepX = xs.length > 1 ? Math.abs(xs[1] - xs[0]) : 25;
+        const stepY = ys.length > 1 ? Math.abs(ys[1] - ys[0]) : 25;
+        hmObj.points.forEach(p => {{
+          if (p.skipped || p.dz === null) return;
+          const x0 = p.x - stepX * 0.45, y0 = p.y - stepY * 0.45;
+          ctx.save();
+          ctx.globalAlpha = 0.55;
+          ctx.fillStyle = _hmColor(p.dz, maxAbs);
+          ctx.fillRect(tx(x0), ty(y0 + stepY * 0.9), stepX * 0.9 * sc, stepY * 0.9 * sc);
+          ctx.restore();
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = 'bold 9px monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText((p.dz >= 0 ? '+' : '') + p.dz.toFixed(3), tx(p.x), ty(p.y) + 12);
+        }});
+      }}
 
       // Bed clamps
       (bedHoldersList || []).forEach(h => {{
         ctx.fillStyle = 'rgba(239, 68, 68, 0.25)';
         ctx.strokeStyle = '#ef4444';
+        ctx.lineWidth = 1.1;
         if ((h.shape || '').toLowerCase() === 'circle') {{
           const r = ((h.diameter || 12) / 2 + (h.holder_gap || 3)) * sc;
           ctx.beginPath();
@@ -9772,129 +11869,730 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.fillRect(tx(sx - sw), ty(sy + sl), sw * 2 * sc, sl * 2 * sc);
       }}
 
-      // Live Tool Crosshair
-      const pos = statusObj && (statusObj.wpos || statusObj.mpos);
+      // Serpentine Planned Grid + Point Sequence
+      if (opts.showPlannedGrid && Array.isArray(opts.plannedPoints) && opts.plannedPoints.length) {{
+        const activePts = opts.plannedPoints.filter(p => !p.skipped);
+        if (activePts.length >= 2) {{
+          ctx.save();
+          ctx.setLineDash([4, 4]);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          activePts.forEach((p, idx) => {{
+            if (idx === 0) ctx.moveTo(tx(p.x), ty(p.y));
+            else ctx.lineTo(tx(p.x), ty(p.y));
+          }});
+          ctx.stroke();
+          ctx.restore();
+        }}
+        const probedKeys = new Set(((hmObj && hmObj.points) || []).filter(p => p.z !== null).map(p => `${{p.ix}}:${{p.iy}}`));
+        opts.plannedPoints.forEach(p => {{
+          const px = tx(p.x), py = ty(p.y);
+          if (p.skipped) {{
+            ctx.strokeStyle = '#64748b';
+            ctx.lineWidth = 1.3;
+            ctx.beginPath();
+            ctx.moveTo(px - 3.5, py - 3.5); ctx.lineTo(px + 3.5, py + 3.5);
+            ctx.moveTo(px + 3.5, py - 3.5); ctx.lineTo(px - 3.5, py + 3.5);
+            ctx.stroke();
+          }} else {{
+            const done = probedKeys.has(`${{p.ix}}:${{p.iy}}`);
+            ctx.beginPath();
+            ctx.arc(px, py, done ? 4.2 : 3.5, 0, Math.PI * 2);
+            ctx.fillStyle = done ? '#10b981' : '#0f172a';
+            ctx.fill();
+            ctx.strokeStyle = done ? '#a7f3d0' : '#38bdf8';
+            ctx.lineWidth = 1.3;
+            ctx.stroke();
+            if (!done) {{
+              ctx.fillStyle = '#7dd3fc';
+              ctx.font = '8px monospace';
+              ctx.textAlign = 'center';
+              ctx.fillText(String(p.seq || ''), px, py - 6);
+            }}
+          }}
+        }});
+      }}
+
+      // Spindle trail during live scan
+      if (Array.isArray(opts.trail) && opts.trail.length >= 2) {{
+        ctx.strokeStyle = 'rgba(250, 204, 21, 0.55)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        opts.trail.forEach((pt, idx) => {{
+          if (idx === 0) ctx.moveTo(tx(pt.x), ty(pt.y));
+          else ctx.lineTo(tx(pt.x), ty(pt.y));
+        }});
+        ctx.stroke();
+      }}
+
+      // Active probing/moving target reticle from heightmap_progress
+      const lp = opts.liveProg;
+      if (lp && lp.scanning && lp.target_x !== null && lp.target_x !== undefined && lp.target_y !== null && lp.target_y !== undefined) {{
+        const rx = tx(lp.target_x), ry = ty(lp.target_y);
+        const isProbing = lp.phase === 'probing';
+        ctx.strokeStyle = isProbing ? '#f59e0b' : '#38bdf8';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(rx, ry, 10, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillStyle = isProbing ? '#fcd34d' : '#7dd3fc';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(isProbing ? 'G38.2 ↓' : 'G0 →', rx + 12, ry - 4);
+      }}
+
+      // Live CNC Machine Spindle Head & Crosshairs
+      let pos = statusObj && (statusObj.wpos || statusObj.mpos);
+      if (!pos && lp && lp.scanning && lp.target_x !== null && lp.target_x !== undefined) {{
+        pos = [lp.target_x, lp.target_y, lp.target_z ?? 5.0];
+      }}
       if (pos) {{
         const px = tx(pos[0]), py = ty(pos[1]);
-        ctx.strokeStyle = 'rgba(34, 211, 238, 0.6)';
-        ctx.lineWidth = 1;
+        const isProbeActive = !!(lp && lp.scanning && lp.phase === 'probing');
+        // Gantry bridge & carriage crosshairs
+        ctx.strokeStyle = isProbeActive ? 'rgba(245, 158, 11, 0.72)' : 'rgba(34, 211, 238, 0.55)';
+        ctx.lineWidth = 1.2;
         ctx.beginPath();
         ctx.moveTo(px, ty(cncBedTravelY)); ctx.lineTo(px, ty(0));
         ctx.moveTo(tx(0), py); ctx.lineTo(tx(cncBedTravelX), py);
         ctx.stroke();
 
+        // Outer spindle collet collar
         ctx.beginPath();
-        ctx.arc(px, py, 5, 0, Math.PI * 2);
-        ctx.fillStyle = '#22d3ee';
+        ctx.arc(px, py, 9, 0, Math.PI * 2);
+        ctx.strokeStyle = isProbeActive ? '#f59e0b' : '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.stroke();
+
+        // Inner spindle tip dot
+        ctx.beginPath();
+        ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = isProbeActive ? '#fbbf24' : '#22d3ee';
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 1.5;
         ctx.stroke();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        const tag = `(${{Number(pos[0]).toFixed(1)}}, ${{Number(pos[1]).toFixed(1)}}, Z${{Number(pos[2] || 0).toFixed(2)}})`;
+        ctx.fillText(tag, Math.min(px + 12, W - zBarW - 140), Math.max(16, py - 10));
       }}
+
+      // Right-side Live Z-Height Gauge Bar
+      if (opts.showZBar) {{
+        const bx = W - zBarW + 4, bw = 14, by = pad + 12, bh = H - 2 * pad - 24;
+        ctx.fillStyle = '#0f172a';
+        ctx.strokeStyle = '#334155';
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeRect(bx, by, bw, bh);
+        const zTop = 10.0, zBot = -5.0;
+        const yForZ = (zv) => {{
+          const cl = Math.max(zBot, Math.min(zTop, zv));
+          return by + ((zTop - cl) / (zTop - zBot)) * bh;
+        }};
+        const yZero = yForZ(0);
+        ctx.strokeStyle = '#f59e0b';
+        ctx.beginPath(); ctx.moveTo(bx - 3, yZero); ctx.lineTo(bx + bw + 3, yZero); ctx.stroke();
+        ctx.fillStyle = '#94a3b8'; ctx.font = '8px monospace'; ctx.textAlign = 'center';
+        ctx.fillText('Z0', bx + bw / 2, yZero - 3);
+        const curZ = pos ? Number(pos[2] || 0) : 5.0;
+        const yCur = yForZ(curZ);
+        ctx.fillStyle = curZ < 0 ? '#f59e0b' : '#22d3ee';
+        ctx.fillRect(bx + 2, by, bw - 4, Math.max(3, yCur - by));
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText(`${{curZ.toFixed(1)}}`, bx + bw / 2, by + bh + 11);
+      }}
+    }}
+
+    function drawLiveBedToolCanvas(statusObj) {{
+      const canvas = document.getElementById('macro-live-bed-canvas');
+      if (!canvas) return;
+      _drawBedCanvasTo(canvas, statusObj, {{ height: 220 }});
+    }}
+
+    function openLiveHeightMapScannerModal() {{
+      const modal = document.getElementById('hm-live-scan-modal');
+      if (!modal) return runHeightMapScan();
+      if (typeof _syncHmPresetBadgeAndLimits === 'function') _syncHmPresetBadgeAndLimits();
+      syncLiveHmGridInputs(false);
+      _syncConductiveUiState();
+      updateProbePinBadges(window.lastMachineStatusPayload);
+      modal.classList.remove('hidden');
+      document.body.style.overflow = 'hidden';
+      renderLiveHmScanModalCanvas();
+      refreshLiveHmMachineStatus();
+      if (typeof initBridgeEventStream === 'function' && !bridgeEventSource) initBridgeEventStream();
+    }}
+
+    function closeLiveHeightMapScannerModal() {{
+      document.getElementById('hm-live-scan-modal')?.classList.add('hidden');
+      document.body.style.overflow = '';
+    }}
+
+    function setLiveHmModalView(mode) {{
+      liveHmModalState.viewMode = (mode === '3d') ? '3d' : '2d';
+      const b2 = document.getElementById('hml-view-2d');
+      const b3 = document.getElementById('hml-view-3d');
+      if (b2 && b3) {{
+        b2.className = liveHmModalState.viewMode === '2d'
+          ? 'px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer'
+          : 'px-2.5 py-1 bg-slate-800 text-slate-300 text-xs cursor-pointer';
+        b3.className = liveHmModalState.viewMode === '3d'
+          ? 'px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer'
+          : 'px-2.5 py-1 bg-slate-800 text-slate-300 text-xs cursor-pointer';
+      }}
+      renderLiveHmScanModalCanvas();
+    }}
+
+    function syncLiveHmGridInputs(fromModal = false) {{
+      const pairs = [['xmin', 25], ['xmax', 185], ['ymin', 25], ['ymax', 130], ['nx', 5], ['ny', 4], ['zmin', -3], ['feed', 60]];
+      pairs.forEach(([k, def]) => {{
+        const side = document.getElementById(`hm-${{k}}`);
+        const mod = document.getElementById(`hml-${{k}}`);
+        if (fromModal && side && mod) side.value = mod.value;
+        else if (!fromModal && side && mod) mod.value = side.value || def;
+      }});
+      const sideMethod = document.getElementById('hm-probe-method');
+      const modMethod = document.getElementById('hml-probe-method');
+      if (fromModal && sideMethod && modMethod) sideMethod.value = modMethod.value;
+      else if (!fromModal && sideMethod && modMethod) modMethod.value = sideMethod.value || 'conductive';
+      _syncConductiveUiState();
+      const chkGrid = document.getElementById('hml-show-grid');
+      const chkHolders = document.getElementById('hml-respect-holders');
+      if (chkGrid) liveHmModalState.showGrid = chkGrid.checked;
+      if (chkHolders) liveHmModalState.respectHolders = chkHolders.checked;
+      if (fromModal) renderLiveHmScanModalCanvas();
+    }}
+
+    function fitLiveHmModalToBed() {{
+      fitHeightMapGridToBed();
+      syncLiveHmGridInputs(false);
+      renderLiveHmScanModalCanvas();
+    }}
+
+    function fitLiveHmModalToCopper() {{
+      fitHeightMapGridToCopper();
+      syncLiveHmGridInputs(false);
+      renderLiveHmScanModalCanvas();
+    }}
+
+    function fitLiveHmModalToSafeOffset() {{
+      fitHeightMapGridToSafeOffset();
+      syncLiveHmGridInputs(false);
+      renderLiveHmScanModalCanvas();
+    }}
+
+    function fitLiveHmModalToCustom() {{
+      applyCustomHmPreset(true);
+      renderLiveHmScanModalCanvas();
+    }}
+
+    function appendLiveHmProbeLog(line) {{
+      const logEl = document.getElementById('hml-probe-log');
+      if (!logEl || !line) return;
+      const div = document.createElement('div');
+      div.className = 'text-[11px] font-mono leading-snug ' + (line.includes('[PRB:') ? 'text-emerald-300' : (line.includes('Skipped') ? 'text-slate-500' : 'text-cyan-200'));
+      div.textContent = `[${{new Date().toLocaleTimeString()}}] ${{line}}`;
+      logEl.appendChild(div);
+      while (logEl.children.length > 80) logEl.removeChild(logEl.firstChild);
+      logEl.scrollTop = logEl.scrollHeight;
+      const prbEl = document.getElementById('hml-last-prb');
+      if (prbEl && line.includes('[PRB:')) prbEl.innerText = line;
+    }}
+
+    async function refreshLiveHmMachineStatus() {{
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/fluidnc_status?ip=${{encodeURIComponent(fluidncTargetIp)}}${{machineQuerySuffix(true)}}`, {{ cache: 'no-store' }});
+        if (res.ok) {{
+          const d = await res.json();
+          applyFluidNCStatusPayload(d);
+        }}
+      }} catch (e) {{}}
+    }}
+
+    function renderLiveHmScanModalCanvas() {{
+      const modal = document.getElementById('hm-live-scan-modal');
+      if (!modal || modal.classList.contains('hidden')) return;
+      const canvas = document.getElementById('hm-live-machine-canvas');
+      if (!canvas) return;
+
+      const stObj = window.lastMachineStatusPayload || {{}};
+      const wposEl = document.getElementById('hml-wpos');
+      const mposEl = document.getElementById('hml-mpos');
+      const machPill = document.getElementById('hml-machine-pill');
+      const phaseEl = document.getElementById('hml-phase-text');
+      const progBar = document.getElementById('hml-progress-bar');
+      const statsEl = document.getElementById('hml-stats');
+
+      const wp = stObj.wpos || (liveHmModalState.liveProg && liveHmModalState.liveProg.wpos);
+      const mp = stObj.mpos || (liveHmModalState.liveProg && liveHmModalState.liveProg.mpos);
+      if (wposEl) wposEl.innerText = wp ? `X:${{Number(wp[0]).toFixed(2)}}  Y:${{Number(wp[1]).toFixed(2)}}  Z:${{Number(wp[2]).toFixed(2)}}` : '--';
+      if (mposEl) mposEl.innerText = mp ? `X:${{Number(mp[0]).toFixed(2)}}  Y:${{Number(mp[1]).toFixed(2)}}  Z:${{Number(mp[2]).toFixed(2)}}` : '--';
+      if (machPill) {{
+        const mName = activeMachineProfile ? activeMachineProfile.name : (stObj.machine_name || 'CNC Machine');
+        const stTxt = stObj.online ? `${{stObj.state || 'Online'}} (${{(stObj.transport_active || 'ws').toUpperCase()}})` : 'Offline';
+        machPill.innerText = `${{mName}} · ${{stTxt}}`;
+        machPill.className = stObj.online
+          ? 'px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono text-[11px] font-semibold'
+          : 'px-2 py-0.5 rounded-md bg-rose-500/20 text-rose-300 border border-rose-500/40 font-mono text-[11px] font-semibold';
+      }}
+
+      const gp = _getLiveHmGridParams();
+      const plan = _computePlannedSerpentinePoints(gp);
+      const activeCnt = plan.pts.filter(p => !p.skipped).length;
+      const lp = liveHmModalState.liveProg;
+      if (phaseEl && (!lp || !lp.scanning)) {{
+        phaseEl.innerText = `Live Machine Preview · ${{plan.pts.length}} grid pts (${{activeCnt}} probe, ${{plan.pts.length - activeCnt}} clamp keep-out)`;
+      }}
+      if (progBar) {{
+        const pct = (lp && lp.total > 0) ? Math.round((lp.current / lp.total) * 100) : (currentHeightmap && currentHeightmap.probed_count ? 100 : 0);
+        progBar.style.width = `${{pct}}%`;
+      }}
+      if (statsEl && currentHeightmap && currentHeightmap.points) {{
+        statsEl.innerText = `Pts: ${{currentHeightmap.probed_count || 0}} | Min Z: ${{Number(currentHeightmap.min_z || 0).toFixed(3)}} | Max Z: ${{Number(currentHeightmap.max_z || 0).toFixed(3)}} | ΔZ: ${{Number(currentHeightmap.range_mm || 0).toFixed(3)}} mm`;
+      }}
+
+      if (liveHmModalState.viewMode === '3d') {{
+        let meshObj = currentHeightmap;
+        if (!meshObj || !Array.isArray(meshObj.points) || !meshObj.points.length) {{
+          meshObj = {{
+            x_min: plan.xs.length ? Math.min(...plan.xs) : gp.xMin,
+            x_max: plan.xs.length ? Math.max(...plan.xs) : gp.xMax,
+            y_min: plan.ys.length ? Math.min(...plan.ys) : gp.yMin,
+            y_max: plan.ys.length ? Math.max(...plan.ys) : gp.yMax,
+            nx: gp.nx,
+            ny: gp.ny,
+            xs: plan.xs,
+            ys: plan.ys,
+            probed_count: 0,
+            min_z: 0,
+            max_z: 0,
+            range_mm: 0,
+            scanned_at: 'Planned 3D Preview',
+            is_planned_preview: true,
+            points: plan.pts.map(p => ({{ ...p, z: 0, dz: p.skipped ? null : 0 }})),
+          }};
+        }}
+        _renderHeightMapToCanvas(canvas, meshObj, '3d', null, 420);
+      }} else {{
+        _drawBedCanvasTo(canvas, stObj, {{
+          height: 420,
+          defaultW: 640,
+          showGridTicks: true,
+          showZBar: true,
+          showPlannedGrid: liveHmModalState.showGrid,
+          showHeatmapOverlay: true,
+          plannedPoints: (lp && lp.scanning && Array.isArray(lp.planned_points) && lp.planned_points.length) ? lp.planned_points : plan.pts,
+          hmObj: currentHeightmap,
+          liveProg: lp,
+          trail: liveHmModalState.trail,
+        }});
+      }}
+    }}
+
+    function applyHeightMapScanProgress(prog) {{
+      if (!prog || !prog.points) return;
+      liveHmModalState.liveProg = prog;
+      liveHmModalState.scanning = !!prog.scanning;
+      const stEl = document.getElementById('hm-status');
+      const abortBtn = document.getElementById('btn-hm-abort');
+      const modalAbort = document.getElementById('hm-live-abort-btn');
+      const modalStart = document.getElementById('hm-live-start-btn');
+      const phaseEl = document.getElementById('hml-phase-text');
+
+      if (abortBtn) abortBtn.classList.toggle('hidden', !prog.scanning);
+      if (modalAbort) modalAbort.classList.toggle('hidden', !prog.scanning);
+      if (modalStart) {{
+        modalStart.disabled = !!prog.scanning;
+        modalStart.classList.toggle('opacity-50', !!prog.scanning);
+      }}
+      if (stEl && prog.message) stEl.innerText = prog.message;
+      if (phaseEl && prog.message) phaseEl.innerText = prog.message;
+      if (prog.latest_prb_raw) appendLiveHmProbeLog(prog.latest_prb_raw);
+      else if (prog.message && (prog.phase === 'moving' || prog.phase === 'skipped')) appendLiveHmProbeLog(prog.message);
+
+      if (prog.target_x !== null && prog.target_x !== undefined && prog.target_y !== null && prog.target_y !== undefined) {{
+        recordLiveHmTrailPoint(prog.target_x, prog.target_y, prog.target_z ?? 5.0);
+      }}
+      if (prog.wpos || prog.mpos) {{
+        window.lastMachineStatusPayload = Object.assign({{}}, window.lastMachineStatusPayload || {{}}, {{
+          online: true,
+          wpos: prog.wpos || window.lastMachineStatusPayload?.wpos,
+          mpos: prog.mpos || window.lastMachineStatusPayload?.mpos,
+        }});
+      }}
+
+      const validZs = prog.points.filter(p => p.z !== null && !p.skipped).map(p => p.z);
+      const meanZ = validZs.length ? (validZs.reduce((a, b) => a + b, 0) / validZs.length) : 0;
+      const zRef = (prog.datum_mode === 'copper_z0') ? 0 : meanZ;
+      const livePts = prog.points.map(p => ({{
+        ...p,
+        dz: p.z !== null ? (p.z - zRef) : null,
+      }}));
+      if (typeof prog.probe_triggered === 'boolean' || prog.pins !== undefined) {{
+        updateProbePinBadges({{ online: true, pins: prog.pins || '', probe_triggered: !!prog.probe_triggered }});
+      }}
+      currentHeightmap = {{
+        scanned_at: prog.probe_method === 'conductive' ? 'Live Conductive Scan...' : 'Live WS Scan...',
+        probe_method: prog.probe_method || 'conductive',
+        datum_mode: prog.datum_mode || 'mean',
+        x_min: prog.xs && prog.xs.length ? Math.min(...prog.xs) : Number(document.getElementById('hm-xmin')?.value || 25),
+        x_max: prog.xs && prog.xs.length ? Math.max(...prog.xs) : Number(document.getElementById('hm-xmax')?.value || 185),
+        y_min: prog.ys && prog.ys.length ? Math.min(...prog.ys) : Number(document.getElementById('hm-ymin')?.value || 25),
+        y_max: prog.ys && prog.ys.length ? Math.max(...prog.ys) : Number(document.getElementById('hm-ymax')?.value || 130),
+        nx: prog.nx || 5,
+        ny: prog.ny || 4,
+        xs: prog.xs || [],
+        ys: prog.ys || [],
+        probed_count: prog.probed_count || validZs.length,
+        min_z: validZs.length ? Math.min(...validZs) : 0,
+        max_z: validZs.length ? Math.max(...validZs) : 0,
+        range_mm: validZs.length >= 2 ? (Math.max(...validZs) - Math.min(...validZs)) : 0,
+        points: livePts,
+      }};
+      renderHeightMap();
+      renderLiveHmScanModalCanvas();
+    }}
+
+    async function abortHeightMapScan() {{
+      try {{
+        await fetch(`${{getApiBase()}}/api/heightmap_scan/abort`, {{
+          method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{}}))
+        }});
+      }} catch (e) {{}}
+    }}
+
+    let _conductiveConfirmResolver = null;
+
+    function _updateConductiveConfirmBtn() {{
+      const g = !!document.getElementById('cp-chk-ground')?.checked;
+      const t = !!document.getElementById('cp-chk-trigger')?.checked;
+      const btn = document.getElementById('cp-confirm-proceed');
+      if (btn) {{
+        const ready = g && t;
+        btn.disabled = !ready;
+        btn.classList.toggle('opacity-40', !ready);
+        btn.classList.toggle('cursor-not-allowed', !ready);
+      }}
+    }}
+
+    function resolveConductiveProbeConfirm(confirmed) {{
+      const modal = document.getElementById('conductive-probe-confirm-modal');
+      if (modal) modal.classList.add('hidden');
+      const fn = _conductiveConfirmResolver;
+      _conductiveConfirmResolver = null;
+      if (typeof fn === 'function') fn(Boolean(confirmed));
+    }}
+
+    async function confirmConductiveProbeSetup(actionLabel = 'Conductive Copper Probing') {{
+      const modal = document.getElementById('conductive-probe-confirm-modal');
+      if (!modal) {{
+        return window.confirm(
+          `${{actionLabel}}\\n\\nHave you grounded the tool bit (GND clip) and connected the probe trigger clip to the copper sheet (with bit clear & spindle OFF)?`
+        );
+      }}
+      if (typeof _conductiveConfirmResolver === 'function') {{
+        resolveConductiveProbeConfirm(false);
+      }}
+      const lbl = document.getElementById('cp-action-label');
+      if (lbl) lbl.innerText = actionLabel;
+      const chkG = document.getElementById('cp-chk-ground');
+      const chkT = document.getElementById('cp-chk-trigger');
+      if (chkG) chkG.checked = false;
+      if (chkT) chkT.checked = false;
+      _updateConductiveConfirmBtn();
+      modal.classList.remove('hidden');
+      // Refresh live [Pn] pin continuity indicator without blocking user input
+      testConductiveProbePin().catch(() => {{}});
+      return new Promise(resolve => {{
+        _conductiveConfirmResolver = resolve;
+      }});
     }}
 
     async function runHeightMapScan() {{
       const btn = document.getElementById('btn-hm-scan');
+      const abortBtn = document.getElementById('btn-hm-abort');
+      const modalStart = document.getElementById('hm-live-start-btn');
+      const modalAbort = document.getElementById('hm-live-abort-btn');
       const st = document.getElementById('hm-status');
+      const phaseEl = document.getElementById('hml-phase-text');
+      const gp = _getLiveHmGridParams();
+      const isCond = gp.probeMethod === 'conductive';
+
+      if (isCond) {{
+        const okCond = await confirmConductiveProbeSetup('Conductive Copper Bed-Mesh Scan');
+        if (!okCond) {{
+          if (st) st.innerText = 'Conductive scan cancelled — connect bit ground & copper trigger clips first.';
+          if (phaseEl) phaseEl.innerText = 'Scan cancelled — verify bit ground & copper trigger connections';
+          return;
+        }}
+      }}
+
+      liveHmModalState.trail = [];
+      liveHmModalState.scanning = true;
       if (btn) {{ btn.disabled = true; btn.classList.add('opacity-50'); }}
-      if (st) st.innerText = 'Scanning bed height map (G38.2)...';
+      if (abortBtn) abortBtn.classList.remove('hidden');
+      if (modalStart) {{ modalStart.disabled = true; modalStart.classList.add('opacity-50'); }}
+      if (modalAbort) modalAbort.classList.remove('hidden');
+      if (st) st.innerText = isCond ? 'Connecting bridge & running conductive copper scan (M5 + G38.2)...' : 'Connecting WebSocket & probing bed mesh (G38.2)...';
+      if (phaseEl) phaseEl.innerText = isCond ? 'Spindle OFF (M5) · Checking clip continuity...' : 'Connecting WebSocket & preparing spindle safe Z...';
+      appendLiveHmProbeLog(isCond ? 'Starting Conductive Copper bed-mesh scan (2-tap + open-pin guard)...' : 'Starting WebSocket mesh bed scan...');
+
       const payload = getSelectedMachinePayload({{
-        x_min: Number(document.getElementById('hm-xmin').value || 25),
-        x_max: Number(document.getElementById('hm-xmax').value || 185),
-        y_min: Number(document.getElementById('hm-ymin').value || 25),
-        y_max: Number(document.getElementById('hm-ymax').value || 130),
-        nx: Number(document.getElementById('hm-nx').value || 5),
-        ny: Number(document.getElementById('hm-ny').value || 4),
-        probe_min_z: Number(document.getElementById('hm-zmin').value || -3),
-        feed: Number(document.getElementById('hm-feed').value || 60),
+        x_min: gp.xMin,
+        x_max: gp.xMax,
+        y_min: gp.yMin,
+        y_max: gp.yMax,
+        nx: gp.nx,
+        ny: gp.ny,
+        probe_min_z: gp.zMin,
+        feed: gp.feed,
         safe_z: 5.0,
-        half: 'front'
+        half: 'front',
+        respect_holders: liveHmModalState.respectHolders,
+        probe_method: gp.probeMethod,
+        hop_z: gp.hopZ,
+        search_depth_mm: gp.searchZ,
+        double_tap: gp.doubleTap,
+        fine_feed: gp.fineFeed,
+        retract_mm: gp.retractMm,
+        zero_on_first: gp.zeroOnFirst,
+        skip_homing: gp.skipHoming,
+        offset_x: gp.offsetX,
+        offset_y: gp.offsetY,
+        preset_mode: gp.presetMode,
+        max_nx: gp.maxNx,
+        max_ny: gp.maxNy,
+        max_search_depth_mm: gp.maxSearchZ,
+        min_probe_z: gp.minProbeZ,
+        max_feed: gp.maxFeed,
       }});
+      if (hmScanPollTimer) clearInterval(hmScanPollTimer);
+      hmScanPollTimer = setInterval(async () => {{
+        try {{
+          const pr = await fetch(`${{getApiBase()}}/api/heightmap_scan/status${{machineQuerySuffix(false)}}`, {{ cache: 'no-store' }});
+          if (pr.ok) {{
+            const pd = await pr.json();
+            if (pd.scan_state && pd.scan_state.scanning) applyHeightMapScanProgress(pd.scan_state);
+          }}
+        }} catch (e) {{}}
+      }}, 350);
       try {{
         const res = await fetch(`${{getApiBase()}}/api/heightmap_scan`, {{
           method: 'POST', headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify(payload)
         }});
         const d = await res.json();
-        if (d.success) {{
+        liveHmModalState.scanning = false;
+        liveHmModalState.liveProg = null;
+        if (d.points) {{
           currentHeightmap = d;
-          if (st) st.innerText = `Scanned ${{d.probed_count}} pts | Warpage: ${{d.range_mm}} mm`;
+          if (Array.isArray(d.saved_heightmaps)) savedHeightmapsList = d.saved_heightmaps;
+          renderSavedHeightmapDropdown();
           renderHeightMap();
+          renderLiveHmScanModalCanvas();
+        }}
+        if (d.success) {{
+          const doneTxt = `Saved Mesh [${{d.heightmap_id || 'HM'}}]: ${{d.probed_count}} pts | ΔZ ${{d.range_mm}} mm`;
+          if (st) st.innerText = doneTxt;
+          if (phaseEl) phaseEl.innerText = doneTxt;
+          appendLiveHmProbeLog(doneTxt);
         }} else {{
-          if (st) st.innerText = 'Scan failed: ' + (d.error || 'Unknown error');
+          const errTxt = d.aborted ? `Aborted (${{d.probed_count || 0}} pts saved)` : ('Scan failed: ' + (d.error || 'Unknown error'));
+          if (st) st.innerText = errTxt;
+          if (phaseEl) phaseEl.innerText = errTxt;
+          appendLiveHmProbeLog(errTxt);
         }}
       }} catch (e) {{
+        liveHmModalState.scanning = false;
         if (st) st.innerText = 'Scan error: ' + e;
+        if (phaseEl) phaseEl.innerText = 'Scan error: ' + e;
       }} finally {{
+        if (hmScanPollTimer) {{ clearInterval(hmScanPollTimer); hmScanPollTimer = null; }}
         if (btn) {{ btn.disabled = false; btn.classList.remove('opacity-50'); }}
+        if (abortBtn) abortBtn.classList.add('hidden');
+        if (modalStart) {{ modalStart.disabled = false; modalStart.classList.remove('opacity-50'); }}
+        if (modalAbort) modalAbort.classList.add('hidden');
       }}
+    }}
+
+    let hm3dCamera = {{ yaw: -0.68, pitch: 0.58, zoom: 1.0 }};
+
+    function _attachHm3dInteraction(canvas) {{
+      if (!canvas || canvas.dataset.hm3dBound === '1') return;
+      canvas.dataset.hm3dBound = '1';
+      let dragging = false;
+      let lastX = 0, lastY = 0;
+
+      const redrawActive = () => {{
+        if (canvas.id === 'hm-live-machine-canvas' && typeof renderLiveHmScanModalCanvas === 'function') {{
+          renderLiveHmScanModalCanvas();
+        }} else if (typeof renderHeightMap === 'function') {{
+          renderHeightMap();
+        }}
+      }};
+
+      const is3dActive = () => (canvas.id === 'hm-live-machine-canvas')
+        ? (typeof liveHmModalState !== 'undefined' && liveHmModalState.viewMode === '3d')
+        : (hmViewMode === '3d');
+
+      canvas.addEventListener('mousedown', (e) => {{
+        if (!is3dActive()) return;
+        dragging = true;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        canvas.style.cursor = 'grabbing';
+      }});
+
+      window.addEventListener('mousemove', (e) => {{
+        if (!dragging) return;
+        const dx = e.clientX - lastX;
+        const dy = e.clientY - lastY;
+        lastX = e.clientX;
+        lastY = e.clientY;
+        hm3dCamera.yaw += dx * 0.01;
+        hm3dCamera.pitch = Math.max(0.12, Math.min(1.48, hm3dCamera.pitch + dy * 0.01));
+        redrawActive();
+      }});
+
+      window.addEventListener('mouseup', () => {{
+        if (dragging) {{
+          dragging = false;
+          canvas.style.cursor = is3dActive() ? 'grab' : '';
+        }}
+      }});
+
+      canvas.addEventListener('mousemove', (e) => {{
+        if (dragging || !is3dActive()) return;
+        const rect = canvas.getBoundingClientRect();
+        canvas._hmHoverPt = {{
+          x: (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width)),
+          y: (e.clientY - rect.top) * (canvas.height / Math.max(1, rect.height)),
+        }};
+        canvas.style.cursor = 'grab';
+        redrawActive();
+      }});
+
+      canvas.addEventListener('mouseleave', () => {{
+        if (canvas._hmHoverPt) {{
+          canvas._hmHoverPt = null;
+          if (is3dActive()) redrawActive();
+        }}
+      }});
+
+      canvas.addEventListener('wheel', (e) => {{
+        if (!is3dActive()) return;
+        e.preventDefault();
+        const f = (e.deltaY < 0) ? 1.1 : 0.9;
+        hm3dCamera.zoom = Math.max(0.55, Math.min(2.6, hm3dCamera.zoom * f));
+        redrawActive();
+      }}, {{ passive: false }});
+
+      canvas.addEventListener('dblclick', () => {{
+        if (!is3dActive()) return;
+        hm3dCamera = {{ yaw: -0.68, pitch: 0.58, zoom: 1.0 }};
+        redrawActive();
+      }});
     }}
 
     function setHeightMapMode(mode) {{
-      hmViewMode = mode;
-      document.getElementById('hm-mode-2d').className = mode === '2d'
-        ? 'px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer'
-        : 'px-2.5 py-1 bg-slate-800 text-slate-300 text-xs cursor-pointer';
-      document.getElementById('hm-mode-3d').className = mode === '3d'
-        ? 'px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer'
-        : 'px-2.5 py-1 bg-slate-800 text-slate-300 text-xs cursor-pointer';
+      hmViewMode = (mode === '3d') ? '3d' : '2d';
+      const b2 = document.getElementById('hm-mode-2d');
+      const b3 = document.getElementById('hm-mode-3d');
+      if (b2) b2.className = hmViewMode === '2d'
+        ? 'px-2 py-0.5 bg-cyan-600 text-white font-semibold text-[11px] cursor-pointer'
+        : 'px-2 py-0.5 bg-slate-800 text-slate-300 text-[11px] cursor-pointer';
+      if (b3) b3.className = hmViewMode === '3d'
+        ? 'px-2 py-0.5 bg-cyan-600 text-white font-semibold text-[11px] cursor-pointer'
+        : 'px-2 py-0.5 bg-slate-800 text-slate-300 text-[11px] cursor-pointer';
       renderHeightMap();
     }}
 
-    function _hmColor(dz, halfSpan) {{
+    function _hmColor(dz, halfSpan, alpha = 1.0) {{
       const t = halfSpan > 1e-5 ? Math.max(-1, Math.min(1, dz / halfSpan)) : 0;
+      let r, g, b;
       if (t < 0) {{
         const u = 1 + t;
-        const r = Math.round(30 + u * 20);
-        const g = Math.round(120 + u * 110);
-        const b = Math.round(240 - u * 80);
-        return `rgb(${{r}},${{g}},${{b}})`;
+        r = Math.round(30 + u * 20);
+        g = Math.round(120 + u * 110);
+        b = Math.round(240 - u * 80);
       }} else {{
-        const r = Math.round(50 + t * 195);
-        const g = Math.round(230 - t * 160);
-        const b = Math.round(160 - t * 110);
-        return `rgb(${{r}},${{g}},${{b}})`;
+        r = Math.round(50 + t * 195);
+        g = Math.round(230 - t * 160);
+        b = Math.round(160 - t * 110);
       }}
+      return alpha < 1.0 ? `rgba(${{r}},${{g}},${{b}},${{alpha}})` : `rgb(${{r}},${{g}},${{b}})`;
     }}
 
-    function renderHeightMap() {{
-      const canvas = document.getElementById('hm-canvas');
-      const stats = document.getElementById('hm-stats');
+    function _renderHeightMapToCanvas(canvas, hm, mode = '2d', stats = null, canvasH = 360) {{
       if (!canvas) return;
+      _attachHm3dInteraction(canvas);
       const ctx = canvas.getContext('2d');
-      const W = canvas.width = canvas.clientWidth || 640;
-      const H = canvas.height = 360;
+      const W = canvas.width = Math.max(280, canvas.clientWidth || 640);
+      const H = canvas.height = Math.max(180, canvasH || canvas.clientHeight || 360);
+      canvas.style.cursor = (mode === '3d') ? 'grab' : 'default';
       ctx.fillStyle = '#070a10';
       ctx.fillRect(0, 0, W, H);
 
-      if (!currentHeightmap || !currentHeightmap.points || !currentHeightmap.points.length) {{
+      if (!hm || !Array.isArray(hm.points) || !hm.points.length) {{
         ctx.fillStyle = '#64748b';
         ctx.font = '12px monospace';
         ctx.textAlign = 'center';
-        ctx.fillText('No height map scanned yet. Configure grid and click Scan Bed.', W / 2, H / 2);
+        ctx.fillText('No height map scanned yet. Click Scan Copper (Conductive) to probe.', W / 2, H / 2);
         return;
       }}
 
-      const hm = currentHeightmap;
+      const fmtN = (v, d = 3) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : (0).toFixed(d);
+      const rawPoints = hm.points.map(p => {{
+        const dzN = (p.dz !== null && p.dz !== undefined && Number.isFinite(Number(p.dz))) ? Number(p.dz) : null;
+        const zN = (p.z !== null && p.z !== undefined && Number.isFinite(Number(p.z))) ? Number(p.z) : null;
+        return {{ ...p, x: Number(p.x), y: Number(p.y), dz: dzN, z: zN }};
+      }}).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+
+      const probedPts = rawPoints.filter(p => p.dz !== null && !p.skipped);
+      const fallbackZs = probedPts.length ? probedPts.map(p => p.dz) : rawPoints.filter(p => p.z !== null && !p.skipped).map(p => p.z);
+      const meanFallbackZ = fallbackZs.length ? (fallbackZs.reduce((a, b) => a + b, 0) / fallbackZs.length) : 0;
+      const pts = rawPoints.map(p => ({{
+        ...p,
+        dz: (p.dz !== null) ? p.dz : ((p.z !== null && !p.skipped) ? (p.z - meanFallbackZ) : null),
+      }}));
+      const validPts = pts.filter(p => p.dz !== null && !p.skipped);
+      const minDz = validPts.length ? Math.min(...validPts.map(p => p.dz)) : 0;
+      const maxDz = validPts.length ? Math.max(...validPts.map(p => p.dz)) : 0;
+      const rangeDz = validPts.length >= 2 ? (maxDz - minDz) : 0;
+      const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
+
       if (stats) {{
-        stats.innerText = `Pts: ${{hm.probed_count}} | Min: ${{hm.min_z.toFixed(3)}}mm | Max: ${{hm.max_z.toFixed(3)}}mm | ΔZ: ${{hm.range_mm.toFixed(3)}}mm (${{hm.scanned_at}})`;
+        const cnt = Number(hm.probed_count ?? validPts.length);
+        const minOut = Number.isFinite(Number(hm.min_z)) ? hm.min_z : minDz;
+        const maxOut = Number.isFinite(Number(hm.max_z)) ? hm.max_z : maxDz;
+        const rngOut = Number.isFinite(Number(hm.range_mm)) ? hm.range_mm : rangeDz;
+        stats.innerHTML = `<span id="hm-status">Pts: ${{cnt}} | Min: ${{fmtN(minOut)}}mm | Max: ${{fmtN(maxOut)}}mm | &Delta;Z: ${{fmtN(rngOut)}}mm (${{hm.scanned_at || '--'}})</span>`;
       }}
 
-      const validPts = hm.points.filter(p => p.dz !== null && !p.skipped);
-      const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
       const pad = 42;
+      const xs = (Array.isArray(hm.xs) && hm.xs.length >= 2)
+        ? hm.xs.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+        : [...new Set(pts.map(p => p.x))].sort((a, b) => a - b);
+      const ys = (Array.isArray(hm.ys) && hm.ys.length >= 2)
+        ? hm.ys.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+        : [...new Set(pts.map(p => p.y))].sort((a, b) => a - b);
 
-      if (hmViewMode === '2d') {{
+      if (mode === '2d') {{
         const uw = W - 2 * pad;
         const uh = H - 2 * pad;
-        const cw = uw / Math.max(1, hm.nx);
-        const ch = uh / Math.max(1, hm.ny);
-        const xs = [...new Set(hm.points.map(p => p.x))].sort((a, b) => a - b);
-        const ys = [...new Set(hm.points.map(p => p.y))].sort((a, b) => a - b);
+        const cw = uw / Math.max(1, xs.length || hm.nx || 1);
+        const ch = uh / Math.max(1, ys.length || hm.ny || 1);
 
-        hm.points.forEach(p => {{
-          const ix = xs.indexOf(p.x);
-          const iy = ys.indexOf(p.y);
+        pts.forEach(p => {{
+          let ix = (Number.isInteger(p.ix) && p.ix >= 0 && p.ix < xs.length) ? p.ix : xs.indexOf(p.x);
+          let iy = (Number.isInteger(p.iy) && p.iy >= 0 && p.iy < ys.length) ? p.iy : ys.indexOf(p.y);
+          if (ix < 0) ix = xs.reduce((best, xv, idx) => Math.abs(xv - p.x) < Math.abs(xs[best] - p.x) ? idx : best, 0);
+          if (iy < 0) iy = ys.reduce((best, yv, idx) => Math.abs(yv - p.y) < Math.abs(ys[best] - p.y) ? idx : best, 0);
           const rx = pad + ix * cw;
           const ry = H - pad - (iy + 1) * ch;
           ctx.fillStyle = p.skipped ? '#1e293b' : (p.dz === null ? '#3f1d2b' : _hmColor(p.dz, maxAbs));
@@ -9906,30 +12604,210 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           if (p.skipped || p.dz === null) ctx.fillStyle = '#94a3b8';
           ctx.fillText(lbl, rx + cw / 2, ry + ch / 2 + 3);
         }});
-      }} else {{
-        // 3D Isometric Mesh
-        const cx = W / 2, cy = H / 2 + 35;
-        const scale = Math.min(W, H) * 0.0022;
-        const zScale = 80.0 / maxAbs;
-        const proj = (x, y, dz) => {{
-          const nx0 = (x - (hm.x_min + hm.x_max) / 2) * scale;
-          const ny0 = (y - (hm.y_min + hm.y_max) / 2) * scale;
-          const sx = cx + (nx0 - ny0) * 120;
-          const sy = cy + (nx0 + ny0) * 60 - (dz || 0) * zScale;
-          return [sx, sy];
-        }};
-        hm.points.forEach(p => {{
-          const [sx, sy] = proj(p.x, p.y, p.dz || 0);
-          ctx.beginPath();
-          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
-          ctx.fillStyle = p.skipped ? '#475569' : (p.dz === null ? '#ef4444' : _hmColor(p.dz, maxAbs));
-          ctx.fill();
-          ctx.fillStyle = '#cbd5e1';
-          ctx.font = '10px monospace';
-          ctx.textAlign = 'center';
-          if (p.dz !== null) ctx.fillText((p.dz >= 0 ? '+' : '') + p.dz.toFixed(2), sx, sy - 8);
-        }});
+        return;
       }}
+
+      // 3D Bed Relief Mesh (normalized camera-space projection + Painter's surface quads + drag/zoom)
+      const xMin = Number.isFinite(Number(hm.x_min)) ? Number(hm.x_min) : (xs.length ? xs[0] : 0);
+      const xMax = Number.isFinite(Number(hm.x_max)) ? Number(hm.x_max) : (xs.length ? xs[xs.length - 1] : xMin + 100);
+      const yMin = Number.isFinite(Number(hm.y_min)) ? Number(hm.y_min) : (ys.length ? ys[0] : 0);
+      const yMax = Number.isFinite(Number(hm.y_max)) ? Number(hm.y_max) : (ys.length ? ys[ys.length - 1] : yMin + 100);
+      const spanX = Math.max(1.0, xMax - xMin);
+      const spanY = Math.max(1.0, yMax - yMin);
+      const maxSpan = Math.max(spanX, spanY, 1.0);
+      const cxWorld = (xMin + xMax) / 2;
+      const cyWorld = (yMin + yMax) / 2;
+
+      const cosY = Math.cos(hm3dCamera.yaw), sinY = Math.sin(hm3dCamera.yaw);
+      const sinP = Math.sin(hm3dCamera.pitch), cosP = Math.cos(hm3dCamera.pitch);
+      const zBarW = 36;
+      const centerX = (W - zBarW) / 2;
+      const centerY = H / 2 + 8;
+      const fitR = Math.min(W - zBarW - 44, H - 36) * 0.72 * (hm3dCamera.zoom || 1.0);
+      const zAmp = 0.28;
+
+      const proj3 = (x, y, dzVal) => {{
+        const u = (x - cxWorld) / maxSpan;
+        const v = (y - cyWorld) / maxSpan;
+        const w = (validPts.length && maxAbs > 1e-6) ? ((dzVal || 0) / maxAbs) * zAmp : 0;
+        const rx = u * cosY - v * sinY;
+        const ry = u * sinY + v * cosY;
+        const sx = centerX + rx * fitR;
+        const sy = centerY - (ry * sinP + w * cosP) * fitR;
+        const depth = ry * cosP - w * sinP;
+        return {{ sx, sy, depth }};
+      }};
+
+      // 1. Subtle Z=0 Datum Reference Grid Plane
+      ctx.save();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.24)';
+      ctx.lineWidth = 0.9;
+      ctx.setLineDash([4, 3]);
+      const pBL = proj3(xMin, yMin, 0), pBR = proj3(xMax, yMin, 0);
+      const pTR = proj3(xMax, yMax, 0), pTL = proj3(xMin, yMax, 0);
+      ctx.beginPath();
+      ctx.moveTo(pBL.sx, pBL.sy); ctx.lineTo(pBR.sx, pBR.sy);
+      ctx.lineTo(pTR.sx, pTR.sy); ctx.lineTo(pTL.sx, pTL.sy);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.restore();
+
+      // Axis corner labels on Z=0 plane
+      ctx.fillStyle = '#64748b';
+      ctx.font = '9px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText(`(${{xMin.toFixed(0)}},${{yMin.toFixed(0)}})`, pBL.sx, pBL.sy + 12);
+      ctx.fillText(`(${{xMax.toFixed(0)}},${{yMax.toFixed(0)}})`, pTR.sx, pTR.sy - 6);
+
+      // 2. Build 2D matrix [iy][ix] for continuous relief mesh faces
+      const nxG = xs.length, nyG = ys.length;
+      const grid = Array.from({{ length: nyG }}, () => Array(nxG).fill(null));
+      pts.forEach(p => {{
+        let ix = (Number.isInteger(p.ix) && p.ix >= 0 && p.ix < nxG) ? p.ix : xs.indexOf(p.x);
+        let iy = (Number.isInteger(p.iy) && p.iy >= 0 && p.iy < nyG) ? p.iy : ys.indexOf(p.y);
+        if (ix < 0) ix = xs.reduce((b, xv, i) => Math.abs(xv - p.x) < Math.abs(xs[b] - p.x) ? i : b, 0);
+        if (iy < 0) iy = ys.reduce((b, yv, i) => Math.abs(yv - p.y) < Math.abs(ys[b] - p.y) ? i : b, 0);
+        if (grid[iy]) grid[iy][ix] = p;
+      }});
+
+      const quads = [];
+      for (let iy = 0; iy < nyG - 1; iy++) {{
+        for (let ix = 0; ix < nxG - 1; ix++) {{
+          const c00 = grid[iy][ix], c10 = grid[iy][ix + 1];
+          const c11 = grid[iy + 1][ix + 1], c01 = grid[iy + 1][ix];
+          if (!c00 && !c10 && !c11 && !c01) continue;
+          const corners = [
+            {{ pt: c00, x: xs[ix], y: ys[iy] }},
+            {{ pt: c10, x: xs[ix + 1], y: ys[iy] }},
+            {{ pt: c11, x: xs[ix + 1], y: ys[iy + 1] }},
+            {{ pt: c01, x: xs[ix], y: ys[iy + 1] }},
+          ];
+          const validC = corners.filter(c => c.pt && c.pt.dz !== null && !c.pt.skipped);
+          const anySkipped = corners.some(c => c.pt && c.pt.skipped);
+          const avgDz = validC.length ? (validC.reduce((s, c) => s + c.pt.dz, 0) / validC.length) : 0;
+          const pVerts = corners.map(c => {{
+            const zVal = (c.pt && c.pt.dz !== null && !c.pt.skipped) ? c.pt.dz : avgDz;
+            return proj3(c.x, c.y, zVal);
+          }});
+          const depth = pVerts.reduce((s, v) => s + v.depth, 0) / 4;
+          quads.push({{ pVerts, depth, avgDz, validCount: validC.length, anySkipped }});
+        }}
+      }}
+      quads.sort((a, b) => b.depth - a.depth);
+
+      quads.forEach(q => {{
+        const [v0, v1, v2, v3] = q.pVerts;
+        ctx.beginPath();
+        ctx.moveTo(v0.sx, v0.sy); ctx.lineTo(v1.sx, v1.sy);
+        ctx.lineTo(v2.sx, v2.sy); ctx.lineTo(v3.sx, v3.sy);
+        ctx.closePath();
+        if (q.validCount >= 2) {{
+          ctx.fillStyle = _hmColor(q.avgDz, maxAbs, hm.is_planned_preview ? 0.25 : 0.72);
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.42)';
+          ctx.lineWidth = 0.8;
+        }} else {{
+          ctx.fillStyle = q.anySkipped ? 'rgba(51, 65, 85, 0.22)' : 'rgba(30, 41, 59, 0.28)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(100, 116, 139, 0.32)';
+          ctx.lineWidth = 0.6;
+        }}
+        ctx.stroke();
+      }});
+
+      // 3. Stems + Probed Vertices (depth-sorted) + Hover Pick
+      const hover = canvas._hmHoverPt;
+      let nearestHover = null;
+      let bestDist2 = 16 * 16;
+
+      const projPts = pts.map(p => {{
+        const dzVal = (p.dz !== null && !p.skipped) ? p.dz : 0;
+        const p3 = proj3(p.x, p.y, dzVal);
+        const p0 = proj3(p.x, p.y, 0);
+        return {{ p, p3, p0, dzVal }};
+      }}).sort((a, b) => b.p3.depth - a.p3.depth);
+
+      projPts.forEach(item => {{
+        const {{ p, p3, p0 }} = item;
+        if (hover) {{
+          const d2 = (hover.x - p3.sx) ** 2 + (hover.y - p3.sy) ** 2;
+          if (d2 < bestDist2) {{
+            bestDist2 = d2;
+            nearestHover = item;
+          }}
+        }}
+        if (p.dz !== null && !p.skipped && Math.abs(p.dz) > 1e-4) {{
+          ctx.beginPath();
+          ctx.moveTo(p0.sx, p0.sy);
+          ctx.lineTo(p3.sx, p3.sy);
+          ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+          ctx.lineWidth = 0.8;
+          ctx.stroke();
+        }}
+        ctx.beginPath();
+        ctx.arc(p3.sx, p3.sy, p.skipped ? 3.2 : 3.8, 0, Math.PI * 2);
+        ctx.fillStyle = p.skipped ? '#64748b' : (p.dz === null ? '#ef4444' : _hmColor(p.dz, maxAbs));
+        ctx.fill();
+        ctx.strokeStyle = '#090d16';
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+        if (pts.length <= 42 && p.dz !== null && !p.skipped && !hm.is_planned_preview) {{
+          ctx.fillStyle = '#e2e8f0';
+          ctx.font = '9px monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText((p.dz >= 0 ? '+' : '') + p.dz.toFixed(2), p3.sx, p3.sy - 6);
+        }}
+      }});
+
+      if (nearestHover) {{
+        const {{ p, p3 }} = nearestHover;
+        ctx.beginPath();
+        ctx.arc(p3.sx, p3.sy, 6.5, 0, Math.PI * 2);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        const dzTxt = p.skipped ? 'CLAMP KEEP-OUT' : (p.dz === null ? 'UNPROBED' : `${{p.dz >= 0 ? '+' : ''}}${{p.dz.toFixed(3)}}mm`);
+        const mzTxt = (p.mz !== null && p.mz !== undefined) ? ` · MPosZ:${{Number(p.mz).toFixed(3)}}` : '';
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+        ctx.fillRect(8, 8, 255, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.font = '10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`X:${{p.x.toFixed(1)}} Y:${{p.y.toFixed(1)}} ΔZ:${{dzTxt}}${{mzTxt}}`, 12, 20);
+      }} else {{
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '9.5px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(
+          hm.is_planned_preview
+            ? `3D Planned Mesh (${{nxG}}×${{nyG}}) · Drag rotate · Wheel zoom`
+            : `3D Relief (${{nxG}}×${{nyG}}) · ΔZ ${{rangeDz.toFixed(3)}}mm · Drag rotate · Wheel zoom`,
+          10, 16
+        );
+      }}
+
+      // 4. Right Z Colorbar Scale
+      const bx = W - 26, byTop = 26, bh = Math.max(60, H - 52);
+      for (let i = 0; i < bh; i += 2) {{
+        const tDz = maxAbs * (1 - 2 * (i / bh));
+        ctx.fillStyle = _hmColor(tDz, maxAbs);
+        ctx.fillRect(bx, byTop + i, 8, 2);
+      }}
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(bx, byTop, 8, bh);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '8.5px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`+${{maxAbs.toFixed(2)}}`, bx - 3, byTop + 7);
+      ctx.fillText('0.00', bx - 3, byTop + bh / 2 + 3);
+      ctx.fillText(`-${{maxAbs.toFixed(2)}}`, bx - 3, byTop + bh);
+    }}
+
+    function renderHeightMap() {{
+      const c = document.getElementById('hm-canvas');
+      const h = (c && c.clientHeight > 60) ? c.clientHeight : 230;
+      _renderHeightMapToCanvas(c, currentHeightmap, hmViewMode, document.getElementById('hm-stats'), h);
     }}
 
     let boardAlignState = {{ enabled: false, dx: 0, dy: 0, theta_deg: 0, points: {{ l1: [0,30], l2: [0,115], f1: [45,0], f2: [165,0] }} }};
@@ -10001,6 +12879,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     async function probe4PtAlignment() {{
+      const okCond = await confirmConductiveProbeSetup('4-Point Copper Edge Alignment Probe');
+      if (!okCond) return;
       const btn = document.getElementById('btn-align-probe');
       if (btn) {{ btn.disabled = true; btn.classList.add('opacity-50'); }}
       try {{
@@ -10029,9 +12909,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       filterUnitSubmenu('ALL');
       selectBedSheet(1);
       updateChecklistProgress();
+      syncCopperSheetToggleUI();
       initFluidNCDispatcher();
       initGCodeCanvasEvents();
       initLiveStreamCanvasEvents();
+      initSvgPanZoomStages();
       loadUIConfig().then(async () => {{
         const ok = await loadDispatchMachines();
         if (!ok) {{
@@ -10041,7 +12923,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           loadDispatchRoutines();
         }}
       }});
-      loadMacrosAndHeightMap();
+      if (typeof loadMacrosAndHeightMap === 'function') loadMacrosAndHeightMap();
       loadBoardAlignment();
       initFigUIJogPad();
       startLiveBedPolling();
@@ -10051,9 +12933,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 <body class="min-h-screen antialiased selection:bg-blue-500/30 selection:text-white">
   <!-- Minimalist Sticky Workspace Header -->
   <header class="sticky top-0 z-30 border-b border-slate-800/80 bg-[#090b10]/95 backdrop-blur-md">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-      <div class="flex items-center gap-2.5">
-        <div class="w-8 h-8 rounded-full bg-black border border-slate-600/80 flex items-center justify-center shadow-sm overflow-hidden" aria-hidden="true">
+    <div class="max-w-[1440px] mx-auto px-3 lg:px-4 py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2 min-w-0 shrink-0">
+        <div class="w-8 h-8 rounded-full bg-black border border-slate-600/80 flex items-center justify-center shadow-sm overflow-hidden shrink-0" aria-hidden="true">
           <svg width="28" height="28" viewBox="0 0 124 124" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M62 124C96.2417 124 124 96.2417 124 62C124 27.7583 96.2417 0 62 0C27.7583 0 0 27.7583 0 62C0 96.2417 27.7583 124 62 124Z" fill="black"/>
             <path d="M69.6709 24.0399C69.6709 29.5848 65.1759 34.0798 59.631 34.0798C54.0861 34.0798 49.5911 29.5848 49.5911 24.0399C49.5911 18.495 54.0861 14 59.631 14C65.1759 14 69.6709 18.495 69.6709 24.0399Z" fill="white"/>
@@ -10062,137 +12944,137 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             <path d="M79.3837 97.0543L47.5418 51.5794C44.7356 47.5717 45.7096 42.0479 49.7173 39.2417C53.725 36.4354 59.2488 37.4094 62.0551 41.4172L93.8969 86.892C96.7031 90.8998 95.7292 96.4236 91.7214 99.2298C87.7137 102.036 82.1899 101.062 79.3837 97.0543Z" fill="white"/>
           </svg>
         </div>
-        <div>
-          <h1 class="text-sm font-bold tracking-tight text-slate-100">KiBlocks PCBFab &middot; CAM Studio</h1>
-          <div id="cam-hdr-machine-meta" class="text-[11px] font-mono text-slate-400">{svg_escape(hdr_meta_text)}</div>
+        <div class="min-w-0">
+          <h1 class="text-[13px] xl:text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap">KiBlocks <span class="hidden xl:inline">PCBFab &middot; </span>CAM Studio</h1>
+          <div id="cam-hdr-machine-meta" class="text-[11px] font-mono text-slate-400 truncate max-w-[175px] xl:max-w-[260px]">{svg_escape(hdr_meta_text)}</div>
         </div>
       </div>
 
       <!-- Minimalist Tab Switcher -->
-      <nav class="flex flex-wrap items-center gap-1 text-xs" role="tablist" aria-label="Workspace Tabs">
+      <nav class="flex flex-wrap lg:flex-nowrap items-center gap-0.5 xl:gap-1 text-[11px] xl:text-xs shrink-0" role="tablist" aria-label="Workspace Tabs">
         <button type="button" data-tab="section-fluidnc-upload" onclick="switchDashboardTab('section-fluidnc-upload')" role="tab" aria-selected="true"
-                class="nav-tab active px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+                class="nav-tab active h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
           <span>Dispatch</span>
         </button>
         <button type="button" data-tab="section-gerber" onclick="switchDashboardTab('section-gerber')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
           <span>Gerber</span>
         </button>
         <button type="button" data-tab="section-units" onclick="switchDashboardTab('section-units')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/></svg>
           <span>Units</span>
         </button>
         <button type="button" data-tab="section-sheets" onclick="switchDashboardTab('section-sheets')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
           <span>Sheets</span>
         </button>
         <button type="button" data-tab="section-cncbed" onclick="switchDashboardTab('section-cncbed')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20"/></svg>
           <span>CNC Bed</span>
         </button>
         <button type="button" data-tab="section-checklist" onclick="switchDashboardTab('section-checklist')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
           <span>Checklist</span>
         </button>
         <button type="button" data-tab="section-macros" onclick="switchDashboardTab('section-macros')" role="tab" aria-selected="false"
-                class="nav-tab px-3 py-1.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium flex items-center gap-1.5 cursor-pointer" data-tip="Custom Macros &amp; Bed Height Map">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer" data-tip="Custom Macros &amp; Bed Height Map">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           <span>Macros</span>
         </button>
       </nav>
 
       <!-- Compact Status & Safety Indicators -->
-      <div class="flex items-center gap-2 text-xs">
+      <div class="flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap">
         <button type="button" id="btn-virtual-estop" onclick="triggerVirtualEStop()"
-                class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold border border-red-400/60 shadow-lg shadow-red-950/60 transition cursor-pointer"
+                class="h-8 inline-flex items-center gap-1 px-2 xl:px-2.5 rounded-lg bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold border border-red-400/60 shadow-lg shadow-red-950/60 transition cursor-pointer shrink-0"
                 data-tip="VIRTUAL E-STOP: Immediate Feed Hold (!) + Soft Reset (0x18) + Spindle OFF (M5)" aria-label="Virtual Emergency Stop">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
           <span>E-STOP</span>
         </button>
-        <span id="cam-hdr-zswitch" class="p-1.5 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 cursor-help"
+        <span id="cam-hdr-zswitch" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 cursor-help shrink-0"
               data-tip="Z-Switch Keep-Out: X{z_switch_x:.1f} Y{z_switch_y:.1f}mm">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
         </span>
-        <span class="px-2 py-1 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] text-amber-300"
+        <span class="h-8 inline-flex items-center px-2 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] text-amber-300 shrink-0"
               data-tip="{len(holders_mgr.holders)} bed clamps &bull; Y-Split {y_split:.0f}mm &bull; {svg_escape(breakaway_cfg.label)}">
           {len(holders_mgr.holders)} Clamps
         </span>
         <a id="cam-hdr-controller-link" href="http://{svg_escape(eff_endpoint)}" target="_blank" rel="noopener noreferrer"
-           class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition"
+           class="h-8 inline-flex items-center gap-1.5 px-2 xl:px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition shrink-0"
            data-tip="Open Active CNC Controller WebUI in new tab">
-          <span id="cam-hdr-controller-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse" aria-hidden="true"></span>
-          <span id="cam-hdr-ip-label" class="font-mono text-[11px]">{svg_escape(eff_hdr_label)}</span>
+          <span id="cam-hdr-controller-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse shrink-0" aria-hidden="true"></span>
+          <span id="cam-hdr-ip-label" class="font-mono text-[11px] truncate max-w-[140px] xl:max-w-[230px]">{svg_escape(eff_hdr_label)}</span>
         </a>
       </div>
     </div>
   </header>
 
-  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-5">
+  <main class="max-w-[1440px] mx-auto px-4 sm:px-5 py-4">
     <!-- TAB 1: FLUIDNC DISPATCHER -->
     <section id="section-fluidnc-upload" class="dash-section glass-panel p-4 sm:p-5 rounded-2xl border border-slate-800/90">
-      <div class="flex flex-wrap items-center justify-between pb-3 mb-4 border-b border-slate-800/80 gap-3">
-        <div class="flex flex-wrap items-center gap-2.5">
-          <h2 class="text-base font-semibold text-slate-100">G-Code Dispatch</h2>
-          <span id="dispatch-done-badge" class="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[11px]" data-tip="Completed steps in current view">0 / 0 Done</span>
+      <div class="flex flex-wrap items-center justify-between pb-3 mb-3.5 border-b border-slate-800/80 gap-2.5">
+        <div class="flex flex-wrap items-center gap-2">
+          <h2 class="text-base font-semibold text-slate-100 whitespace-nowrap">G-Code Dispatch</h2>
+          <span id="dispatch-done-badge" class="h-7 inline-flex items-center px-2 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[11px] whitespace-nowrap" data-tip="Completed steps in current view">0 / 0 Done</span>
           <div class="inline-flex items-center gap-1" role="group" aria-label="Dispatch Bulk Selection">
             <button type="button" id="btn-dispatch-tick-all" onclick="setAllDispatchDone(true)"
-                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 font-mono text-[11px] font-semibold transition cursor-pointer"
+                    class="h-7 inline-flex items-center gap-1 px-2.5 rounded-md bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/35 font-mono text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
                     data-tip="Tick all G-code steps in the current view">
               <span>Tick All</span>
             </button>
             <button type="button" id="btn-dispatch-untick-all" onclick="setAllDispatchDone(false)"
-                    class="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800/90 hover:bg-rose-600 text-slate-300 hover:text-white border border-slate-700/80 hover:border-rose-500/40 font-mono text-[11px] font-semibold transition cursor-pointer"
+                    class="h-7 inline-flex items-center gap-1 px-2.5 rounded-md bg-slate-800/90 hover:bg-rose-600 text-slate-300 hover:text-white border border-slate-700/80 hover:border-rose-500/40 font-mono text-[11px] font-semibold transition cursor-pointer whitespace-nowrap"
                     data-tip="Untick all G-code steps in the current view">
               <span>Untick All</span>
             </button>
           </div>
-          <span id="dispatch-align-badge" class="hidden px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[11px]" data-tip="Active 4-Point Edge Alignment compensation">Align Off</span>
-          <div id="fluidnc-status-badge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-300">
+          <span id="dispatch-align-badge" class="hidden h-7 inline-flex items-center px-2 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/30 font-mono text-[11px] whitespace-nowrap" data-tip="Active 4-Point Edge Alignment compensation">Align Off</span>
+          <div id="fluidnc-status-badge" class="h-7 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-300 whitespace-nowrap">
             <span id="fluidnc-status-dot" class="w-2 h-2 rounded-full bg-slate-500"></span>
             <span id="fluidnc-status-text">Checking...</span>
           </div>
-          <span id="fluidnc-sd-indicator" class="font-mono text-[11px] text-slate-400" data-tip="FluidNC micro-SD status">SD: --</span>
+          <span id="fluidnc-sd-indicator" class="h-7 inline-flex items-center font-mono text-[11px] text-slate-400 whitespace-nowrap" data-tip="FluidNC micro-SD status">SD: --</span>
         </div>
 
         <!-- Compact Icon Action Bar -->
-        <div class="flex flex-wrap items-center gap-1.5">
+        <div class="flex flex-wrap items-center gap-1.5 shrink-0">
           <button type="button" id="btn-dispatch-stop-stream" onclick="stopOngoingStream()" disabled
-                  class="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800/70 text-slate-500 border border-slate-700/60 font-semibold text-xs transition cursor-not-allowed opacity-50"
+                  class="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-slate-800/70 text-slate-500 border border-slate-700/60 font-semibold text-xs transition cursor-not-allowed opacity-50 shrink-0"
                   data-tip="Stop ongoing G-code stream immediately (! + Ctrl-X + M5)" aria-label="Stop Stream">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
             <span>Stop</span>
           </button>
-          <button type="button" onclick="testFluidNCConnection()" class="p-2 rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 transition cursor-pointer" data-tip="Ping Active CNC Controller" aria-label="Ping CNC Controller">
+          <button type="button" onclick="testFluidNCConnection()" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700/80 transition cursor-pointer shrink-0" data-tip="Ping Active CNC Controller" aria-label="Ping CNC Controller">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2"/></svg>
           </button>
-          <button type="button" id="btn-dispatch-unlock" onclick="runDispatchQuickAction('unlock')" class="p-2 rounded-lg bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 transition cursor-pointer" data-tip="Unlock Alarm ($X)" aria-label="Unlock Alarm">
+          <button type="button" id="btn-dispatch-unlock" onclick="runDispatchQuickAction('unlock')" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 transition cursor-pointer shrink-0" data-tip="Unlock Alarm ($X)" aria-label="Unlock Alarm">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>
           </button>
-          <button type="button" id="btn-dispatch-home" onclick="runDispatchQuickAction('home')" class="p-2 rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 transition cursor-pointer" data-tip="Home Machine ($H)" aria-label="Home Machine">
+          <button type="button" id="btn-dispatch-home" onclick="runDispatchQuickAction('home')" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 transition cursor-pointer shrink-0" data-tip="Home Machine ($H)" aria-label="Home Machine">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 9l9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><polyline points="9 22 9 12 15 12 15 22"/></svg>
           </button>
-          <button type="button" id="btn-dispatch-zero" onclick="runDispatchQuickAction('zero')" class="p-2 rounded-lg bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 transition cursor-pointer" data-tip="Zero Work XYZ (G10 L20)" aria-label="Zero Work">
+          <button type="button" id="btn-dispatch-zero" onclick="runDispatchQuickAction('zero')" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 transition cursor-pointer shrink-0" data-tip="Zero Work XYZ (G10 L20)" aria-label="Zero Work">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="22" y1="12" x2="18" y2="12"/><line x1="6" y1="12" x2="2" y2="12"/><line x1="12" y1="6" x2="12" y2="2"/><line x1="12" y1="22" x2="12" y2="18"/></svg>
           </button>
-          <button type="button" id="btn-dispatch-change-tool" onclick="runMacroOnCNC('change_tool.gcode', this)" class="p-2 rounded-lg bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 transition cursor-pointer" data-tip="Change Tool (M5 + X Max, Z Max, Y Min)" aria-label="Change Tool">
+          <button type="button" id="btn-dispatch-change-tool" onclick="runMacroOnCNC('change_tool.gcode', this)" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 transition cursor-pointer shrink-0" data-tip="Change Tool (M5 + X Max, Z Max, Y Min)" aria-label="Change Tool">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
           </button>
-          <button type="button" onclick="togglePrinterPanel()" class="p-2 rounded-lg bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 transition cursor-pointer" data-tip="STM32 Inkjet Printer Settings" aria-label="Inkjet Printer Settings">
+          <button type="button" onclick="togglePrinterPanel()" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 transition cursor-pointer shrink-0" data-tip="STM32 Inkjet Printer Settings" aria-label="Inkjet Printer Settings">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"/><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"/><rect x="6" y="14" width="12" height="8"/></svg>
           </button>
-          <button type="button" onclick="toggleCNCConsole()" class="p-2 rounded-lg bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white border border-teal-500/30 transition cursor-pointer" data-tip="Toggle Live CNC Bridge Console &amp; MDI" aria-label="CNC Bridge Console">
+          <button type="button" onclick="toggleCNCConsole()" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white border border-teal-500/30 transition cursor-pointer shrink-0" data-tip="Toggle Live CNC Bridge Console &amp; MDI" aria-label="CNC Bridge Console">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
           </button>
-          <button type="button" onclick="toggleFluidNCFrame()" id="btn-toggle-fluidnc-frame" class="p-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 transition cursor-pointer" data-tip="Toggle Embedded FluidNC UI" aria-label="Embedded View">
+          <button type="button" onclick="toggleFluidNCFrame()" id="btn-toggle-fluidnc-frame" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 transition cursor-pointer shrink-0" data-tip="Toggle Embedded FluidNC UI" aria-label="Embedded View">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2" ry="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
           </button>
-          <a id="fluidnc-open-link" href="http://{svg_escape(eff_endpoint)}" target="_blank" rel="noopener noreferrer" class="p-2 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 transition" data-tip="Open CNC Controller in New Tab" aria-label="Open CNC Controller Tab">
+          <a id="fluidnc-open-link" href="http://{svg_escape(eff_endpoint)}" target="_blank" rel="noopener noreferrer" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 transition shrink-0" data-tip="Open CNC Controller in New Tab" aria-label="Open CNC Controller Tab">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
           </a>
         </div>
@@ -10251,69 +13133,71 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       </div>
 
       <!-- Compact Controls Strip -->
-      <div class="flex flex-wrap items-center justify-between gap-2.5 mb-2.5 text-xs">
-        <div class="flex flex-wrap items-center gap-2">
-          <div class="flex items-center gap-1.5 bg-slate-900/90 border border-amber-500/30 rounded-lg px-2 py-1" data-tip="Select CNC Machine Profile for milling (loads IP, firmware, transport, bed dimensions &amp; tools)">
-            <span class="text-amber-400/90 font-mono text-[11px]">MACHINE</span>
-            <select id="cnc-machine-select" onchange="onDispatchMachineChange(this.value)"
-                    class="bg-transparent text-amber-200 font-mono text-xs font-semibold focus:outline-none max-w-[230px] cursor-pointer">
-              <option value="{svg_escape(eff_mid)}" class="bg-slate-950 text-slate-100">{svg_escape(eff_mname or 'Default Controller')}</option>
-            </select>
-            <button type="button" onclick="loadDispatchMachines()" class="text-amber-300/70 hover:text-amber-200 px-1 cursor-pointer" data-tip="Reload saved machines list" aria-label="Reload machines">&#8635;</button>
+      <div class="flex flex-col gap-2 mb-2.5 text-xs">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-1.5">
+            <div class="h-8 inline-flex items-center gap-1.5 bg-slate-900/90 border border-amber-500/30 rounded-lg px-2" data-tip="Select CNC Machine Profile for milling (loads IP, firmware, transport, bed dimensions &amp; tools)">
+              <span class="text-amber-400/90 font-mono text-[10px]">MACHINE</span>
+              <select id="cnc-machine-select" onchange="onDispatchMachineChange(this.value)"
+                      class="bg-transparent text-amber-200 font-mono text-xs font-semibold focus:outline-none max-w-[200px] cursor-pointer">
+                <option value="{svg_escape(eff_mid)}" class="bg-slate-950 text-slate-100">{svg_escape(eff_mname or 'Default Controller')}</option>
+              </select>
+              <button type="button" onclick="loadDispatchMachines()" class="text-amber-300/70 hover:text-amber-200 px-1 cursor-pointer" data-tip="Reload saved machines list" aria-label="Reload machines">&#8635;</button>
+            </div>
+            <div class="h-8 inline-flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2" data-tip="CNC Bridge Mode: Network (WS/TCP/HTTP), USB Serial, or Auto">
+              <span class="text-slate-500 font-mono text-[10px]">LINK</span>
+              <select id="cnc-transport-select" onchange="onTransportModeChange(this.value)"
+                      class="bg-transparent text-cyan-300 font-mono text-xs font-semibold focus:outline-none cursor-pointer">
+                <option value="auto" class="bg-slate-950 text-slate-100">Auto (Net/USB)</option>
+                <option value="ws" class="bg-slate-950 text-slate-100">WS Proxy (Wi-Fi)</option>
+                <option value="usb" class="bg-slate-950 text-slate-100">USB Serial</option>
+                <option value="tcp" class="bg-slate-950 text-slate-100">Raw TCP Socket</option>
+                <option value="telnet" class="bg-slate-950 text-slate-100">HTTP / Telnet</option>
+                <option value="http" class="bg-slate-950 text-slate-100">HTTP API (Moonraker)</option>
+              </select>
+            </div>
+            <div id="cnc-ip-wrap" class="h-8 inline-flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5" data-tip="Active Controller Host IP">
+              <span class="text-slate-500 font-mono text-[10px]">IP</span>
+              <input type="text" id="fluidnc-ip-input" value="{svg_escape(eff_ip)}" onchange="updateFluidNCIp(this.value)"
+                     class="w-28 bg-transparent text-slate-100 font-mono text-xs focus:outline-none">
+            </div>
+            <div id="cnc-usb-controls" class="h-8 inline-flex items-center gap-1.5 bg-slate-900/90 border border-cyan-500/30 rounded-lg px-2">
+              <select id="cnc-usb-port-select" onchange="saveUIConfigPartial({{ cnc_serial_port: this.value }})" data-tip="CNC USB Serial Port (/dev/ttyUSB* or /dev/ttyACM*)"
+                      class="bg-transparent text-slate-100 font-mono text-xs focus:outline-none max-w-[140px] cursor-pointer">
+                <option value="auto" class="bg-slate-950">Auto CNC USB</option>
+              </select>
+              <select id="cnc-usb-baud-select" onchange="saveUIConfigPartial({{ cnc_baudrate: Number(this.value) }})" data-tip="USB Serial Baudrate"
+                      class="h-6 bg-slate-950 border border-slate-800 rounded px-1.5 text-slate-200 font-mono text-[11px] cursor-pointer">
+                <option value="115200" selected>115200</option>
+                <option value="230400">230400</option>
+                <option value="57600">57600</option>
+                <option value="9600">9600</option>
+              </select>
+              <button type="button" onclick="scanCNCUsbPorts()" class="h-6 px-2 inline-flex items-center rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer" data-tip="Rescan USB ports">Scan</button>
+              <button type="button" id="btn-cnc-connect" data-connected="0" onclick="connectCNCBridge()" class="h-6 px-2.5 inline-flex items-center rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-[11px] cursor-pointer" data-tip="Connect or Disconnect Python CNC Bridge">Connect</button>
+            </div>
           </div>
-          <div class="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2 py-1" data-tip="CNC Bridge Mode: Network (WS/TCP/HTTP), USB Serial, or Auto">
-            <span class="text-slate-500 font-mono text-[11px]">LINK</span>
-            <select id="cnc-transport-select" onchange="onTransportModeChange(this.value)"
-                    class="bg-transparent text-cyan-300 font-mono text-xs font-semibold focus:outline-none cursor-pointer">
-              <option value="auto" class="bg-slate-950 text-slate-100">Auto (Network / USB)</option>
-              <option value="ws" class="bg-slate-950 text-slate-100">WS Proxy (Wi-Fi)</option>
-              <option value="usb" class="bg-slate-950 text-slate-100">USB Serial</option>
-              <option value="tcp" class="bg-slate-950 text-slate-100">Raw TCP Socket</option>
-              <option value="telnet" class="bg-slate-950 text-slate-100">HTTP / Telnet</option>
-              <option value="http" class="bg-slate-950 text-slate-100">HTTP API (Moonraker)</option>
+
+          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+            <select id="fluidnc-target-select" data-tip="Target Storage" class="h-8 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 text-slate-200 font-mono text-xs focus:outline-none">
+              <option value="sd" selected>SD (/upload)</option>
+              <option value="flash">Flash (/files)</option>
             </select>
-          </div>
-          <div id="cnc-ip-wrap" class="flex items-center gap-1.5 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1" data-tip="Active Controller Host IP">
-            <span class="text-slate-500 font-mono text-[11px]">IP</span>
-            <input type="text" id="fluidnc-ip-input" value="{svg_escape(eff_ip)}" onchange="updateFluidNCIp(this.value)"
-                   class="w-28 bg-transparent text-slate-100 font-mono text-xs focus:outline-none">
-          </div>
-          <div id="cnc-usb-controls" class="flex items-center gap-1.5 bg-slate-900/90 border border-cyan-500/30 rounded-lg px-2 py-1">
-            <select id="cnc-usb-port-select" onchange="saveUIConfigPartial({{ cnc_serial_port: this.value }})" data-tip="CNC USB Serial Port (/dev/ttyUSB* or /dev/ttyACM*)"
-                    class="bg-transparent text-slate-100 font-mono text-xs focus:outline-none max-w-[170px] cursor-pointer">
-              <option value="auto" class="bg-slate-950">Auto CNC USB</option>
-            </select>
-            <select id="cnc-usb-baud-select" onchange="saveUIConfigPartial({{ cnc_baudrate: Number(this.value) }})" data-tip="USB Serial Baudrate"
-                    class="bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 text-slate-200 font-mono text-[11px] cursor-pointer">
-              <option value="115200" selected>115200</option>
-              <option value="230400">230400</option>
-              <option value="57600">57600</option>
-              <option value="9600">9600</option>
-            </select>
-            <button type="button" onclick="scanCNCUsbPorts()" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[11px] cursor-pointer" data-tip="Rescan USB ports">Scan</button>
-            <button type="button" id="btn-cnc-connect" data-connected="0" onclick="connectCNCBridge()" class="px-2 py-0.5 rounded bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-[11px] cursor-pointer" data-tip="Connect or Disconnect Python CNC Bridge">Connect</button>
-          </div>
-          <select id="fluidnc-target-select" data-tip="Target Storage" class="bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-200 font-mono text-xs focus:outline-none">
-            <option value="sd" selected>SD (/upload)</option>
-            <option value="flash">Flash (/files)</option>
-          </select>
-          <div class="relative">
             <input type="text" id="fluidnc-search-input" placeholder="Filter files..." oninput="filterFluidNCSearch(this.value)"
-                   class="w-36 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-blue-500">
+                   class="h-8 w-36 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-blue-500">
+            <button type="button" onclick="uploadAllSheetGCodeToFluidNC()" id="btn-batch-upload"
+                    class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs inline-flex items-center gap-1.5 shadow-sm transition cursor-pointer shrink-0 whitespace-nowrap"
+                    data-tip="Upload all visible G-code files in sequence">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
+              <span>Batch Upload</span>
+              <span id="fluidnc-batch-sheet-lbl" class="font-mono text-[10px] opacity-80"></span>
+            </button>
           </div>
         </div>
-
-        <button type="button" onclick="uploadAllSheetGCodeToFluidNC()" id="btn-batch-upload"
-                class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs flex items-center gap-1.5 shadow-sm transition cursor-pointer"
-                data-tip="Upload all visible G-code files in sequence">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="20 6 9 17 4 12"/></svg>
-          <span>Batch Upload</span>
-          <span id="fluidnc-batch-sheet-lbl" class="font-mono text-[10px] opacity-80"></span>
-        </button>
       </div>
 
       <!-- Active CNC Machine Config Summary Strip (populated dynamically from Machine Configuration) -->
-      <div id="dispatch-machine-config-strip" class="mb-3.5 px-2.5 py-2 rounded-xl bg-slate-900/75 border border-slate-800/90 flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300">
+      <div id="dispatch-machine-config-strip" class="mb-3 px-2.5 py-1.5 rounded-xl bg-slate-900/75 border border-slate-800/90 flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-300">
         <span class="px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-200 font-semibold">{svg_escape(eff_mname or eff_fw.upper())} ({svg_escape(eff_fw.upper())})</span>
         <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-cyan-300">Endpoint: {svg_escape(eff_endpoint)}</span>
         <span class="px-2 py-0.5 rounded bg-slate-900 border border-slate-700/80 text-slate-300">Bed {bed_x:.0f}×{bed_y:.0f}mm · Z-Switch X{z_switch_x:.1f} Y{z_switch_y:.1f}mm</span>
@@ -10414,6 +13298,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 </div>
                 <button type="button" onclick="zoomLivePreviewToPath()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer" data-tip="Zoom directly to active G-code bounds">Path</button>
                 <button type="button" onclick="resetLivePreviewZoom()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer" data-tip="Reset view to full CNC bed">Fit</button>
+                <button type="button" id="btn-live-copper-sheet" onclick="toggleLiveCopperSheet()" class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/50 font-semibold cursor-pointer" data-tip="Toggle Copper Sheet & PCB layout preview under toolpath">Copper Sheet</button>
                 <button type="button" id="btn-live-follow" onclick="toggleLivePreviewFollow()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 border border-slate-700 cursor-pointer" data-tip="Auto-center camera on live CNC head">Follow</button>
                 <span class="hidden sm:inline-flex items-center gap-2 ml-1">
                   <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Done</span>
@@ -10453,19 +13338,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       <!-- Sheet & Step Filter Row -->
       <div class="flex flex-wrap items-center justify-between pb-3 mb-3 border-b border-slate-800/80 gap-2 text-xs">
         <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Sheet Filter">
-          {"".join([f'<button type="button" onclick="setFluidNCDispatcherSheet(\'{i+1}\')" id="btn-sheet-{i+1}" class="fnc-sheet-btn {"active bg-blue-600 text-white" if i==0 else "bg-slate-800/90 text-slate-300 border border-slate-700/70"} px-2.5 py-1 rounded-lg font-medium transition cursor-pointer">S{i+1:02d}</button>' for i in range(len(sheets))])}
-          <button type="button" onclick="setFluidNCDispatcherSheet('ALL')" id="btn-sheet-ALL" class="fnc-sheet-btn px-2.5 py-1 rounded-lg font-medium transition cursor-pointer bg-slate-800/90 text-slate-300 hover:text-white border border-slate-700/70">All</button>
+          {"".join([f'<button type="button" onclick="setFluidNCDispatcherSheet(\'{i+1}\')" id="btn-sheet-{i+1}" class="fnc-sheet-btn {"active bg-blue-600 text-white" if i==0 else "bg-slate-800/90 text-slate-300 border border-slate-700/70"} h-7 px-2.5 inline-flex items-center rounded-lg font-medium transition cursor-pointer">S{i+1:02d}</button>' for i in range(len(sheets))])}
+          <button type="button" onclick="setFluidNCDispatcherSheet('ALL')" id="btn-sheet-ALL" class="fnc-sheet-btn h-7 px-2.5 inline-flex items-center rounded-lg font-medium transition cursor-pointer bg-slate-800/90 text-slate-300 hover:text-white border border-slate-700/70">All</button>
         </div>
 
-        <div class="flex flex-wrap items-center gap-1 text-[11px]">
-          <button type="button" onclick="setFluidNCDispatcherCat('ALL')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-800 text-blue-300 border border-blue-500/30 cursor-pointer">All</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step0')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Guides</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step1')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Drills</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step3')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Top Cu</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step4')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Bot Cu</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step5')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Mask</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step6')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Silk</button>
-          <button type="button" onclick="setFluidNCDispatcherCat('Step7')" class="fnc-cat-btn px-2 py-1 rounded bg-slate-900 text-slate-400 hover:text-white cursor-pointer">Cut</button>
+        <div class="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <button type="button" data-cat="ALL" onclick="setFluidNCDispatcherCat('ALL')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-slate-800 text-slate-100 border border-slate-600 font-semibold ring-2 ring-white/40 cursor-pointer whitespace-nowrap">All</button>
+          <button type="button" data-cat="Step0" onclick="setFluidNCDispatcherCat('Step0')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-sky-500/15 text-sky-300 border border-sky-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-sky-400"></span>Guides / Pins</button>
+          <button type="button" data-cat="Step1" onclick="setFluidNCDispatcherCat('Step1')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-blue-500/15 text-blue-300 border border-blue-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-blue-400"></span>Drills</button>
+          <button type="button" data-cat="Step3" onclick="setFluidNCDispatcherCat('Step3')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-amber-500/15 text-amber-300 border border-amber-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-amber-400"></span>Top Cu Iso</button>
+          <button type="button" data-cat="Step4" onclick="setFluidNCDispatcherCat('Step4')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-orange-500/15 text-orange-300 border border-orange-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-orange-400"></span>Bot Cu Iso</button>
+          <button type="button" data-cat="Step5" onclick="setFluidNCDispatcherCat('Step5')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Mask</button>
+          <button type="button" data-cat="Step6" onclick="setFluidNCDispatcherCat('Step6')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-violet-500/15 text-violet-300 border border-violet-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-violet-400"></span>Silk</button>
+          <button type="button" data-cat="Step7" onclick="setFluidNCDispatcherCat('Step7')" class="fnc-cat-btn h-7 inline-flex items-center gap-1.5 px-2.5 rounded-md bg-rose-500/15 text-rose-300 border border-rose-500/35 opacity-65 cursor-pointer whitespace-nowrap"><span class="w-2 h-2 rounded-full bg-rose-400"></span>Cutout</button>
+          <button type="button" id="btn-dispatch-skip-homing" onclick="skipLockedBoardHomingStage()" class="h-7 inline-flex items-center gap-1 px-2.5 rounded-md bg-amber-600/20 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/40 font-semibold cursor-pointer whitespace-nowrap" data-tip="A4 board already locked: skip Step 0 / workpiece homing stages and set holder-free scan area">Skip Homing (Locked A4)</button>
         </div>
       </div>
 
@@ -10546,8 +13432,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div class="lg:col-span-8 blueprint-stage p-4 rounded-xl border border-slate-800/90 flex justify-center items-center svg-container min-h-[380px]">
-          <img id="circuit-svg-img" src="{img_prefix}Circuit_{first_proj_id}_Composite_Stackup.svg" alt="Circuit Gerber Step Preview" class="max-h-[520px] object-contain">
+        <div id="circuit-svg-stage" class="lg:col-span-8 blueprint-stage relative overflow-hidden p-4 rounded-xl border border-slate-800/90 flex justify-center items-center svg-container min-h-[380px] select-none">
+          {svg_zoom_bar_circuit}
+          <img id="circuit-svg-img" src="{img_prefix}Circuit_{first_proj_id}_Composite_Stackup.svg" alt="Circuit Gerber Step Preview" class="max-h-[520px] object-contain pointer-events-none">
           <div id="circuit-vias-spec-card" style="display: none;" class="w-full max-w-md bg-[#0b101b] border border-cyan-500/40 rounded-xl p-5 flex-col gap-3 text-left">
             <h3 class="text-sm font-bold text-slate-100">Step 2: Chemical Via Plating</h3>
             <div class="grid grid-cols-2 gap-2 text-xs font-mono">
@@ -10620,23 +13507,24 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <span id="unit-stage-half" class="px-2 py-0.5 text-[11px] font-mono rounded border">-</span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
-              <div class="inline-flex rounded-lg bg-[#0a0e17] p-1 border border-slate-800">
-                <button type="button" onclick="setUnitSide('front')" id="unit-side-front" aria-pressed="true" class="unit-side-btn px-2.5 py-1 text-xs font-semibold rounded-md bg-blue-600 text-white cursor-pointer">Front</button>
-                <button type="button" onclick="setUnitSide('back')" id="unit-side-back" aria-pressed="false" class="unit-side-btn px-2.5 py-1 text-xs font-semibold rounded-md text-slate-400 hover:text-white cursor-pointer">Back</button>
+              <div class="h-8 inline-flex items-center rounded-lg bg-[#0a0e17] p-0.5 border border-slate-800">
+                <button type="button" onclick="setUnitSide('front')" id="unit-side-front" aria-pressed="true" class="unit-side-btn h-7 px-2.5 inline-flex items-center text-xs font-semibold rounded-md bg-blue-600 text-white cursor-pointer">Front</button>
+                <button type="button" onclick="setUnitSide('back')" id="unit-side-back" aria-pressed="false" class="unit-side-btn h-7 px-2.5 inline-flex items-center text-xs font-semibold rounded-md text-slate-400 hover:text-white cursor-pointer">Back</button>
               </div>
-              <button type="button" onclick="toggleUnitMirror()" id="unit-mirror-btn" aria-pressed="false" class="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer">Mirror: Off</button>
-              <span id="unit-stage-pos" class="text-xs font-mono text-slate-400 px-1">-</span>
-              <button type="button" onclick="stepUnit(-1)" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer" data-tip="Previous Unit" aria-label="Previous Unit">
+              <button type="button" onclick="toggleUnitMirror()" id="unit-mirror-btn" aria-pressed="false" class="h-8 px-2.5 inline-flex items-center text-xs font-semibold rounded-lg bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer whitespace-nowrap">Mirror: Off</button>
+              <span id="unit-stage-pos" class="h-8 inline-flex items-center text-xs font-mono text-slate-400 px-1 whitespace-nowrap">-</span>
+              <button type="button" onclick="stepUnit(-1)" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer shrink-0" data-tip="Previous Unit" aria-label="Previous Unit">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
               </button>
-              <button type="button" onclick="stepUnit(1)" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white cursor-pointer" data-tip="Next Unit" aria-label="Next Unit">
+              <button type="button" onclick="stepUnit(1)" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 text-white cursor-pointer shrink-0" data-tip="Next Unit" aria-label="Next Unit">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
               </button>
             </div>
           </div>
 
-          <div class="blueprint-stage rounded-xl border border-slate-800/90 p-4 flex justify-center items-center min-h-[340px]">
-            <img id="unit-stage-img" src="{img_prefix}Unit_{all_units[0].unit_id if all_units else ''}_FrontSide.svg" alt="Single Manufactured Unit Preview" class="max-h-[420px] w-auto object-contain rounded">
+          <div id="unit-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-4 flex justify-center items-center min-h-[340px] select-none">
+            {svg_zoom_bar_unit}
+            <img id="unit-stage-img" src="{img_prefix}Unit_{all_units[0].unit_id if all_units else ''}_FrontSide.svg" alt="Single Manufactured Unit Preview" class="max-h-[420px] w-auto object-contain rounded pointer-events-none">
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-4 text-xs">
@@ -10713,11 +13601,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         </div>
 
         <div class="flex items-center gap-1.5">
-          <span id="bed-op-counter" class="text-xs font-mono text-slate-400 px-1">-</span>
-          <button type="button" onclick="stepBedOp(-1)" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer" data-tip="Previous Op" aria-label="Previous Operation">
+          <span id="bed-op-counter" class="h-8 inline-flex items-center text-xs font-mono text-slate-400 px-1 whitespace-nowrap">-</span>
+          <button type="button" onclick="stepBedOp(-1)" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer shrink-0" data-tip="Previous Op" aria-label="Previous Operation">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 18 9 12 15 6"/></svg>
           </button>
-          <button type="button" onclick="stepBedOp(1)" class="p-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white cursor-pointer" data-tip="Next Op" aria-label="Next Operation">
+          <button type="button" onclick="stepBedOp(1)" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 text-white cursor-pointer shrink-0" data-tip="Next Op" aria-label="Next Operation">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="9 18 15 12 9 6"/></svg>
           </button>
         </div>
@@ -10741,8 +13629,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             <span id="bed-mirror-pill" class="px-2 py-0.5 text-[11px] font-mono rounded">-</span>
           </div>
 
-          <div class="blueprint-stage rounded-xl border border-slate-800/90 p-3 flex justify-center items-center min-h-[360px]">
-            <img id="bed-op-img" src="" alt="CNC Bed Operation Toolpath View" class="max-h-[500px] w-full object-contain rounded">
+          <div id="bed-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-3 flex justify-center items-center min-h-[360px] select-none">
+            {svg_zoom_bar_bed}
+            <img id="bed-op-img" src="" alt="CNC Bed Operation Toolpath View" class="max-h-[500px] w-full object-contain rounded pointer-events-none">
           </div>
 
           <div class="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
@@ -10774,9 +13663,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           <h2 class="text-base font-semibold text-slate-100">Setup Checklist</h2>
           <span id="chk-progress-text" class="text-xs text-sky-400 font-mono font-semibold">0 / {len(chk_items)} (0%)</span>
         </div>
-        <button type="button" onclick="resetChecklist()" class="px-2.5 py-1 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer transition" data-tip="Clear all ticks">
-          Reset
-        </button>
+        <div class="flex items-center gap-2">
+          <button type="button" id="btn-chk-skip-homing" onclick="skipLockedBoardHomingStage()" class="px-2.5 py-1 text-xs font-medium rounded-lg bg-amber-600/20 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/40 cursor-pointer transition" data-tip="A4 board stays locked: mark workpiece homing &amp; Step 0 setup stages skipped/done">
+            Skip Homing (Locked A4)
+          </button>
+          <button type="button" onclick="resetChecklist()" class="px-2.5 py-1 text-xs font-medium rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer transition" data-tip="Clear all ticks">
+            Reset
+          </button>
+        </div>
       </div>
 
       <div class="flex flex-wrap gap-1.5 mb-3" role="group">
@@ -10904,24 +13798,24 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
           <!-- Go to Work Zero Row -->
           <div class="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-            <span class="text-slate-400 mr-0.5">Go 0:</span>
-            <button type="button" onclick="goToWorkZero('X')" class="px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Go to Work X0 (G90 G0 X0)">Go X0</button>
-            <button type="button" onclick="goToWorkZero('Y')" class="px-2 py-1 rounded bg-amber-500/15 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Go to Work Y0 (G90 G0 Y0)">Go Y0</button>
-            <button type="button" onclick="goToWorkZero('XY')" class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/40 font-semibold cursor-pointer" data-tip="Go to Work X0 Y0 (G90 G0 X0 Y0)">Go XY0</button>
-            <button type="button" onclick="goToWorkZero('Z')" class="px-2 py-1 rounded bg-orange-500/15 hover:bg-orange-600 text-orange-300 hover:text-white border border-orange-500/30 cursor-pointer" data-tip="Move Z to Work Z0 at F300 (confirms first)">Go Z0</button>
-            <button type="button" onclick="goToWorkZero('XYZ')" class="px-2 py-1 rounded bg-rose-500/15 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 font-semibold cursor-pointer" data-tip="Move to X0 Y0 then Z0 at F300 (confirms first)">Go XYZ0</button>
+            <span class="h-7 inline-flex items-center text-slate-400 mr-0.5">Go 0:</span>
+            <button type="button" onclick="goToWorkZero('X')" class="h-7 px-2 inline-flex items-center rounded bg-amber-500/15 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Go to Work X0 (G90 G0 X0)">Go X0</button>
+            <button type="button" onclick="goToWorkZero('Y')" class="h-7 px-2 inline-flex items-center rounded bg-amber-500/15 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Go to Work Y0 (G90 G0 Y0)">Go Y0</button>
+            <button type="button" onclick="goToWorkZero('XY')" class="h-7 px-2 inline-flex items-center rounded bg-amber-500/20 hover:bg-amber-600 text-amber-200 hover:text-white border border-amber-500/40 font-semibold cursor-pointer" data-tip="Go to Work X0 Y0 (G90 G0 X0 Y0)">Go XY0</button>
+            <button type="button" onclick="goToWorkZero('Z')" class="h-7 px-2 inline-flex items-center rounded bg-orange-500/15 hover:bg-orange-600 text-orange-300 hover:text-white border border-orange-500/30 cursor-pointer" data-tip="Move Z to Work Z0 at F300 (confirms first)">Go Z0</button>
+            <button type="button" onclick="goToWorkZero('XYZ')" class="h-7 px-2 inline-flex items-center rounded bg-rose-500/15 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 font-semibold cursor-pointer" data-tip="Move to X0 Y0 then Z0 at F300 (confirms first)">Go XYZ0</button>
           </div>
 
           <!-- Quick Machine & Zero Actions -->
           <div class="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono">
             <div class="flex flex-wrap items-center gap-1">
-              <button type="button" id="btn-macro-home" onclick="sendFluidNCRealtime('$H')" class="px-2 py-1 rounded bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 cursor-pointer" data-tip="Home ($H)">$H</button>
-              <button type="button" id="btn-macro-unlock" onclick="sendFluidNCRealtime('$X')" class="px-2 py-1 rounded bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Unlock ($X)">$X</button>
-              <button type="button" id="btn-macro-zero-xy" onclick="sendFluidNCRealtime('G10 L20 P1 X0 Y0')" class="px-2 py-1 rounded bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 cursor-pointer" data-tip="Zero XY">0 XY</button>
-              <button type="button" id="btn-macro-zero-z" onclick="sendFluidNCRealtime('G10 L20 P1 Z0')" class="px-2 py-1 rounded bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 cursor-pointer" data-tip="Zero Z">0 Z</button>
-              <button type="button" onclick="sendFluidNCRealtime('!')" class="px-2 py-1 rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 cursor-pointer" data-tip="Feed Hold (!)">!</button>
-              <button type="button" onclick="sendFluidNCRealtime('~')" class="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 cursor-pointer" data-tip="Resume (~)">~</button>
-              <button type="button" onclick="stopMovementNow()" class="px-2 py-1 rounded bg-rose-600/25 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-500/45 font-semibold cursor-pointer" data-tip="Stop Movement (Jog Cancel 0x85 / Feed Hold ! — NOT E-Stop)">Stop Move</button>
+              <button type="button" id="btn-macro-home" onclick="sendFluidNCRealtime('$H')" class="h-7 px-2 inline-flex items-center rounded bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/30 cursor-pointer" data-tip="Home ($H)">$H</button>
+              <button type="button" id="btn-macro-unlock" onclick="sendFluidNCRealtime('$X')" class="h-7 px-2 inline-flex items-center rounded bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border border-amber-500/30 cursor-pointer" data-tip="Unlock ($X)">$X</button>
+              <button type="button" id="btn-macro-zero-xy" onclick="sendFluidNCRealtime('G10 L20 P1 X0 Y0')" class="h-7 px-2 inline-flex items-center rounded bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 cursor-pointer" data-tip="Zero XY">0 XY</button>
+              <button type="button" id="btn-macro-zero-z" onclick="sendFluidNCRealtime('G10 L20 P1 Z0')" class="h-7 px-2 inline-flex items-center rounded bg-purple-600/20 hover:bg-purple-600 text-purple-300 hover:text-white border border-purple-500/30 cursor-pointer" data-tip="Zero Z">0 Z</button>
+              <button type="button" onclick="sendFluidNCRealtime('!')" class="h-7 px-2 inline-flex items-center rounded bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/30 cursor-pointer" data-tip="Feed Hold (!)">!</button>
+              <button type="button" onclick="sendFluidNCRealtime('~')" class="h-7 px-2 inline-flex items-center rounded bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/30 cursor-pointer" data-tip="Resume (~)">~</button>
+              <button type="button" onclick="stopMovementNow()" class="h-7 px-2.5 inline-flex items-center rounded bg-rose-600/25 hover:bg-rose-600 text-rose-200 hover:text-white border border-rose-500/45 font-semibold cursor-pointer" data-tip="Stop Movement (Jog Cancel 0x85 / Feed Hold ! — NOT E-Stop)">Stop Move</button>
             </div>
           </div>
           <div id="jog-status-lbl" class="text-[11px] font-mono text-slate-400 truncate">Ready</div>
@@ -10942,25 +13836,25 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <h2 class="text-sm font-semibold text-slate-100">Z-Zero &amp; UI Config</h2>
               <span class="text-[10px] font-mono text-slate-400">ui_config.json</span>
             </div>
-            <div class="flex items-center gap-2">
-              <div class="flex-1">
+            <div class="flex items-end gap-2">
+              <div class="flex-1 min-w-0">
                 <label class="block text-[10px] text-slate-400 mb-1" for="cfg-z-switch-offset">Switch Above Bed (mm)</label>
                 <input type="number" step="0.05" id="cfg-z-switch-offset" value="5.50"
                        onchange="saveUIConfigPartial({{ z_switch_above_bed_mm: Number(this.value) }})"
-                       class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-100">
+                       class="h-8 w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 font-mono text-slate-100">
               </div>
-              <button type="button" onclick="applyPcbSwitchZero()" class="mt-4 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer" data-tip="Probe Z-zero switch with PCB mounted (switch height minus PCB thickness)">
+              <button type="button" id="btn-probe-pcb-z0" onclick="applyPcbSwitchZero(this)" class="h-8 px-3 inline-flex items-center justify-center rounded-lg bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer shrink-0 whitespace-nowrap" data-tip="Probe Z-zero switch with PCB mounted (switch height minus PCB thickness)">
                 Probe PCB Z0
               </button>
             </div>
-            <div class="flex items-center gap-2">
-              <div class="flex-1">
+            <div class="flex items-end gap-2">
+              <div class="flex-1 min-w-0">
                 <label class="block text-[10px] text-slate-400 mb-1" for="cfg-pcb-thickness">PCB Thickness (mm)</label>
                 <input type="number" step="0.05" id="cfg-pcb-thickness" value="1.60"
                        onchange="saveUIConfigPartial({{ pcb_thickness_mm: Number(this.value) }})"
-                       class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-100">
+                       class="h-8 w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 font-mono text-slate-100">
               </div>
-              <button type="button" onclick="applyPcbThicknessZero()" class="mt-4 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer" data-tip="Raise Z by PCB thickness from Bed Z0 &amp; set PCB Top Z0">
+              <button type="button" id="btn-set-pcb-z0" onclick="applyPcbThicknessZero(this)" class="h-8 px-3 inline-flex items-center justify-center rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer shrink-0 whitespace-nowrap" data-tip="Raise Z by PCB thickness from Bed Z0 &amp; set PCB Top Z0">
                 Set PCB Z0
               </button>
             </div>
@@ -10988,6 +13882,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <label class="flex items-center gap-1.5 cursor-pointer text-slate-300" data-tip="Apply saved Bed Height Map Z-offset when streaming">
                 <input type="checkbox" id="cfg-enable-hmap" onchange="saveUIConfigPartial({{ enable_heightmap_leveling: this.checked }})" class="accent-cyan-500">
                 <span>Height Map</span>
+              </label>
+              <label class="flex items-center gap-1.5 cursor-pointer text-amber-200 col-span-2" data-tip="Skip $H / G53 homing when A4 copper board stays locked">
+                <input type="checkbox" id="cfg-skip-homing" onchange="saveUIConfigPartial({{ skip_workpiece_homing: this.checked }})" class="accent-amber-500">
+                <span>Skip Workpiece Homing (Board Locked)</span>
               </label>
             </div>
           </div>
@@ -11045,7 +13943,40 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                   <button type="button" id="hm-mode-3d" onclick="setHeightMapMode('3d')" class="px-2 py-0.5 bg-slate-800 text-slate-300 text-[11px] cursor-pointer">3D</button>
                 </div>
               </div>
-              <button type="button" id="btn-hm-scan" onclick="runHeightMapScan()" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer">Scan Bed</button>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <button type="button" onclick="fitHeightMapGridToSafeOffset()" class="px-2 py-1 rounded-lg bg-cyan-900/40 hover:bg-cyan-800/60 text-cyan-200 border border-cyan-500/40 text-[11px] cursor-pointer" data-tip="Fit grid inside holder-free offset zone on A4 board (no clamps)">Safe Area</button>
+                <button type="button" onclick="fitHeightMapGridToCopper()" class="px-2 py-1 rounded-lg bg-amber-900/40 hover:bg-amber-800/60 text-amber-200 border border-amber-500/40 text-[11px] cursor-pointer" data-tip="Fit grid inside Front mounted PCB copper footprints clear of holders">Fit PCB</button>
+                <button type="button" onclick="fitHeightMapGridToBed()" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px] cursor-pointer" data-tip="Fit grid to machine mill bounds">Fit Bed</button>
+                <button type="button" onclick="applyCustomHmPreset(false)" class="px-2 py-1 rounded-lg bg-violet-900/45 hover:bg-violet-800/60 text-violet-200 border border-violet-500/40 text-[11px] cursor-pointer" data-tip="Load the single saved Custom preset &amp; limits">Custom</button>
+                <button type="button" onclick="saveCustomHmPreset(false)" class="px-2 py-1 rounded-lg bg-violet-700/45 hover:bg-violet-600/60 text-violet-100 border border-violet-400/50 text-[11px] font-semibold cursor-pointer" data-tip="Save current mesh grid &amp; limits to the single Custom preset only">Save Custom</button>
+                <button type="button" id="btn-hm-abort" onclick="abortHeightMapScan()" class="hidden px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer">Abort</button>
+                <button type="button" id="btn-hm-scan" onclick="openLiveHeightMapScannerModal()" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer" data-tip="Open Live Conductive / Bed-Mesh Scanner Modal (G38.2)">Scan Copper (Conductive)</button>
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-950/75 border border-slate-800/80 text-[10px]">
+              <span class="text-slate-400">Active Preset:</span>
+              <span id="hm-preset-badge" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[10px]">Safe Area (Std Limits)</span>
+            </div>
+            <div class="flex flex-wrap items-center justify-between gap-2 px-2 py-1 rounded-lg bg-slate-950/90 border border-slate-800 text-[10px] font-mono">
+              <div class="flex items-center gap-1.5">
+                <span class="text-slate-400">Mode:</span>
+                <select id="hm-probe-method" onchange="onProbeMethodChange(this.value, false)" class="bg-slate-900 border border-slate-700 rounded px-1.5 py-0.5 text-emerald-300 font-semibold focus:outline-none">
+                  <option value="conductive" selected>Conductive (Copper)</option>
+                  <option value="switch">Z-Switch</option>
+                </select>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <span id="hm-pin-badge" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono text-[10px]">PROBE: --</span>
+                <button type="button" onclick="testConductiveProbePin()" class="px-1.5 py-0.5 rounded bg-cyan-900/50 hover:bg-cyan-700/60 text-cyan-200 border border-cyan-500/40 cursor-pointer" data-tip="Query controller (?) to verify alligator clip continuity [Pn:P]">Test Clips (?)</button>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 text-[11px]">
+              <select id="hm-bucket-select" onchange="selectSavedHeightmap(this.value)" class="flex-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1 font-mono text-cyan-200 focus:outline-none">
+                <option value="">No saved bed height-maps in bucket yet</option>
+              </select>
+              <button type="button" onclick="deleteSelectedHeightmap()" class="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-600 text-slate-400 hover:text-white border border-slate-700 cursor-pointer" data-tip="Delete selected saved mesh from bucket" aria-label="Delete Heightmap">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
+              </button>
             </div>
             <div class="grid grid-cols-4 gap-1.5 text-[11px]">
               <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hm-xmin" type="number" value="25" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
@@ -11057,7 +13988,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <div><label class="block text-[9px] text-slate-400">Probe Z</label><input id="hm-zmin" type="number" step="0.5" value="-3" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               <div><label class="block text-[9px] text-slate-400">Feed</label><input id="hm-feed" type="number" value="60" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
             </div>
-            <canvas id="hm-canvas" class="w-full h-[210px] rounded bg-[#070a10] border border-slate-800/80"></canvas>
+            <canvas id="hm-canvas" class="w-full h-[230px] rounded bg-[#070a10] border border-slate-800/80"></canvas>
             <div id="hm-stats" class="text-[10px] font-mono text-slate-400 flex justify-between"><span id="hm-status">Ready</span></div>
           </div>
         </div>
@@ -11112,6 +14043,263 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     </div>
   </div>
 
+  <!-- Live Machine Bed-Mesh Scan Preview Modal -->
+  <div id="hm-live-scan-modal" class="hidden fixed inset-0 z-[77] bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
+    <div class="bg-[#0d111a] border border-emerald-500/50 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[93vh] flex flex-col overflow-hidden">
+      <div class="px-4 py-3 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5 flex-wrap">
+          <h3 class="text-sm font-bold text-slate-100">Live Machine &amp; Bed-Mesh Scan Preview</h3>
+          <span id="hml-machine-pill" class="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[11px] font-semibold">CNC Machine</span>
+        </div>
+        <div class="flex items-center gap-2">
+          <div class="inline-flex rounded-lg border border-slate-700 overflow-hidden">
+            <button type="button" id="hml-view-2d" onclick="setLiveHmModalView('2d')" class="px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer">2D Bed + Machine</button>
+            <button type="button" id="hml-view-3d" onclick="setLiveHmModalView('3d')" class="px-2.5 py-1 bg-slate-800 text-slate-300 text-xs cursor-pointer">3D Relief Mesh</button>
+          </div>
+          <button type="button" onclick="closeLiveHeightMapScannerModal()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold cursor-pointer">Close</button>
+        </div>
+      </div>
+
+      <div class="flex-1 grid grid-cols-1 lg:grid-cols-12 gap-3 p-3.5 overflow-y-auto">
+        <!-- Left Stage: Live CNC Bed + Clamps + Spindle + Serpentine Mesh -->
+        <div class="lg:col-span-8 flex flex-col gap-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span id="hml-phase-text" class="font-mono text-cyan-300 font-semibold">Ready · Verify planned points clear all clamps</span>
+            <div class="flex items-center gap-3 text-[11px] text-slate-300">
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-show-grid" checked onchange="syncLiveHmGridInputs(true)" class="accent-cyan-500"><span>Planned Grid</span></label>
+              <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-respect-holders" checked onchange="syncLiveHmGridInputs(true)" class="accent-rose-500"><span>Skip Clamps</span></label>
+            </div>
+          </div>
+
+          <canvas id="hm-live-machine-canvas" class="w-full h-[380px] sm:h-[420px] rounded-xl bg-[#070a10] border border-slate-800"></canvas>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] font-mono text-slate-400">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-cyan-400 inline-block"></span>Spindle Head</span>
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block"></span>Probing G38.2 &darr;</span>
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded bg-emerald-500 inline-block"></span>Probed Point</span>
+              <span class="inline-flex items-center gap-1"><span class="w-2.5 h-2.5 rounded bg-rose-500/60 border border-rose-400 inline-block"></span>Clamp Keep-out</span>
+            </div>
+            <span id="hml-stats" class="text-slate-300">Ready</span>
+          </div>
+        </div>
+
+        <!-- Right Sidebar: Telemetry + Grid Settings + WS Probe Console -->
+        <div class="lg:col-span-4 flex flex-col gap-2">
+          <div class="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1.5 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Live Machine Coordinates</span>
+              <div class="flex items-center gap-1.5">
+                <button type="button" onclick="refreshLiveHmMachineStatus()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[10px] font-mono cursor-pointer">Query ?</button>
+                <button type="button" onclick="sendFluidNCPlainCmd('G0 Z5')" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 text-[10px] font-mono cursor-pointer">Safe Z</button>
+              </div>
+            </div>
+            <div class="grid grid-cols-1 gap-1 font-mono text-[11px] bg-slate-950/90 border border-slate-800/80 rounded-lg p-1.5">
+              <div class="flex justify-between"><span class="text-slate-400">Work (WPos)</span><span id="hml-wpos" class="text-cyan-300 font-semibold">--</span></div>
+              <div class="flex justify-between"><span class="text-slate-400">Machine (MPos)</span><span id="hml-mpos" class="text-slate-200">--</span></div>
+              <div class="flex justify-between gap-2"><span class="text-slate-400 shrink-0">Last [PRB]</span><span id="hml-last-prb" class="text-emerald-300 truncate">--</span></div>
+              <div class="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
+                <span class="text-slate-400">Probe Pin [Pn]</span>
+                <div class="flex items-center gap-1.5">
+                  <span id="hml-probe-pin-badge" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono text-[10px]">PROBE: --</span>
+                  <button type="button" onclick="testConductiveProbePin()" class="px-1.5 py-0.5 rounded bg-cyan-900/50 hover:bg-cyan-700/60 text-cyan-200 border border-cyan-500/40 text-[10px] cursor-pointer">Test Clips (?)</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 space-y-1.5 text-xs">
+            <div class="flex items-center justify-between gap-1.5 flex-wrap">
+              <span class="text-[11px] font-semibold uppercase tracking-wide text-slate-400">Mesh Grid Setup (mm)</span>
+              <div class="flex items-center gap-1 flex-wrap">
+                <button type="button" onclick="fitLiveHmModalToSafeOffset()" class="px-2 py-0.5 rounded bg-cyan-900/45 hover:bg-cyan-800/60 text-cyan-200 border border-cyan-500/40 text-[10px] font-mono cursor-pointer" data-tip="Compute holder-free offset scan zone clear of all clamps">Safe Area</button>
+                <button type="button" onclick="fitLiveHmModalToCopper()" class="px-2 py-0.5 rounded bg-amber-900/40 hover:bg-amber-800/60 text-amber-200 border border-amber-500/40 text-[10px] font-mono cursor-pointer">Fit PCB</button>
+                <button type="button" onclick="fitLiveHmModalToBed()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[10px] font-mono cursor-pointer">Fit Bed</button>
+                <button type="button" onclick="fitLiveHmModalToCustom()" class="px-2 py-0.5 rounded bg-violet-900/45 hover:bg-violet-800/60 text-violet-200 border border-violet-500/40 text-[10px] font-mono cursor-pointer" data-tip="Apply the single editable Custom preset &amp; limits">Custom</button>
+              </div>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[10px]">
+              <span id="hml-preset-badge" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 font-mono text-[10px]">Safe Area (Std Limits)</span>
+              <button type="button" onclick="saveCustomHmPreset(true)" class="px-2 py-0.5 rounded bg-violet-700/50 hover:bg-violet-600/70 text-violet-100 border border-violet-400/50 text-[10px] font-mono font-semibold cursor-pointer" data-tip="Update ONLY the single Custom preset (leaves Safe Area / Fit PCB / Fit Bed automatic)">Update Custom Preset</button>
+            </div>
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <span class="text-slate-400 shrink-0">Probe Method</span>
+              <select id="hml-probe-method" onchange="onProbeMethodChange(this.value, true)" class="flex-1 bg-slate-950 border border-slate-700 rounded px-2 py-0.5 font-mono text-emerald-300 font-semibold focus:outline-none">
+                <option value="conductive" selected>Conductive (Copper Touch)</option>
+                <option value="switch">Mechanical Z-Switch</option>
+              </select>
+            </div>
+            <div class="grid grid-cols-4 gap-1 text-[11px]">
+              <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hml-xmin" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">X Max</label><input id="hml-xmax" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Y Min</label><input id="hml-ymin" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Y Max</label><input id="hml-ymax" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Nx</label><input id="hml-nx" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Ny</label><input id="hml-ny" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Probe Z</label><input id="hml-zmin" type="number" step="0.5" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Feed</label><input id="hml-feed" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+            </div>
+            <div class="grid grid-cols-12 gap-1 items-center text-[11px] pt-0.5">
+              <div class="col-span-3"><label class="block text-[9px] text-cyan-300/90">X Off (mm)</label><input id="hml-offx" type="number" step="1" value="0" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200"></div>
+              <div class="col-span-3"><label class="block text-[9px] text-cyan-300/90">Y Off (mm)</label><input id="hml-offy" type="number" step="1" value="0" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200"></div>
+              <label class="col-span-6 inline-flex items-center gap-1 pt-3 text-[10px] text-amber-200 cursor-pointer" data-tip="Keep A4 locked &amp; skip $H/G53 homing stage">
+                <input type="checkbox" id="hml-skip-homing" checked onchange="syncLiveHmGridInputs(true); saveUIConfigPartial({{ skip_workpiece_homing: this.checked }})" class="accent-amber-500">
+                <span>Skip Homing (No $H/G53)</span>
+              </label>
+            </div>
+            <div id="hml-conductive-opts" class="space-y-1 pt-1 border-t border-slate-800/80 text-[11px]">
+              <div class="grid grid-cols-4 gap-1">
+                <div><label class="block text-[9px] text-emerald-300/90">Hop Z (mm)</label><input id="hml-hopz" type="number" step="0.5" min="1" max="5" value="2.0" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+                <div><label class="block text-[9px] text-cyan-300/90" data-tip="Max downward search travel on Point 1 to find copper when Auto-Zero Copper Z0 is active">Pt1 Search</label><input id="hml-search-z" type="number" step="1" min="3" max="45" value="30" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200"></div>
+                <div><label class="block text-[9px] text-emerald-300/90">Tap Feed</label><input id="hml-fine-feed" type="number" step="5" min="5" max="100" value="25" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+                <div><label class="block text-[9px] text-emerald-300/90">Retract (mm)</label><input id="hml-retract" type="number" step="0.1" min="0.2" max="2.0" value="0.6" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              </div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300">
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-double-tap" checked class="accent-emerald-500"><span>2-Tap Precision</span></label>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-zero-first" checked class="accent-amber-500"><span>Auto-Zero Copper Z0 (Pt 1)</span></label>
+              </div>
+              <details class="rounded-lg bg-violet-950/25 border border-violet-500/35 px-2 py-1 text-[10px]">
+                <summary class="cursor-pointer font-semibold text-violet-200 select-none">Custom Preset Limits (Custom Preset Only)</summary>
+                <div class="grid grid-cols-5 gap-1 pt-1.5">
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Nx</label><input id="hml-lim-nx" type="number" min="2" max="60" value="20" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Ny</label><input id="hml-lim-ny" type="number" min="2" max="60" value="20" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Pt1 Z</label><input id="hml-lim-searchz" type="number" min="3" max="120" value="45" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Min Z</label><input id="hml-lim-zmin" type="number" step="0.5" min="-50" max="-0.5" value="-10" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Feed</label><input id="hml-lim-feed" type="number" min="10" max="1000" value="300" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                </div>
+                <div class="flex items-center justify-between gap-2 pt-1.5 text-[9.5px] text-slate-400">
+                  <span>Applies ONLY when using &ldquo;Custom&rdquo; preset.</span>
+                  <button type="button" onclick="saveCustomHmPreset(true)" class="px-2 py-0.5 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer">Save Limits</button>
+                </div>
+              </details>
+            </div>
+            <div id="hml-conductive-guide" class="rounded-lg bg-amber-950/35 border border-amber-500/35 px-2 py-1 text-[10px] text-amber-200/90 leading-snug">
+              <span class="font-bold text-amber-300">Conductive:</span> Spindle OFF (M5). Clip PCB copper &amp; V-bit, test <span class="font-mono">OPEN &harr; CONTACT [Pn:P]</span>, then release before Start.
+            </div>
+          </div>
+
+          <div class="w-full bg-slate-800 h-1.5 rounded-full overflow-hidden">
+            <div id="hml-progress-bar" class="bg-gradient-to-r from-cyan-500 to-emerald-400 h-full transition-all duration-200" style="width:0%"></div>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="hm-live-start-btn" onclick="runHeightMapScan()" class="flex-1 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer">Start Conductive Copper Scan</button>
+            <button type="button" id="hm-live-abort-btn" onclick="abortHeightMapScan()" class="hidden px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer">Abort &amp; Safe Z</button>
+          </div>
+
+          <div id="hml-probe-log" class="flex-1 min-h-[60px] max-h-[96px] overflow-y-auto bg-slate-950 border border-slate-800 rounded-xl p-2 space-y-1 font-mono text-[10px] text-slate-300">
+            <div class="text-slate-500">WebSocket probe replies &amp; coordinate stream appear here...</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Height-Map vs Flat Bed Dispatch Selection Modal -->
+  <div id="dispatch-heightmap-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-4">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+        <div class="min-w-0">
+          <div class="flex items-center gap-2 flex-wrap">
+            <span id="dhm-action-pill" class="px-2 py-0.5 rounded-md bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-mono text-[11px] font-bold">Stream Live</span>
+            <h3 class="text-sm font-bold text-slate-100">Choose G-Code Leveling Mode</h3>
+          </div>
+          <div id="dhm-filename" class="text-xs font-mono text-amber-300 mt-1 truncate">step.gcode</div>
+          <div id="dhm-machine-info" class="text-[11px] font-mono text-slate-400 truncate">Target Machine</div>
+        </div>
+        <button type="button" onclick="closeDispatchHeightmapModal()" class="text-slate-400 hover:text-white text-xs cursor-pointer">Close</button>
+      </div>
+
+      <div class="bg-slate-900/90 border border-slate-800 rounded-xl p-3 space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <label for="dhm-hm-select" class="text-[11px] font-semibold text-slate-300 uppercase tracking-wide">Saved Bed Height-Map Mesh (Bucket)</label>
+          <button type="button" onclick="dhmJumpToHeightmapScan()" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-[11px] cursor-pointer">Scan Bed (WebSocket)</button>
+        </div>
+        <select id="dhm-hm-select" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-xs text-slate-100 focus:outline-none"></select>
+        <div id="dhm-bucket-status" class="text-[11px] leading-relaxed"></div>
+        <div id="dhm-no-hm-warn" class="hidden text-[11px] text-amber-200 bg-amber-950/40 border border-amber-500/35 rounded-lg p-2">
+          No scanned bed mesh found in bucket yet. Click <strong>Scan Bed (WebSocket)</strong> above to probe probe points first, or send Flat Bed G-code below.
+        </div>
+      </div>
+
+      <div class="space-y-2.5 text-xs">
+        <div class="p-3 rounded-xl border border-emerald-500/45 bg-emerald-950/20 space-y-2">
+          <div class="font-bold text-emerald-300">Option 1: Generate G-Code According to Height Map</div>
+          <p class="text-[11px] text-slate-300 leading-relaxed">Combines this step&apos;s flat path with the probed mesh bed (2.0mm segments, bilinear + IDW Z), saves the leveled G-code to the job bucket for later reuse, and opens the 2D/3D Preview before sending.</p>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" id="dhm-btn-gen-preview" onclick="dispatchGenerateHeightmapAndPreview(true)" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer">Generate Height-Map G-Code &amp; Preview</button>
+            <button type="button" id="dhm-btn-use-saved" onclick="dispatchPreviewSavedBucketAndSend()" class="hidden px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer">Preview Saved Bucket Copy</button>
+          </div>
+        </div>
+
+        <div class="p-3 rounded-xl border border-slate-700/80 bg-slate-900/70 space-y-2">
+          <div class="font-bold text-slate-200">Option 2: Use Flat Bed G-Code (Unmodified Z)</div>
+          <p class="text-[11px] text-slate-400">Dispatches the original flat-plane G-code without mesh bed height compensation.</p>
+          <div class="flex flex-wrap gap-2">
+            <button type="button" id="dhm-btn-preview-flat" onclick="dispatchPreviewFlat()" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold cursor-pointer">Preview Flat G-Code</button>
+            <button type="button" id="dhm-btn-send-flat" onclick="dispatchExecuteFlatNow()" class="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-semibold cursor-pointer">Send Flat G-Code</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Conductive Probing Ground & Trigger Confirmation Modal -->
+  <div id="conductive-probe-confirm-modal" class="hidden fixed inset-0 z-[82] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#0d111a] border border-amber-500/60 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">
+      <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+        <div class="flex items-center gap-3">
+          <span class="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 shrink-0">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></svg>
+          </span>
+          <div>
+            <h3 class="text-sm font-bold text-slate-100">Conductive Probing Setup Check</h3>
+            <div id="cp-action-label" class="text-xs font-mono text-amber-300">Conductive Copper Bed-Mesh Scan</div>
+          </div>
+        </div>
+        <button type="button" onclick="resolveConductiveProbeConfirm(false)" class="text-slate-400 hover:text-white text-xs cursor-pointer">Close</button>
+      </div>
+
+      <p class="text-xs text-slate-200 leading-relaxed">
+        Before conducting conductive probing, confirm you have grounded the tool bit and connected the probe trigger wire to the copper sheet:
+      </p>
+
+      <div class="space-y-2 text-xs">
+        <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 cursor-pointer">
+          <input type="checkbox" id="cp-chk-ground" onchange="_updateConductiveConfirmBtn()" class="mt-0.5 accent-emerald-500 shrink-0">
+          <span>
+            <span class="font-semibold text-slate-100 block">Bit is grounded (GND clip)</span>
+            <span class="text-[11px] text-slate-400">Ground alligator clip is securely attached to the V-bit / collet and the spindle motor is OFF.</span>
+          </span>
+        </label>
+        <label class="flex items-start gap-2.5 p-2.5 rounded-xl bg-slate-900/90 border border-slate-800 hover:border-emerald-500/40 cursor-pointer">
+          <input type="checkbox" id="cp-chk-trigger" onchange="_updateConductiveConfirmBtn()" class="mt-0.5 accent-emerald-500 shrink-0">
+          <span>
+            <span class="font-semibold text-slate-100 block">Trigger connected to copper sheet (Probe clip)</span>
+            <span class="text-[11px] text-slate-400">Probe signal clip is connected to bare PCB copper and the bit is clear above the board (not touching).</span>
+          </span>
+        </label>
+      </div>
+
+      <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-950/90 border border-slate-800 text-[11px]">
+        <div class="flex items-center gap-2">
+          <span class="text-slate-400 font-mono">Live Pin:</span>
+          <span id="cp-probe-pin-badge" class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 font-mono text-[10px]">PROBE: --</span>
+        </div>
+        <button type="button" onclick="testConductiveProbePin()" class="px-2 py-1 rounded-lg bg-cyan-900/50 hover:bg-cyan-700/60 text-cyan-200 border border-cyan-500/40 font-mono text-[10px] cursor-pointer">Test Clips (?)</button>
+      </div>
+
+      <div id="cp-contact-warn" class="hidden rounded-xl bg-rose-950/45 border border-rose-500/50 px-3 py-2 text-[11px] text-rose-200 leading-snug">
+        Controller currently reports <span class="font-mono font-bold">CONTACT [Pn:P]</span>. Separate the bit from the copper or fix a shorted clip so it reads <span class="font-mono font-bold">PROBE: OPEN</span> before probing.
+      </div>
+
+      <div class="flex items-center justify-end gap-2 pt-1">
+        <button type="button" onclick="resolveConductiveProbeConfirm(false)" class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer">Cancel</button>
+        <button type="button" id="cp-confirm-proceed" onclick="resolveConductiveProbeConfirm(true)" disabled class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold opacity-40 cursor-not-allowed">Yes, Both Connected — Start Probing</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Pre-Flight Confirmation Modal (Asked BEFORE streaming any Macro or G-code) -->
   <div id="preflight-confirm-modal" class="hidden fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
     <div class="bg-[#0d111a] border border-blue-500/50 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">
@@ -11158,14 +14346,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Interactive G-Code Toolpath Viewer Modal -->
-  <div id="gcode-viewer-modal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-6">
-    <div class="bg-[#0d111a] border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[92vh] flex flex-col overflow-hidden">
+  <div id="gcode-viewer-modal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
       <div class="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0">
-          <h3 id="gv-filename" class="font-mono text-sm font-bold text-slate-100 truncate">file.gcode</h3>
+          <div class="flex items-center gap-2 min-w-0">
+            <h3 id="gv-filename" class="font-mono text-sm font-bold text-slate-100 truncate">file.gcode</h3>
+            <span id="gv-op-badge" class="hidden px-2 py-0.5 text-[10px] font-mono font-semibold rounded border shrink-0"></span>
+          </div>
           <div id="gv-filepath" class="text-[11px] font-mono text-slate-400 truncate"></div>
         </div>
         <div class="flex flex-wrap items-center gap-1.5">
+          <div class="inline-flex rounded-lg border border-slate-700 overflow-hidden">
+            <button type="button" id="gv-var-flat" onclick="switchGCodeViewerVariant('flat')" class="px-2.5 py-1 bg-blue-600 text-white font-semibold text-xs cursor-pointer">Flat Bed</button>
+            <button type="button" id="gv-var-leveled" onclick="switchGCodeViewerVariant('leveled')" class="px-2.5 py-1 bg-slate-800 text-slate-300 hover:text-white font-semibold text-xs cursor-pointer">Height-Map (Bucket)</button>
+          </div>
           <div class="inline-flex rounded-lg border border-slate-700 overflow-hidden">
             <button type="button" id="gv-mode-2d" onclick="setGCodeViewMode('2d')" class="px-2.5 py-1 bg-cyan-600 text-white font-semibold text-xs cursor-pointer">2D</button>
             <button type="button" id="gv-mode-3d" onclick="setGCodeViewMode('3d')" class="px-2.5 py-1 bg-slate-800 text-slate-300 hover:text-white font-semibold text-xs cursor-pointer">3D</button>
@@ -11175,11 +14370,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             <button type="button" onclick="setGCode3DPreset('front')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px] cursor-pointer">Front</button>
             <button type="button" onclick="setGCode3DPreset('side')" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-[11px] cursor-pointer">Side</button>
           </div>
+          <div class="inline-flex items-center rounded-lg border border-slate-700 bg-slate-800/80 overflow-hidden font-mono text-xs">
+            <button type="button" onclick="zoomGCodeView(0.75)" class="px-2 py-1 hover:bg-slate-700 text-slate-200 cursor-pointer" data-tip="Zoom Out" aria-label="Zoom Out">&minus;</button>
+            <span id="gv-zoom-lbl" class="px-2 py-1 text-cyan-300 border-x border-slate-700 min-w-[44px] text-center">1.0x</span>
+            <button type="button" onclick="zoomGCodeView(1.35)" class="px-2 py-1 hover:bg-slate-700 text-slate-200 cursor-pointer" data-tip="Zoom In" aria-label="Zoom In">+</button>
+          </div>
+          <button type="button" onclick="fitGCodeView('path')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 text-xs font-semibold cursor-pointer" data-tip="Zoom directly to active G-code toolpath">Fit Path</button>
+          <button type="button" onclick="fitGCodeView('bed')" class="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold cursor-pointer" data-tip="Fit entire 275x170mm CNC Bed">Fit Bed</button>
           <button type="button" onclick="copyGCodePath(gcodeViewerState.filename, this)" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer" data-tip="Copy Path" aria-label="Copy Path">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
-          </button>
-          <button type="button" onclick="fitGCodeView()" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer" data-tip="Fit Bed" aria-label="Fit Bed">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
           </button>
           <button type="button" onclick="closeGCodeViewer()" class="p-1.5 rounded-lg bg-red-600/80 hover:bg-red-500 text-white cursor-pointer" data-tip="Close" aria-label="Close Viewer">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
@@ -11195,10 +14394,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         </label>
       </div>
 
+      <div id="gv-hm-banner" class="hidden px-4 py-1.5 bg-slate-950/90 border-b border-slate-800 text-[11px] text-slate-300"></div>
+
       <div class="px-4 py-2 bg-slate-900/60 border-b border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div id="gv-stats" class="flex flex-wrap items-center gap-1.5 font-mono text-[11px]"></div>
         <div class="flex flex-wrap items-center gap-2.5 text-slate-300">
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeBed(this)" class="accent-indigo-400"><span class="text-indigo-300">Bed</span></label>
+          <label class="inline-flex items-center gap-1 cursor-pointer" data-tip="Toggle A4 Copper Sheet & PCB layout preview under toolpaths"><input id="gv-toggle-copper" type="checkbox" checked onchange="toggleGCodeCopperSheet(this)" class="accent-amber-500"><span class="text-amber-300">Copper Sheet</span></label>
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeRapids(this)" class="accent-sky-400"><span class="text-sky-300">Rapids</span></label>
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeDrills(this)" class="accent-amber-400"><span class="text-amber-300">Plunges</span></label>
           <div class="flex items-center gap-1 border-l border-slate-700 pl-2.5">
@@ -11217,15 +14419,29 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         </div>
       </div>
 
-      <div class="flex-1 grid grid-cols-1 lg:grid-cols-3 min-h-[380px] overflow-hidden">
-        <div class="lg:col-span-2 relative bg-[#070a10] flex flex-col">
-          <div id="gv-sim-hud" class="px-3 py-1 bg-slate-900/90 border-b border-slate-800/80 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300"></div>
-          <canvas id="gv-canvas" class="w-full h-full min-h-[350px] cursor-grab active:cursor-grabbing"></canvas>
-          <div class="px-4 py-2 bg-slate-900/80 border-t border-slate-800 flex items-center gap-3">
+      <div class="flex-1 grid grid-cols-1 lg:grid-cols-3 min-h-0 overflow-hidden">
+        <div class="lg:col-span-2 relative bg-[#070a10] flex flex-col min-h-0">
+          <div id="gv-sim-hud" class="px-3 py-1 bg-slate-900/90 border-b border-slate-800/80 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300 shrink-0"></div>
+          <div class="relative flex-1 min-h-[220px]">
+            <canvas id="gv-canvas" class="w-full h-full min-h-[220px] block cursor-grab active:cursor-grabbing"></canvas>
+            <span id="gv-cursor-mm" class="pointer-events-none absolute bottom-2 right-2.5 px-2 py-0.5 rounded bg-slate-950/85 border border-slate-800 font-mono text-[10px] text-slate-400">Wheel: Zoom · Drag: Pan · DblClick: 2.2x</span>
+          </div>
+          <div class="px-4 py-2 bg-slate-900/80 border-t border-slate-800 flex items-center gap-3 shrink-0">
             <input type="range" id="gv-progress-slider" min="0" max="100" value="100" oninput="scrubGCodeProgress(this.value)" class="w-full accent-cyan-400 cursor-pointer">
           </div>
         </div>
-        <div id="gv-source-code" class="bg-slate-950 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto font-mono text-[11px] max-h-[460px] p-1"></div>
+        <div id="gv-source-code" class="bg-slate-950 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto font-mono text-[11px] min-h-0 max-h-full p-1"></div>
+      </div>
+
+      <div id="gv-dispatch-footer" class="px-4 py-2.5 bg-slate-900/95 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+        <div class="text-[11px] text-slate-400 font-mono">Inspect toolpath above, then choose an action or close to keep saved in bucket.</div>
+        <div class="flex flex-wrap items-center gap-2">
+          <button type="button" id="gv-act-download" onclick="downloadCurrentViewerGCode()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold cursor-pointer">Download (Flat)</button>
+          <button type="button" id="gv-act-stream" onclick="confirmViewerDispatch('stream', this)" class="px-2.5 py-1.5 rounded-lg bg-sky-600/25 hover:bg-sky-600 text-sky-200 hover:text-white border border-sky-500/40 text-xs font-semibold cursor-pointer">Stream (Flat)</button>
+          <button type="button" id="gv-act-upload" onclick="confirmViewerDispatch('upload', this)" class="px-2.5 py-1.5 rounded-lg bg-blue-600/25 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 text-xs font-semibold cursor-pointer">Send to SD (Flat)</button>
+          <button type="button" id="gv-act-cut" onclick="confirmViewerDispatch('cut', this)" class="px-2.5 py-1.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600 text-emerald-200 hover:text-white border border-emerald-500/40 text-xs font-semibold cursor-pointer">Upload &amp; Cut (Flat)</button>
+          <button type="button" onclick="closeGCodeViewer()" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 text-xs font-semibold cursor-pointer">Close</button>
+        </div>
       </div>
     </div>
   </div>
@@ -11240,12 +14456,14 @@ def generate_html_dashboard(sheets, holders_mgr: HolderManager, generated_files,
                             output_html="manufacture_guides/index.html",
                             bed_operations: Optional[Dict[int, List[Dict[str, Any]]]] = None,
                             layer_cache: Optional[LayerGeometryCache] = None,
-                            sync_root_dashboard: bool = True):
+                            sync_root_dashboard: bool = True,
+                            tool_info: Optional[Dict[str, Any]] = None):
     os.makedirs(os.path.dirname(output_html) or ".", exist_ok=True)
 
     html_guides = build_html_dashboard_content(
         sheets, holders_mgr, generated_files, config, fluidnc_ip,
-        img_prefix="../manufacture_svg/", bed_operations=bed_operations, layer_cache=layer_cache
+        img_prefix="../manufacture_svg/", bed_operations=bed_operations, layer_cache=layer_cache,
+        tool_info=tool_info,
     )
     with open(output_html, "w", encoding="utf-8") as f:
         f.write(html_guides)
@@ -11254,7 +14472,8 @@ def generate_html_dashboard(sheets, holders_mgr: HolderManager, generated_files,
     if sync_root_dashboard:
         html_root = build_html_dashboard_content(
             sheets, holders_mgr, generated_files, config, fluidnc_ip,
-            img_prefix="manufacture_svg/", bed_operations=bed_operations, layer_cache=layer_cache
+            img_prefix="manufacture_svg/", bed_operations=bed_operations, layer_cache=layer_cache,
+            tool_info=tool_info,
         )
         root_dash = "manufacture_dashboard.html"
         try:
@@ -11273,9 +14492,15 @@ _FLUIDNC_WCO_CACHE: Dict[str, Tuple[float, float, float]] = {}
 
 
 def parse_fluidnc_status_line(text: str, ip: str = "192.168.8.109") -> Dict[str, Any]:
-    """Parse <State|MPos:x,y,z|WCO:x,y,z|...> into structured coordinates."""
-    info: Dict[str, Any] = {"state": "Unknown", "mpos": None, "wpos": None}
-    m = re.search(r"<([^>]+)>", text or "")
+    """Parse <State|MPos:x,y,z|WCO:x,y,z|Pn:...|...> into structured coordinates and pin state."""
+    info: Dict[str, Any] = {
+        "state": "Unknown",
+        "mpos": None,
+        "wpos": None,
+        "pins": "",
+        "probe_triggered": False,
+    }
+    m = re.search(r"<((?:Idle|Run|Hold|Jog|Alarm|Door|Check|Home|Sleep)(?::\d+)?(?:\|[^>\n]*)?|[A-Za-z][A-Za-z0-9:_-]*\|[^>\n]*)>", text or "")
     if not m:
         return info
     parts = m.group(1).split("|")
@@ -11297,6 +14522,10 @@ def parse_fluidnc_status_line(text: str, ip: str = "192.168.8.109") -> Dict[str,
             if len(vals) == 3:
                 wco = (vals[0], vals[1], vals[2])
                 _FLUIDNC_WCO_CACHE[ip] = wco
+        elif p.startswith("Pn:"):
+            pins_val = p[3:].strip()
+            info["pins"] = pins_val
+            info["probe_triggered"] = ("P" in pins_val)
     if mpos is not None and wpos is None:
         if wco is not None:
             wpos = [round(mpos[0] - wco[0], 3), round(mpos[1] - wco[1], 3), round(mpos[2] - wco[2], 3)]
@@ -11508,6 +14737,10 @@ class _RawSerialPort:
 
 
 _GRBL_REALTIME_CMDS = {"?", "!", "~", "\x18", "\x85"}
+_PRB_LINE_RE = re.compile(
+    r"\[PRB:\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*(?::\s*(\d))?\s*\]",
+    re.IGNORECASE,
+)
 
 
 class _BaseGrblLink:
@@ -11519,6 +14752,7 @@ class _BaseGrblLink:
         self._on_event = on_event
         self.dialect = (dialect or "grbl").lower()
         self._lock = threading.Lock()
+        self._status_cv = threading.Condition(self._lock)
         self._cmd_lock = threading.Lock()
         self._rx_buf = ""
         self._reply_q: queue.Queue = queue.Queue()
@@ -11526,10 +14760,14 @@ class _BaseGrblLink:
         self.connecting = False
         self.last_error = ""
         self.last_status_ts = 0.0
+        self._status_seq = 0
         self.status_text = ""
         self.state = "Offline"
         self.mpos: Optional[List[float]] = None
         self.wpos: Optional[List[float]] = None
+        self.pins: str = ""
+        self.probe_triggered: bool = False
+        self.last_probe: Optional[Dict[str, Any]] = None
         self.sd_mounted: Optional[bool] = None
         self._stop_ev = threading.Event()
 
@@ -11567,15 +14805,20 @@ class _BaseGrblLink:
                         self.mpos = parsed["mpos"]
                     if parsed["wpos"] is not None:
                         self.wpos = parsed["wpos"]
+                    self.pins = str(parsed.get("pins") or "")
+                    self.probe_triggered = bool(parsed.get("probe_triggered", False))
                     self.last_status_ts = time.time()
+                    self._status_seq += 1
+                    self._status_cv.notify_all()
                 self._emit("status_tick", {
                     "via": self.link_name,
                     "status": line,
                     "state": self.state,
                     "mpos": self.mpos,
                     "wpos": self.wpos,
+                    "pins": self.pins,
+                    "probe_triggered": self.probe_triggered,
                 })
-                self._reply_q.put(("status", line))
             elif self.dialect == "marlin" and parse_marlin_status_line(line) is not None:
                 parsed_m = parse_marlin_status_line(line)
                 with self._lock:
@@ -11584,6 +14827,8 @@ class _BaseGrblLink:
                     self.mpos = parsed_m["mpos"]
                     self.wpos = parsed_m["wpos"]
                     self.last_status_ts = time.time()
+                    self._status_seq += 1
+                    self._status_cv.notify_all()
                 self._emit("status_tick", {
                     "via": self.link_name,
                     "status": line,
@@ -11591,12 +14836,25 @@ class _BaseGrblLink:
                     "mpos": self.mpos,
                     "wpos": self.wpos,
                 })
-                self._reply_q.put(("status", line))
             else:
                 if "No SD" in line or "SD card" in line or "SD init fail" in line:
                     self.sd_mounted = ("No SD" not in line and "fail" not in line)
-                self._emit("console", {"via": self.link_name, "line": line, "ts": time.strftime("%H:%M:%S")})
-                self._reply_q.put(("line", line))
+                m_prb = _PRB_LINE_RE.search(line)
+                if m_prb:
+                    prb_obj = {
+                        "x": float(m_prb.group(1)),
+                        "y": float(m_prb.group(2)),
+                        "z": float(m_prb.group(3)),
+                        "ok": (m_prb.group(4) or "1") == "1",
+                        "ts": time.time(),
+                        "raw": line,
+                    }
+                    with self._lock:
+                        self.last_probe = prb_obj
+                    self._emit("probe", prb_obj)
+                if not line.startswith(("PING:", "CURRENT_ID:", "ACTIVE_ID:")):
+                    self._emit("console", {"via": self.link_name, "line": line, "ts": time.strftime("%H:%M:%S")})
+                    self._reply_q.put(("line", line))
 
     def _drain_reply_q(self):
         while True:
@@ -11621,23 +14879,20 @@ class _BaseGrblLink:
                     return True, f"Sent Marlin Quickstop (M410) via {self.link_name}"
                 return True, f"Marlin realtime {repr(rt_cmd)} skipped"
 
-            self._write_raw(rt_cmd.encode("latin-1"))
-            if rt_cmd == "\x18":
-                self._reply_q.put(("abort", "Controller reset (0x18)"))
-                return True, f"Sent E-Stop/Reset (0x18) via {self.link_name}"
-            if rt_cmd == "\x85":
-                return True, f"Sent Jog Cancel (0x85) via {self.link_name}"
             if rt_cmd == "?":
-                t0 = time.time()
-                while time.time() - t0 < 1.2:
-                    try:
-                        kind, val = self._reply_q.get(timeout=0.15)
-                        if kind == "status":
-                            return True, val
-                    except queue.Empty:
-                        if time.time() - self.last_status_ts < 0.8 and self.status_text:
-                            return True, self.status_text
-                return (True, self.status_text) if self.status_text else (False, "Status timeout")
+                with self._lock:
+                    seq0 = self._status_seq
+                self._write_raw(b"?")
+                with self._status_cv:
+                    self._status_cv.wait_for(lambda: self._status_seq > seq0 or not self.connected, timeout=1.2)
+                    txt = self.status_text
+                    seq_now = self._status_seq
+                if seq_now > seq0 and txt:
+                    return True, txt
+                if time.time() - self.last_status_ts < 0.8 and txt:
+                    return True, txt
+                return (False, f"{self.link_name} disconnected") if not self.connected else (False, "Status timeout")
+            self._write_raw(rt_cmd.encode("latin-1"))
             return True, f"Sent realtime {repr(rt_cmd)} via {self.link_name}"
         except Exception as e:
             return False, str(e)
@@ -11897,8 +15152,13 @@ class CNCWebSocketBridge(_BaseGrblLink):
                             self._sock.sendall(self._encode_client_frame(payload, opcode=0xA))
                 elif opcode in (0x1, 0x2, 0x0):
                     txt = payload.decode("utf-8", errors="replace")
-                    if txt.rstrip().endswith(">") and not txt.endswith(("\n", "\r")):
-                        txt += "\n"
+                    if txt and not txt.endswith(("\n", "\r")):
+                        stripped_tail = txt.rstrip()
+                        if (
+                            stripped_tail.endswith((">", "ok", "]"))
+                            or any(tok in txt for tok in ("[PRB:", "error:", "ALARM:", "PING:", "CURRENT_ID:", "ACTIVE_ID:"))
+                        ):
+                            txt += "\n"
                     self._feed_text(txt, key_ip=self.ip)
             except socket.timeout:
                 continue
@@ -11945,13 +15205,15 @@ class CNCSerialBridge(_BaseGrblLink):
         self.port_path = ""
         self.baudrate = 115200
         self._serial: Optional[_RawSerialPort] = None
+        self._tx_lock = threading.Lock()
         self._rx_thread: Optional[threading.Thread] = None
         self._poll_thread: Optional[threading.Thread] = None
 
     def _write_raw(self, payload: bytes):
-        if not self._serial or not self._serial.is_open:
-            raise ConnectionError("USB Serial port not open")
-        self._serial.write(payload)
+        with self._tx_lock:
+            if not self._serial or not self._serial.is_open:
+                raise ConnectionError("USB Serial port not open")
+            self._serial.write(payload)
 
     @staticmethod
     def resolve_cnc_port(requested: str = "auto") -> Optional[str]:
@@ -12300,6 +15562,9 @@ def _http_probe_fluidnc(ip: str, timeout: float = 1.6) -> Tuple[bool, str]:
         req = urllib.request.Request(url, headers={"User-Agent": "PCBPanelizer/2.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             text = resp.read().decode("utf-8", errors="replace").strip()
+            low = text.lower()
+            if low.startswith("<!doctype") or low.startswith("<html"):
+                return False, "Non-FluidNC HTTP response"
             return True, text or "Online"
     except Exception:
         try:
@@ -12345,6 +15610,24 @@ class CNCBridgeManager:
         self._sse_lock = threading.Lock()
         self._sse_clients: List[queue.Queue] = []
         self._console_tail: List[Dict[str, str]] = []
+        self._hm_lock = threading.RLock()
+        self._hm_abort_ev = threading.Event()
+        self._hm_state: Dict[str, Any] = {
+            "scanning": False,
+            "machine_id": self.machine_id,
+            "current": 0,
+            "total": 0,
+            "probed_count": 0,
+            "nx": 0,
+            "ny": 0,
+            "xs": [],
+            "ys": [],
+            "points": [],
+            "latest_point": None,
+            "aborted": False,
+            "message": "",
+            "error": "",
+        }
         self._stream_lock = threading.RLock()
         self._stream_session: Dict[str, Any] = {
             "active": False,
@@ -12450,6 +15733,8 @@ class CNCBridgeManager:
             if len(self._console_tail) > 60:
                 self._console_tail = self._console_tail[-60:]
             self._broadcast("console", enriched)
+        elif event_type == "probe":
+            self._broadcast("probe", enriched)
         elif event_type == "status_tick":
             self._broadcast("status", self.get_status_snapshot(probe_if_idle=False))
 
@@ -12595,6 +15880,8 @@ class CNCBridgeManager:
                 "state": link.state,
                 "mpos": link.mpos,
                 "wpos": link.wpos,
+                "pins": getattr(link, "pins", ""),
+                "probe_triggered": bool(getattr(link, "probe_triggered", False)),
                 "transport_configured": self.transport_mode,
                 "transport_active": link.link_name,
                 "ws_connected": self.ws_bridge.connected,
@@ -12614,7 +15901,11 @@ class CNCBridgeManager:
                 if self.ws_bridge.connected:
                     return self.get_status_snapshot(probe_if_idle=False)
             ok, st = _http_probe_fluidnc(self.ip, timeout=1.5)
-            parsed = parse_fluidnc_status_line(st, ip=self.ip) if ok else {"state": "Offline", "mpos": None, "wpos": None}
+            parsed = (
+                parse_fluidnc_status_line(st, ip=self.ip)
+                if ok
+                else {"state": "Offline", "mpos": None, "wpos": None, "pins": "", "probe_triggered": False}
+            )
             return {
                 **base_meta,
                 "online": ok,
@@ -12623,6 +15914,8 @@ class CNCBridgeManager:
                 "state": parsed["state"],
                 "mpos": parsed["mpos"],
                 "wpos": parsed["wpos"],
+                "pins": str(parsed.get("pins") or ""),
+                "probe_triggered": bool(parsed.get("probe_triggered", False)),
                 "transport_configured": self.transport_mode,
                 "transport_active": "http" if ok else "none",
                 "ws_connected": False,
@@ -12650,6 +15943,8 @@ class CNCBridgeManager:
             "state": "Offline",
             "mpos": None,
             "wpos": None,
+            "pins": "",
+            "probe_triggered": False,
             "transport_configured": self.transport_mode,
             "transport_active": "none",
             "ws_connected": self.ws_bridge.connected,
@@ -12735,6 +16030,19 @@ class CNCBridgeManager:
     def get_stream_snapshot(self) -> Dict[str, Any]:
         with self._stream_lock:
             return {k: v for k, v in self._stream_session.items() if k != "event"}
+
+    def get_heightmap_scan_snapshot(self) -> Dict[str, Any]:
+        with self._hm_lock:
+            snap = dict(self._hm_state)
+            snap["points"] = list(self._hm_state.get("points") or [])
+            return snap
+
+    def abort_heightmap_scan(self) -> Dict[str, Any]:
+        self._hm_abort_ev.set()
+        with self._hm_lock:
+            if self._hm_state.get("scanning"):
+                self._hm_state["message"] = "Aborting bed mesh scan safely..."
+        return self.get_heightmap_scan_snapshot()
 
     def _get_machine_safe_limits(self) -> Tuple[float, float]:
         """Return (bed_travel_x_mm, x_switch_backoff_threshold_mm) from machine profile or manufacture_config.json."""
@@ -13233,6 +16541,12 @@ def load_macros_catalog(macros_dir: str = "macros") -> Dict[str, Any]:
             "y_min_mm": 25.0, "y_max_mm": 130.0,
             "nx": 5, "ny": 4,
             "safe_z_mm": 5.0, "probe_min_z_mm": -3.0, "feed_mm_min": 60.0,
+            "probe_method": "conductive",
+            "hop_z_mm": 2.0,
+            "double_tap": True,
+            "fine_feed_mm_min": 25.0,
+            "retract_mm": 0.6,
+            "zero_on_first": True,
         }),
     }
 
@@ -13270,13 +16584,165 @@ def _park_bridge_tool_change(ip: str, machine_id: Optional[str] = None):
     _bridge_send_or_raise(ip, f"G53 G0 X{bed_x:.3f} Y0.000", machine_id=machine_id)
 
 
-def _bridge_send_or_raise(ip: str, cmd: str, expect_probe: bool = False, machine_id: Optional[str] = None) -> str:
+def _bridge_send_or_raise(
+    ip: str, cmd: str, expect_probe: bool = False, machine_id: Optional[str] = None, timeout: float = 25.0
+) -> str:
     """Execute a controller command through the resolved machine bridge and raise on controller errors."""
     br = _pick_bridge(machine_id=machine_id, ip=ip)
-    ok, reply = br.send_command(ip, cmd, timeout=25.0, expect_probe=expect_probe)
+    ok, reply = br.send_command(ip, cmd, timeout=timeout, expect_probe=expect_probe)
     if not ok:
         raise RuntimeError(f"CNC error on '{cmd}': {reply}")
     return reply
+
+
+def _parse_probe_reply(reply_text: str) -> Optional[Tuple[float, float, float, bool]]:
+    """Extract (px, py, pz, triggered) from GRBL/FluidNC [PRB:x,y,z:ok] coordinate reply."""
+    if not reply_text:
+        return None
+    m = _PRB_LINE_RE.search(reply_text)
+    if not m:
+        return None
+    return float(m.group(1)), float(m.group(2)), float(m.group(3)), ((m.group(4) or "1") == "1")
+
+
+def compute_holder_free_scan_bounds(
+    sheet_w: float,
+    y_split: float,
+    hmgr: HolderManager,
+    half: str = "front",
+    tool_radius: float = 2.5,
+    clearance_margin: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Compute the largest axis-aligned rectangular scan area on the copper sheet that sits
+    inside a holder-free offset zone clear of all workpiece holders and the Z-limit switch.
+    """
+    rx0 = max(2.0, float(clearance_margin))
+    rx1 = max(rx0 + 20.0, float(sheet_w) - float(clearance_margin))
+    ry0 = max(2.0, float(clearance_margin))
+    ry1 = max(ry0 + 20.0, float(y_split) - float(clearance_margin))
+
+    boxes: List[Tuple[float, float, float, float]] = []
+    extra = float(tool_radius) + float(clearance_margin)
+    y_shift = float(hmgr.y_split) if half == "back" else 0.0
+    for h in (hmgr.holders or []):
+        hx = float(h.get("x", 0.0))
+        hy = float(h.get("y", 0.0)) - y_shift
+        gap = float(h.get("holder_gap", 3.0))
+        shape = str(h.get("shape", "circle")).lower().strip()
+        if shape == "circle":
+            r = float(h.get("diameter", 12.0)) / 2.0 + gap + extra
+            boxes.append((hx - r, hx + r, hy - r, hy + r))
+        else:
+            hw = float(h.get("width", 12.0)) / 2.0 + gap + extra
+            hl = float(h.get("length", 22.0)) / 2.0 + gap + extra
+            boxes.append((hx - hw, hx + hw, hy - hl, hy + hl))
+    zsw = hmgr.z_probe_switch or {}
+    if zsw.get("enabled", True):
+        sx = float(zsw.get("x_mm", 272.001))
+        sy = float(zsw.get("y_mm", 135.002))
+        sw = float(zsw.get("width_mm", 7.0)) / 2.0 + float(zsw.get("danger_margin_mm", 6.0)) + extra
+        sl = float(zsw.get("length_mm", 20.0)) / 2.0 + float(zsw.get("danger_margin_mm", 6.0)) + extra
+        boxes.append((sx - sw, sx + sw, sy - sl, sy + sl))
+
+    for _ in range(2):
+        for bx0, bx1, by0, by1 in boxes:
+            if bx1 <= rx0 or bx0 >= rx1 or by1 <= ry0 or by0 >= ry1:
+                continue
+            candidates = []
+            if bx1 < rx1 - 15.0:
+                candidates.append((bx1, rx1, ry0, ry1))
+            if bx0 > rx0 + 15.0:
+                candidates.append((rx0, bx0, ry0, ry1))
+            if by1 < ry1 - 15.0:
+                candidates.append((rx0, rx1, by1, ry1))
+            if by0 > ry0 + 15.0:
+                candidates.append((rx0, rx1, ry0, by0))
+            if candidates:
+                best = max(candidates, key=lambda c: max(0.0, c[1] - c[0]) * max(0.0, c[3] - c[2]))
+                rx0, rx1, ry0, ry1 = best
+
+    return {
+        "x_min": round(rx0, 1),
+        "x_max": round(rx1, 1),
+        "y_min": round(ry0, 1),
+        "y_max": round(ry1, 1),
+    }
+
+
+def extract_heightmap_scan_kwargs(req_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Extract normalized heightmap scan parameters shared by FastAPI/HTTP handlers."""
+    return {
+        "x_min": float(req_data.get("x_min", 25.0)),
+        "x_max": float(req_data.get("x_max", 185.0)),
+        "y_min": float(req_data.get("y_min", 25.0)),
+        "y_max": float(req_data.get("y_max", 130.0)),
+        "nx": int(req_data.get("nx", 5)),
+        "ny": int(req_data.get("ny", 4)),
+        "safe_z": float(req_data.get("safe_z", 5.0)),
+        "probe_min_z": float(req_data.get("probe_min_z", -3.0)),
+        "feed": float(req_data.get("feed", 60.0)),
+        "half": str(req_data.get("half", "front")),
+        "respect_holders": bool(req_data.get("respect_holders", True)),
+        "probe_method": str(req_data.get("probe_method", "conductive")),
+        "hop_z": float(req_data.get("hop_z", 2.0)),
+        "double_tap": bool(req_data.get("double_tap", True)),
+        "fine_feed": float(req_data.get("fine_feed", 25.0)),
+        "retract_mm": float(req_data.get("retract_mm", 0.6)),
+        "zero_on_first": bool(req_data.get("zero_on_first", True)),
+        "search_depth_mm": float(req_data.get("search_depth_mm", 30.0)),
+        "skip_homing": bool(req_data.get("skip_homing", False)),
+        "offset_x": float(req_data.get("offset_x", 0.0)),
+        "offset_y": float(req_data.get("offset_y", 0.0)),
+        "preset_mode": str(req_data.get("preset_mode", "auto")),
+        "max_nx": int(req_data["max_nx"]) if req_data.get("max_nx") is not None else None,
+        "max_ny": int(req_data["max_ny"]) if req_data.get("max_ny") is not None else None,
+        "max_search_depth_mm": float(req_data["max_search_depth_mm"]) if req_data.get("max_search_depth_mm") is not None else None,
+        "min_probe_z": float(req_data["min_probe_z"]) if req_data.get("min_probe_z") is not None else None,
+        "max_feed": float(req_data["max_feed"]) if req_data.get("max_feed") is not None else None,
+    }
+
+
+def probe_bridge_pin_status(ip: str, machine_id: Optional[str] = None) -> Dict[str, Any]:
+    """Actively query the active CNC bridge with '?' to inspect live Probe Pin (Pn:P) continuity."""
+    br = _pick_bridge(machine_id=machine_id, ip=ip)
+    if ip and ip.strip():
+        br.ip = ip.strip()
+    if br.firmware == "fluidnc" and br.transport_mode in ("auto", "ws") and not br.ws_bridge.connected:
+        try:
+            br.ws_bridge.connect(br.ip, timeout=1.5)
+        except Exception:
+            pass
+    raw_reply = ""
+    parsed_live: Optional[Dict[str, Any]] = None
+    if br.firmware not in ("marlin", "klipper"):
+        try:
+            ok_q, raw_reply = br.send_command(br.ip, "?", timeout=1.5)
+            if ok_q and raw_reply and "<" in raw_reply:
+                parsed_live = parse_fluidnc_status_line(raw_reply, ip=br.ip)
+        except Exception:
+            raw_reply = ""
+    snap = br.get_status_snapshot(probe_if_idle=(parsed_live is None), ip=br.ip)
+    pins = str((parsed_live or {}).get("pins") if parsed_live is not None else snap.get("pins") or "")
+    probe_trig = bool((parsed_live or {}).get("probe_triggered") if parsed_live is not None else ("P" in pins or snap.get("probe_triggered", False)))
+    state = str((parsed_live or {}).get("state") or snap.get("state") or "Unknown")
+    mpos = (parsed_live or {}).get("mpos") if (parsed_live and parsed_live.get("mpos") is not None) else snap.get("mpos")
+    wpos = (parsed_live or {}).get("wpos") if (parsed_live and parsed_live.get("wpos") is not None) else snap.get("wpos")
+    online = bool(snap.get("online") or (parsed_live is not None))
+    return {
+        "online": online,
+        "machine_id": snap.get("machine_id") or br.machine_id,
+        "machine_name": snap.get("machine_name") or br.name,
+        "firmware": snap.get("firmware") or br.firmware,
+        "transport_active": snap.get("transport_active"),
+        "state": state,
+        "pins": pins,
+        "probe_triggered": probe_trig,
+        "mpos": mpos,
+        "wpos": wpos,
+        "status": raw_reply or snap.get("status", ""),
+        "error": "" if online else (snap.get("last_error") or "Controller offline"),
+    }
 
 
 def scan_bed_heightmap(
@@ -13293,10 +16759,81 @@ def scan_bed_heightmap(
     half: str = "front",
     hm_path: str = os.path.join("macros", "bed_heightmap.json"),
     machine_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+    respect_holders: bool = True,
+    probe_method: str = "conductive",
+    hop_z: float = 2.0,
+    double_tap: bool = True,
+    fine_feed: float = 25.0,
+    retract_mm: float = 0.6,
+    zero_on_first: bool = True,
+    search_depth_mm: float = 30.0,
+    max_consecutive_misses: int = 3,
+    skip_homing: bool = False,
+    offset_x: float = 0.0,
+    offset_y: float = 0.0,
+    preset_mode: str = "auto",
+    max_nx: Optional[int] = None,
+    max_ny: Optional[int] = None,
+    max_search_depth_mm: Optional[float] = None,
+    min_probe_z: Optional[float] = None,
+    max_feed: Optional[float] = None,
 ) -> Tuple[bool, Dict[str, Any]]:
-    """Probe a grid of points on the CNC bed via active bridge (USB Serial / WS Proxy / TCP / Klipper), skipping clamp keep-outs."""
-    nx = max(2, min(20, int(nx)))
-    ny = max(2, min(20, int(ny)))
+    """
+    Build a bed heightmap mesh over FluidNC WebSocket (or active bridge) using either
+    conductive copper-contact probing (default) or a mechanical Z-switch via G38.2.
+    """
+    is_custom_preset = (str(preset_mode or "").strip().lower() == "custom")
+    if is_custom_preset:
+        saved_cp = (load_ui_config() or {}).get("bed_mesh_custom_preset") or {}
+        eff_max_nx = max(2, min(60, int(max_nx if max_nx is not None else saved_cp.get("max_nx", 20))))
+        eff_max_ny = max(2, min(60, int(max_ny if max_ny is not None else saved_cp.get("max_ny", 20))))
+        eff_max_search = max(3.0, min(120.0, float(max_search_depth_mm if max_search_depth_mm is not None else saved_cp.get("max_search_depth_mm", 45.0))))
+        eff_min_z = max(-50.0, min(-0.5, float(min_probe_z if min_probe_z is not None else saved_cp.get("min_probe_z", -10.0))))
+        eff_max_feed = max(10.0, min(1000.0, float(max_feed if max_feed is not None else saved_cp.get("max_feed", 300.0))))
+        hop_lo, hop_hi = 0.5, 10.0
+        ret_lo, ret_hi = 0.1, 5.0
+    else:
+        eff_max_nx = 20
+        eff_max_ny = 20
+        eff_max_search = 45.0
+        eff_min_z = -10.0
+        eff_max_feed = 300.0
+        hop_lo, hop_hi = 1.0, 5.0
+        ret_lo, ret_hi = 0.2, 2.0
+
+    nx = max(2, min(eff_max_nx, int(nx)))
+    ny = max(2, min(eff_max_ny, int(ny)))
+    if x_max < x_min:
+        x_min, x_max = x_max, x_min
+    if y_max < y_min:
+        y_min, y_max = y_max, y_min
+    if abs(x_max - x_min) < 1.0:
+        x_max = x_min + 10.0
+    if abs(y_max - y_min) < 1.0:
+        y_max = y_min + 10.0
+
+    probe_method = (
+        "switch"
+        if str(probe_method or "conductive").strip().lower() in ("switch", "mechanical", "z_switch", "z-switch")
+        else "conductive"
+    )
+    is_conductive = (probe_method == "conductive")
+    safe_z = max(1.0, float(safe_z))
+    hop_z = max(hop_lo, min(min(safe_z, hop_hi), float(hop_z)))
+    travel_z = hop_z if is_conductive else safe_z
+    probe_min_z = max(eff_min_z, min(0.0, float(probe_min_z)))
+    feed = max(5.0, min(eff_max_feed, float(feed)))
+    fine_feed = max(5.0, min(feed, float(fine_feed)))
+    retract_mm = max(ret_lo, min(ret_hi, float(retract_mm)))
+    skip_homing = bool(skip_homing)
+    offset_x = float(offset_x or 0.0)
+    offset_y = float(offset_y or 0.0)
+    double_tap = bool(double_tap)
+    zero_on_first = bool(zero_on_first)
+    search_depth_mm = max(3.0, min(eff_max_search, abs(float(search_depth_mm or 30.0))))
+    max_consecutive_misses = max(1, int(max_consecutive_misses))
+
     cfg = {}
     if os.path.exists("manufacture_config.json"):
         try:
@@ -13305,64 +16842,553 @@ def scan_bed_heightmap(
         except Exception:
             pass
     br = _pick_bridge(machine_id=machine_id, ip=ip)
+    if ip and ip.strip():
+        br.ip = ip.strip()
+    # Ensure persistent WebSocket link is active for FluidNC probing when configured for WS/Auto
+    if br.firmware == "fluidnc" and br.transport_mode in ("auto", "ws") and not br.ws_bridge.connected:
+        br.ws_bridge.connect(br.ip, timeout=2.5)
+
     y_split = float((br.work_area or {}).get("y_split_threshold_mm") or cfg.get("cnc_limits", {}).get("y_split_threshold_mm", 145.0))
     bed_y = float((br.work_area or {}).get("bed_travel_y_mm") or cfg.get("cnc_limits", {}).get("bed_travel_y_mm", 170.0))
     hmgr = HolderManager("pcb_holders.json", y_split=y_split, bed_travel_y=bed_y, config=cfg)
 
-    xs = [round(x_min + i * (x_max - x_min) / (nx - 1), 3) for i in range(nx)]
-    ys = [round(y_min + j * (y_max - y_min) / (ny - 1), 3) for j in range(ny)]
+    xs = [round(x_min + offset_x + i * (x_max - x_min) / (nx - 1), 3) for i in range(nx)]
+    ys = [round(y_min + offset_y + j * (y_max - y_min) / (ny - 1), 3) for j in range(ny)]
+    eff_x_min, eff_x_max = xs[0], xs[-1]
+    eff_y_min, eff_y_max = ys[0], ys[-1]
+
+    planned_points: List[Dict[str, Any]] = []
+    seq_no = 0
+    for iy, y in enumerate(ys):
+        row_seq = list(enumerate(xs)) if (iy % 2 == 0) else list(reversed(list(enumerate(xs))))
+        for ix, x in row_seq:
+            seq_no += 1
+            blocked = bool(respect_holders and hmgr.is_bed_point_blocked(x, y, half=half, tool_radius=2.5))
+            planned_points.append({"seq": seq_no, "ix": ix, "iy": iy, "x": x, "y": y, "skipped": blocked})
 
     points: List[Dict[str, Any]] = []
     valid_zs: List[float] = []
+    br._hm_abort_ev.clear()
+    total_pts = nx * ny
+    snap_init = br.get_status_snapshot(probe_if_idle=False, ip=ip)
+    transport_used = str(snap_init.get("transport_active") or br.transport_mode or "ws").upper()
+
+    # Determine active Z Work Coordinate Offset so MPos PRB readings can also report Work Z
+    wco_tup = _FLUIDNC_WCO_CACHE.get(br.ip)
+    wco_z = float(wco_tup[2]) if wco_tup and len(wco_tup) >= 3 else 0.0
+    if wco_z == 0.0 and isinstance(snap_init.get("mpos"), list) and isinstance(snap_init.get("wpos"), list):
+        try:
+            wco_z = round(float(snap_init["mpos"][2]) - float(snap_init["wpos"][2]), 4)
+        except Exception:
+            wco_z = 0.0
+
+    def _read_probe_pin() -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Query controller status to inspect Probe Pin (Pn:P) and fresh MPos."""
+        if br.firmware in ("marlin", "klipper"):
+            return False, "", None
+        try:
+            ok_q, rep_q = br.send_command(ip, "?", timeout=1.2)
+        except Exception:
+            ok_q, rep_q = False, ""
+        if ok_q and rep_q and "<" in rep_q:
+            parsed_q = parse_fluidnc_status_line(rep_q, ip=br.ip)
+            pins_q = str(parsed_q.get("pins") or "")
+            return bool(parsed_q.get("probe_triggered", False)), pins_q, parsed_q
+        snap_q = br.get_status_snapshot(probe_if_idle=False, ip=ip)
+        return bool(snap_q.get("probe_triggered", False)), str(snap_q.get("pins") or ""), None
+
+    def _update_hm_progress(
+        msg: str,
+        scanning: bool = True,
+        latest: Optional[Dict[str, Any]] = None,
+        aborted: bool = False,
+        err: str = "",
+        phase: str = "idle",
+        target_x: Optional[float] = None,
+        target_y: Optional[float] = None,
+        target_z: Optional[float] = None,
+        latest_prb_raw: str = "",
+    ):
+        snap_now = br.get_status_snapshot(probe_if_idle=False, ip=ip)
+        with br._hm_lock:
+            br._hm_state = {
+                "scanning": scanning,
+                "phase": phase,
+                "probe_method": probe_method,
+                "datum_mode": "copper_z0" if (is_conductive and zero_on_first) else "mean",
+                "machine_id": br.machine_id,
+                "machine_name": br.name,
+                "transport_used": transport_used,
+                "current": len(points),
+                "total": total_pts,
+                "probed_count": len(valid_zs),
+                "nx": nx,
+                "ny": ny,
+                "xs": xs,
+                "ys": ys,
+                "target_x": target_x,
+                "target_y": target_y,
+                "target_z": target_z,
+                "wpos": snap_now.get("wpos"),
+                "mpos": snap_now.get("mpos"),
+                "pins": str(snap_now.get("pins") or ""),
+                "probe_triggered": bool(snap_now.get("probe_triggered", False)),
+                "latest_prb_raw": latest_prb_raw,
+                "planned_points": planned_points,
+                "points": list(points),
+                "latest_point": latest,
+                "aborted": aborted,
+                "message": msg,
+                "error": err,
+            }
+            payload = dict(br._hm_state)
+        br._broadcast("heightmap_progress", payload)
+
+    mode_label = "Conductive Copper" if is_conductive else "Mechanical Switch"
+    _update_hm_progress(f"Starting {nx}x{ny} {mode_label} mesh scan on {br.name}...", scanning=True, phase="preparing")
+    aborted = False
+    first_copper_zeroed = False
+    consecutive_misses = 0
+    at_safe_z = True
+
+    def _sync_motion_wait(dwell_sec: float = 0.05):
+        """Drain controller motion planner so physical Z/XY travel completes before status or probe checks."""
+        try:
+            sync_cmd = "M400" if br.firmware in ("marlin", "klipper") else f"G4 P{max(0.0, float(dwell_sec)):.2f}"
+            _bridge_send_or_raise(ip, sync_cmd, machine_id=machine_id, timeout=20.0)
+        except Exception:
+            pass
+
+    def _assert_probe_open(stage_label: str):
+        nonlocal aborted
+        if not is_conductive:
+            return
+        trig_c, pins_c, _ = _read_probe_pin()
+        if trig_c:
+            # Brief mechanical/clip debounce re-sample before declaring a hard probe collision
+            time.sleep(0.12)
+            trig_c, pins_c, _ = _read_probe_pin()
+        if trig_c:
+            aborted = True
+            try:
+                if zero_on_first and not first_copper_zeroed:
+                    _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                    _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                    _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                else:
+                    _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                _sync_motion_wait(0.04)
+            except Exception:
+                pass
+            raise RuntimeError(
+                f"Conductive probe triggered unexpectedly {stage_label} (Pn:{pins_c or 'P'}). "
+                f"Retracted to Z{safe_z:.1f}mm and aborted to protect bit."
+            )
 
     try:
-        _prepare_bridge_safe_start(ip, machine_id=machine_id)
+        _, _, init_parsed = _read_probe_pin()
+        init_mz = (
+            float(init_parsed["mpos"][2])
+            if (init_parsed and isinstance(init_parsed.get("mpos"), list) and len(init_parsed["mpos"]) >= 3)
+            else None
+        )
+        init_wz = (
+            float(init_parsed["wpos"][2])
+            if (init_parsed and isinstance(init_parsed.get("wpos"), list) and len(init_parsed["wpos"]) >= 3)
+            else None
+        )
+        if skip_homing:
+            # Board stays locked in place: stay strictly in active Work Coordinates (no $H / G53 moves)
+            _bridge_send_or_raise(ip, "G21", machine_id=machine_id)
+            _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+        else:
+            _prepare_bridge_safe_start(ip, machine_id=machine_id)
+            _bridge_send_or_raise(ip, "G21", machine_id=machine_id)
+            _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+        if is_conductive:
+            # Never plunge conductive alligator clips with spindle spinning
+            try:
+                _bridge_send_or_raise(ip, "M5", machine_id=machine_id)
+            except Exception:
+                pass
+            _assert_probe_open("before scan start")
 
-        for j, y in enumerate(ys):
-            row_xs = xs if (j % 2 == 0) else list(reversed(xs))
-            for x in row_xs:
-                is_corner_holder = (x <= 22.0 or x >= 186.0) and (y <= 22.0 or y >= 128.0)
-                if is_corner_holder or hmgr.is_bed_point_blocked(x, y, half=half, tool_radius=2.5):
-                    points.append({"x": x, "y": y, "z": None, "dz": None, "skipped": True})
-                    continue
-                _bridge_send_or_raise(ip, f"G0 X{x:.3f} Y{y:.3f}", machine_id=machine_id)
-                reply = _bridge_send_or_raise(ip, f"G38.2 Z{probe_min_z:.3f} F{feed:.1f}", expect_probe=True, machine_id=machine_id)
+        if is_conductive and zero_on_first:
+            # Before Point 1 sets Work Z=0 on copper, avoid moving blindly to an uncalibrated G90 Z=5.
+            if not skip_homing:
+                at_safe_z = True
+            elif init_mz is not None and init_mz >= 6.0:
+                # Already retracted high near machine top: clear clamps without crashing Z+ limit switch
+                at_safe_z = True
+            elif init_wz is not None and 0.0 <= init_wz < safe_z and (init_mz is None or (init_mz + (safe_z - init_wz)) < 9.0):
                 _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
-                m = re.search(r"\[PRB:([-0-9.]+),([-0-9.]+),([-0-9.]+):(\d)\]", reply)
-                if m and m.group(4) == "1":
-                    pz = float(m.group(3))
-                    valid_zs.append(pz)
-                    points.append({"x": x, "y": y, "z": round(pz, 4), "dz": 0.0, "skipped": False})
-                else:
-                    points.append({"x": x, "y": y, "z": None, "dz": None, "skipped": False, "error": "No trigger"})
+                at_safe_z = True
+            else:
+                rel_lift = min(safe_z, max(0.0, 8.5 - float(init_mz))) if init_mz is not None else min(safe_z, hop_z)
+                if rel_lift >= 0.5:
+                    _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                    _bridge_send_or_raise(ip, f"G0 Z{rel_lift:.3f}", machine_id=machine_id)
+                    _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                at_safe_z = True
+        else:
+            _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+            at_safe_z = True
 
-        _park_bridge_tool_change(ip, machine_id=machine_id)
+        visit_order = [pt for pt in planned_points]
+        for seq_idx, plan_pt in enumerate(visit_order):
+            if br._hm_abort_ev.is_set():
+                aborted = True
+                break
+            ix = int(plan_pt["ix"])
+            iy = int(plan_pt["iy"])
+            x = float(plan_pt["x"])
+            y = float(plan_pt["y"])
+            is_last_pt = (seq_idx == len(visit_order) - 1)
+            next_travel_z = safe_z if is_last_pt else travel_z
+
+            if plan_pt.get("skipped"):
+                if not at_safe_z:
+                    _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                    at_safe_z = True
+                pt = {"ix": ix, "iy": iy, "x": x, "y": y, "z": None, "mz": None, "dz": None, "skipped": True}
+                points.append(pt)
+                _update_hm_progress(f"Skipped clamp keep-out ({x:.1f}, {y:.1f})", latest=pt, phase="skipped", target_x=x, target_y=y, target_z=safe_z)
+                continue
+
+            _assert_probe_open(f"before XY rapid to ({x:.1f}, {y:.1f})")
+            _update_hm_progress(f"Rapid XY -> ({x:.1f}, {y:.1f})", phase="moving", target_x=x, target_y=y, target_z=travel_z if not at_safe_z else safe_z)
+            _bridge_send_or_raise(ip, f"G0 X{x:.3f} Y{y:.3f}", machine_id=machine_id)
+            if is_conductive:
+                _sync_motion_wait(0.02)
+            _assert_probe_open(f"before Z plunge at ({x:.1f}, {y:.1f})")
+
+            use_first_rel_search = bool(is_conductive and zero_on_first and not first_copper_zeroed)
+            eff_search_mm = max(abs(float(probe_min_z)), search_depth_mm) if use_first_rel_search else max(1.0, abs(safe_z - float(probe_min_z)))
+            probe_timeout = max(45.0, eff_search_mm / max(feed / 60.0, 0.1) + 15.0)
+            probe_desc = (
+                f"Searching copper (G91 Z-{eff_search_mm:.1f}) at ({x:.1f}, {y:.1f})"
+                if use_first_rel_search
+                else f"{'Conductive probe' if is_conductive else 'Probing'} G38.2 Z{probe_min_z:.1f} at ({x:.1f}, {y:.1f})"
+            )
+            _update_hm_progress(
+                probe_desc,
+                phase="probing", target_x=x, target_y=y,
+                target_z=(-eff_search_mm if use_first_rel_search else probe_min_z),
+            )
+            probe_err = ""
+            prb_parsed = None
+            reply = ""
+            tap_used = 1
+            try:
+                if use_first_rel_search:
+                    _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                    reply = _bridge_send_or_raise(
+                        ip, f"G38.2 Z-{eff_search_mm:.3f} F{feed:.1f}",
+                        expect_probe=True, machine_id=machine_id, timeout=probe_timeout,
+                    )
+                    prb_parsed = _parse_probe_reply(reply)
+                    if prb_parsed and prb_parsed[3] and double_tap:
+                        _bridge_send_or_raise(ip, f"G0 Z{retract_mm:.3f}", machine_id=machine_id)
+                        _update_hm_progress(
+                            f"2nd precision tap F{fine_feed:.0f} at ({x:.1f}, {y:.1f})",
+                            phase="probing", target_x=x, target_y=y, target_z=0.0,
+                        )
+                        tap2_travel = retract_mm + 1.5
+                        tap2_to = max(30.0, tap2_travel / max(fine_feed / 60.0, 0.1) + 10.0)
+                        reply2 = _bridge_send_or_raise(
+                            ip, f"G38.2 Z-{tap2_travel:.3f} F{fine_feed:.1f}",
+                            expect_probe=True, machine_id=machine_id, timeout=tap2_to,
+                        )
+                        prb2 = _parse_probe_reply(reply2)
+                        if prb2 and prb2[3]:
+                            prb_parsed = prb2
+                            reply = reply2
+                            tap_used = 2
+                    _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                else:
+                    reply = _bridge_send_or_raise(
+                        ip, f"G38.2 Z{probe_min_z:.3f} F{feed:.1f}",
+                        expect_probe=True, machine_id=machine_id, timeout=probe_timeout,
+                    )
+                    prb_parsed = _parse_probe_reply(reply)
+                    if prb_parsed and prb_parsed[3] and is_conductive and double_tap:
+                        coarse_wz = round(prb_parsed[2] - wco_z, 4)
+                        fine_target_z = min(float(probe_min_z) - 0.5, coarse_wz - 0.6)
+                        _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                        _bridge_send_or_raise(ip, f"G0 Z{retract_mm:.3f}", machine_id=machine_id)
+                        _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                        _update_hm_progress(
+                            f"2nd precision tap F{fine_feed:.0f} at ({x:.1f}, {y:.1f})",
+                            phase="probing", target_x=x, target_y=y, target_z=coarse_wz,
+                        )
+                        tap2_to = max(30.0, (retract_mm + 2.0) / max(fine_feed / 60.0, 0.1) + 10.0)
+                        reply2 = _bridge_send_or_raise(
+                            ip, f"G38.2 Z{fine_target_z:.3f} F{fine_feed:.1f}",
+                            expect_probe=True, machine_id=machine_id, timeout=tap2_to,
+                        )
+                        prb2 = _parse_probe_reply(reply2)
+                        if prb2 and prb2[3]:
+                            prb_parsed = prb2
+                            reply = reply2
+                            tap_used = 2
+            except Exception as pe:
+                probe_err = str(pe)
+            finally:
+                try:
+                    _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                except Exception:
+                    pass
+                def _safe_retract_after_probe():
+                    if use_first_rel_search:
+                        # Retract incrementally above touched copper (or current height) before G90 Z0 is valid
+                        _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                        _bridge_send_or_raise(ip, f"G0 Z{next_travel_z:.3f}", machine_id=machine_id)
+                        _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                    else:
+                        _bridge_send_or_raise(ip, f"G0 Z{next_travel_z:.3f}", machine_id=machine_id)
+                    _sync_motion_wait(0.06)
+                try:
+                    _safe_retract_after_probe()
+                    at_safe_z = (next_travel_z >= safe_z - 1e-4)
+                except Exception:
+                    # Recover FluidNC/GRBL probe-fail alarm before retracting safely
+                    if br.firmware in ("fluidnc", "grbl"):
+                        try:
+                            br.send_command(ip, "$X", timeout=3.0)
+                            _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                            if use_first_rel_search:
+                                _bridge_send_or_raise(ip, "G91", machine_id=machine_id)
+                                _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                                _bridge_send_or_raise(ip, "G90", machine_id=machine_id)
+                            else:
+                                _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                            _sync_motion_wait(0.06)
+                            at_safe_z = True
+                        except Exception:
+                            pass
+
+            if prb_parsed and prb_parsed[3]:
+                consecutive_misses = 0
+                _, _, raw_mz, _ = prb_parsed
+                if is_conductive and zero_on_first and not first_copper_zeroed:
+                    # Anchor Work Z=0 directly to Point 1's copper touch height so dz needs no mean shift
+                    _, _, parsed_after = _read_probe_pin()
+                    cur_mz = None
+                    if parsed_after and isinstance(parsed_after.get("mpos"), list) and len(parsed_after["mpos"]) >= 3:
+                        cur_mz = float(parsed_after["mpos"][2])
+                    if cur_mz is not None:
+                        cur_wz_above_copper = round(cur_mz - raw_mz, 4)
+                    else:
+                        cur_wz_above_copper = round(next_travel_z, 4)
+                    if cur_wz_above_copper < 0.0:
+                        cur_wz_above_copper = round(next_travel_z, 4)
+                    if br.firmware in ("marlin", "klipper"):
+                        _bridge_send_or_raise(ip, f"G92 Z{cur_wz_above_copper:.4f}", machine_id=machine_id)
+                    else:
+                        _bridge_send_or_raise(ip, f"G10 L20 P1 Z{cur_wz_above_copper:.4f}", machine_id=machine_id)
+                    wco_z = raw_mz
+                    if br.ip in _FLUIDNC_WCO_CACHE and len(_FLUIDNC_WCO_CACHE[br.ip]) >= 3:
+                        old_wco = _FLUIDNC_WCO_CACHE[br.ip]
+                        _FLUIDNC_WCO_CACHE[br.ip] = (old_wco[0], old_wco[1], wco_z)
+                    first_copper_zeroed = True
+                    work_z = 0.0
+                else:
+                    work_z = round(raw_mz - wco_z, 4)
+
+                valid_zs.append(work_z)
+                pt = {
+                    "ix": ix,
+                    "iy": iy,
+                    "x": x,
+                    "y": y,
+                    "z": work_z,
+                    "mz": round(raw_mz, 4),
+                    "dz": 0.0,
+                    "taps": tap_used,
+                    "skipped": False,
+                }
+                points.append(pt)
+                zero_tag = " [Z0 SET]" if (is_conductive and zero_on_first and len(valid_zs) == 1 and first_copper_zeroed) else ""
+                _update_hm_progress(
+                    f"Probed [{len(points)}/{total_pts}] ({x:.1f}, {y:.1f}) -> Z={work_z:+.3f}mm{zero_tag}",
+                    latest=pt, phase="probed", target_x=x, target_y=y, target_z=next_travel_z,
+                    latest_prb_raw=reply.strip().replace("\n", " "),
+                )
+            else:
+                # Non-GRBL firmware fallback if controller executed G38.2 without [PRB:...]
+                fallback_z = None
+                if br.firmware in ("marlin", "klipper") and not probe_err:
+                    st_after = br.get_status_snapshot(probe_if_idle=True, ip=ip)
+                    pos_arr = st_after.get("wpos") or st_after.get("mpos")
+                    if isinstance(pos_arr, list) and len(pos_arr) >= 3:
+                        fallback_z = round(float(pos_arr[2]), 4)
+                if fallback_z is not None:
+                    consecutive_misses = 0
+                    valid_zs.append(fallback_z)
+                    pt = {"ix": ix, "iy": iy, "x": x, "y": y, "z": fallback_z, "mz": fallback_z, "dz": 0.0, "taps": 1, "skipped": False}
+                    points.append(pt)
+                    _update_hm_progress(f"Probed [{len(points)}/{total_pts}] ({x:.1f}, {y:.1f}) -> Z={fallback_z:+.3f}mm", latest=pt, phase="probed")
+                else:
+                    consecutive_misses += 1
+                    pt = {"ix": ix, "iy": iy, "x": x, "y": y, "z": None, "mz": None, "dz": None, "skipped": False, "error": probe_err or "No probe trigger"}
+                    points.append(pt)
+                    _update_hm_progress(f"Missed probe [{len(points)}/{total_pts}] at ({x:.1f}, {y:.1f})", latest=pt, phase="missed")
+                    if use_first_rel_search:
+                        aborted = True
+                        raise RuntimeError(
+                            f"First conductive probe missed copper after searching -{eff_search_mm:.1f}mm down at ({x:.1f}, {y:.1f}) — "
+                            "check copper alligator clips ('Test Clips ?'), jog closer to copper, or increase 'Pt1 Search'."
+                        )
+                    if is_conductive and consecutive_misses >= max_consecutive_misses:
+                        aborted = True
+                        if not at_safe_z:
+                            _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+                        raise RuntimeError(
+                            f"Aborted conductive scan after {consecutive_misses} consecutive misses (Probe Z limit {probe_min_z:.1f}mm) — "
+                            "check copper alligator clip connection or ensure Work Z=0 / points lie over copper."
+                        )
+
+        if skip_homing:
+            # Stay clear of tool-change corners & holders: park safely in Work coords at first clear offset point
+            _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+            clear_pts = [p for p in planned_points if not p.get("skipped")]
+            if clear_pts:
+                _bridge_send_or_raise(
+                    ip,
+                    f"G0 X{float(clear_pts[0]['x']):.3f} Y{float(clear_pts[0]['y']):.3f}",
+                    machine_id=machine_id,
+                )
+        else:
+            _park_bridge_tool_change(ip, machine_id=machine_id)
     except Exception as e:
+        _update_hm_progress(f"Scan error: {e}", scanning=False, aborted=aborted, err=str(e), phase="error")
         return False, {"error": str(e)}
 
-    z_ref = (sum(valid_zs) / len(valid_zs)) if valid_zs else 0.0
+    mean_z = (sum(valid_zs) / len(valid_zs)) if valid_zs else 0.0
+    if is_conductive and first_copper_zeroed:
+        datum_mode = "copper_z0"
+        z_ref = 0.0
+    elif is_conductive and valid_zs and abs(mean_z) <= 0.35:
+        datum_mode = "copper_z0"
+        z_ref = 0.0
+    else:
+        datum_mode = "mean"
+        z_ref = mean_z
+
+    z_matrix: List[List[Optional[float]]] = [[None for _ in range(nx)] for _ in range(ny)]
+    dz_matrix: List[List[Optional[float]]] = [[None for _ in range(nx)] for _ in range(ny)]
     for pt in points:
-        if pt["z"] is not None:
-            pt["dz"] = round(pt["z"] - z_ref, 4)
+        if pt.get("z") is not None:
+            pt["dz"] = round(float(pt["z"]) - z_ref, 4)
+        ix_i, iy_i = pt.get("ix"), pt.get("iy")
+        if isinstance(ix_i, int) and isinstance(iy_i, int) and 0 <= iy_i < ny and 0 <= ix_i < nx:
+            z_matrix[iy_i][ix_i] = pt.get("z")
+            dz_matrix[iy_i][ix_i] = pt.get("dz")
 
     result = {
         "scanned_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "ip": ip,
+        "ip": br.ip,
+        "machine_id": br.machine_id,
+        "machine_name": br.name,
+        "transport_used": transport_used,
+        "job_id": job_id or "",
         "half": half,
-        "x_min": x_min, "x_max": x_max,
-        "y_min": y_min, "y_max": y_max,
+        "probe_method": probe_method,
+        "datum_mode": datum_mode,
+        "hop_z": round(hop_z, 3),
+        "double_tap": double_tap,
+        "fine_feed": round(fine_feed, 1),
+        "retract_mm": round(retract_mm, 2),
+        "zero_on_first": zero_on_first,
+        "first_point_zeroed": first_copper_zeroed,
+        "skip_homing": skip_homing,
+        "offset_x": round(offset_x, 3),
+        "offset_y": round(offset_y, 3),
+        "coord_system": "work",
+        "wco_z": round(wco_z, 4),
+        "x_min": eff_x_min, "x_max": eff_x_max,
+        "y_min": eff_y_min, "y_max": eff_y_max,
         "nx": nx, "ny": ny,
+        "xs": xs, "ys": ys,
         "z_ref": round(z_ref, 4),
         "min_z": round(min(valid_zs), 4) if valid_zs else 0.0,
         "max_z": round(max(valid_zs), 4) if valid_zs else 0.0,
         "range_mm": round(max(valid_zs) - min(valid_zs), 4) if len(valid_zs) >= 2 else 0.0,
         "probed_count": len(valid_zs),
+        "aborted": aborted,
         "points": points,
+        "z_matrix": z_matrix,
+        "dz_matrix": dz_matrix,
     }
     os.makedirs(os.path.dirname(hm_path), exist_ok=True)
     with open(hm_path, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2)
-    return True, result
+    _update_hm_progress(
+        f"{'Aborted' if aborted else 'Completed'} {len(valid_zs)}/{total_pts} pts (ΔZ {result['range_mm']:.3f}mm)",
+        scanning=False,
+        aborted=aborted,
+    )
+    return (len(valid_zs) >= 2 and not aborted), result
+
+
+def _normalize_bed_mesh_custom_preset(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize the single editable bed mesh custom preset and its upper/safety limits."""
+    r = raw if isinstance(raw, dict) else {}
+
+    def _f(key: str, default: float, lo: float, hi: float) -> float:
+        try:
+            return round(max(lo, min(hi, float(r.get(key, default)))), 3)
+        except (TypeError, ValueError):
+            return default
+
+    def _i(key: str, default: int, lo: int, hi: int) -> int:
+        try:
+            return max(lo, min(hi, int(round(float(r.get(key, default))))))
+        except (TypeError, ValueError):
+            return default
+
+    max_nx = _i("max_nx", 20, 2, 60)
+    max_ny = _i("max_ny", 20, 2, 60)
+    max_search = _f("max_search_depth_mm", 45.0, 3.0, 120.0)
+    min_probe_z = _f("min_probe_z", -10.0, -50.0, -0.5)
+    max_feed = _f("max_feed", 300.0, 10.0, 1000.0)
+
+    x_min = _f("x_min", 20.0, 0.0, 500.0)
+    x_max = _f("x_max", 185.0, 1.0, 500.0)
+    if x_max < x_min:
+        x_min, x_max = x_max, x_min
+    y_min = _f("y_min", 20.0, 0.0, 500.0)
+    y_max = _f("y_max", 135.0, 1.0, 500.0)
+    if y_max < y_min:
+        y_min, y_max = y_max, y_min
+
+    pm = str(r.get("probe_method", "conductive")).strip().lower()
+    return {
+        "x_min": x_min,
+        "x_max": x_max,
+        "y_min": y_min,
+        "y_max": y_max,
+        "offset_x": _f("offset_x", 0.0, -250.0, 250.0),
+        "offset_y": _f("offset_y", 0.0, -250.0, 250.0),
+        "nx": _i("nx", 5, 2, max_nx),
+        "ny": _i("ny", 4, 2, max_ny),
+        "max_nx": max_nx,
+        "max_ny": max_ny,
+        "probe_min_z": _f("probe_min_z", -3.0, min_probe_z, 0.0),
+        "min_probe_z": min_probe_z,
+        "search_depth_mm": _f("search_depth_mm", 30.0, 3.0, max_search),
+        "max_search_depth_mm": max_search,
+        "feed": _f("feed", 60.0, 5.0, max_feed),
+        "max_feed": max_feed,
+        "hop_z": _f("hop_z", 2.0, 0.5, 10.0),
+        "fine_feed": _f("fine_feed", 25.0, 5.0, max_feed),
+        "retract_mm": _f("retract_mm", 0.6, 0.1, 5.0),
+        "probe_method": "switch" if pm == "switch" else "conductive",
+        "double_tap": bool(r.get("double_tap", True)),
+        "zero_on_first": bool(r.get("zero_on_first", True)),
+        "skip_homing": bool(r.get("skip_homing", True)),
+        "updated_at": str(r.get("updated_at") or ""),
+    }
 
 
 def load_ui_config(cfg_path: str = "ui_config.json") -> Dict[str, Any]:
@@ -13374,11 +17400,13 @@ def load_ui_config(cfg_path: str = "ui_config.json") -> Dict[str, Any]:
         "enable_zero_work_btn": True,
         "enable_pcb_z_offset": True,
         "enable_heightmap_leveling": True,
+        "skip_workpiece_homing": True,
         "pcb_thickness_mm": 1.6,
         "z_switch_above_bed_mm": 5.5,
         "cnc_transport": "auto",
         "cnc_serial_port": "auto",
         "cnc_baudrate": 115200,
+        "bed_mesh_custom_preset": _normalize_bed_mesh_custom_preset({}),
     }
     if os.path.isfile(cfg_path):
         try:
@@ -13387,6 +17415,7 @@ def load_ui_config(cfg_path: str = "ui_config.json") -> Dict[str, Any]:
             default_ui.update(data)
         except Exception:
             pass
+    default_ui["bed_mesh_custom_preset"] = _normalize_bed_mesh_custom_preset(default_ui.get("bed_mesh_custom_preset"))
     return default_ui
 
 
@@ -13514,6 +17543,11 @@ def save_ui_config(updates: Dict[str, Any], cfg_path: str = "ui_config.json") ->
         cur["cnc_serial_port"] = str(updates["cnc_serial_port"]).strip() or "auto"
     if "cnc_baudrate" in updates:
         cur["cnc_baudrate"] = int(updates["cnc_baudrate"])
+    if "bed_mesh_custom_preset" in updates and isinstance(updates["bed_mesh_custom_preset"], dict):
+        merged = dict(cur.get("bed_mesh_custom_preset") or {})
+        merged.update(updates["bed_mesh_custom_preset"])
+        merged["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+        cur["bed_mesh_custom_preset"] = _normalize_bed_mesh_custom_preset(merged)
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cur, f, indent=2)
     _sync_z_zero_macros(cur)
@@ -13617,7 +17651,18 @@ def probe_4pt_edge_alignment(
         l2 = _probe_pt(-5.0, 115.0, f"G38.2 X6.000 F{feed:.1f}")
         f1 = _probe_pt(45.0, -5.0, f"G38.2 Y6.000 F{feed:.1f}")
         f2 = _probe_pt(165.0, -5.0, f"G38.2 Y6.000 F{feed:.1f}")
-        _park_bridge_tool_change(ip, machine_id=machine_id)
+        if skip_homing:
+            # Stay clear of tool-change corners & holders: park safely in Work coords at first clear offset point
+            _bridge_send_or_raise(ip, f"G0 Z{safe_z:.3f}", machine_id=machine_id)
+            clear_pts = [p for p in planned_points if not p.get("skipped")]
+            if clear_pts:
+                _bridge_send_or_raise(
+                    ip,
+                    f"G0 X{float(clear_pts[0]['x']):.3f} Y{float(clear_pts[0]['y']):.3f}",
+                    machine_id=machine_id,
+                )
+        else:
+            _park_bridge_tool_change(ip, machine_id=machine_id)
 
         res = compute_4pt_edge_alignment(l1, l2, f1, f2, enabled=True)
         return True, res
@@ -13643,13 +17688,14 @@ def apply_alignment_to_gcode(gcode_text: str, align_data: Dict[str, Any]) -> str
 
     for raw in gcode_text.splitlines():
         code = raw.split(";")[0].strip()
-        up = code.upper()
-        if "G91" in up:
+        code_clean = _strip_gcode_parens(code)
+        up = code_clean.upper()
+        if re.search(r"\bG91\b", up):
             is_abs = False
-        elif "G90" in up:
+        elif re.search(r"\bG90\b", up):
             is_abs = True
 
-        if not is_abs or "G53" in up or code.startswith("(") or not code:
+        if not is_abs or re.search(r"\bG53\b", up) or code.startswith("(") or not code_clean:
             out_lines.append(raw)
             continue
 
@@ -13680,64 +17726,459 @@ def apply_alignment_to_gcode(gcode_text: str, align_data: Dict[str, Any]) -> str
     return "\n".join(out_lines) + "\n"
 
 
-def apply_heightmap_to_gcode(gcode_text: str, hm_data: Optional[Dict[str, Any]], enabled: bool = True) -> str:
-    """Apply bilinear Z auto-leveling from saved bed_heightmap.json to G1 cutting moves."""
-    if not enabled or not hm_data:
-        return gcode_text
-    valid_pts = [p for p in hm_data.get("points", []) if p.get("dz") is not None and not p.get("skipped")]
+def should_skip_heightmap_for_file(filename: str, is_macro: bool = False) -> bool:
+    """Return True for setup/calibration macros, clamp pin files, and non-CNC assets."""
+    if is_macro:
+        return True
+    fname = os.path.basename((filename or "").strip())
+    if not fname:
+        return True
+    low = fname.lower()
+    if not low.endswith((".gcode", ".nc", ".ngc", ".tap")):
+        return True
+    if fname in (
+        "edge_4pt_align.gcode", "z_tool_zero.gcode", "bed_height_scan.gcode",
+        "pcb_z_zero_thickness.gcode", "pcb_z_zero_switch.gcode", "change_tool.gcode",
+    ):
+        return True
+    if "_Step0P_" in fname or "_Step0V_" in fname or "_Step2_" in fname or "Silkscreen_TODO" in fname:
+        return True
+    return False
+
+
+def _build_heightmap_interpolator(hm_data: Optional[Dict[str, Any]]):
+    """Build a continuous hybrid Bilinear (border-clamped) + IDW surface offset evaluator f(qx, qy) -> dz_mm."""
+    if not hm_data:
+        return None
+    raw_pts = [p for p in hm_data.get("points", []) if not p.get("skipped")]
+    valid_pts = [p for p in raw_pts if p.get("dz") is not None]
     if len(valid_pts) < 2:
-        return gcode_text
+        z_only = [p for p in raw_pts if p.get("z") is not None]
+        if len(z_only) < 2:
+            return None
+        mean_z = sum(float(p["z"]) for p in z_only) / len(z_only)
+        valid_pts = [{**p, "dz": float(p["z"]) - mean_z} for p in z_only]
+
+    cell_map: Dict[Tuple[float, float], float] = {}
+    xs_set = set()
+    ys_set = set()
+    pts_xy: List[Tuple[float, float, float]] = []
+    for pt in valid_pts:
+        px = round(float(pt["x"]), 3)
+        py = round(float(pt["y"]), 3)
+        pdz = float(pt["dz"])
+        xs_set.add(px)
+        ys_set.add(py)
+        cell_map[(px, py)] = pdz
+        pts_xy.append((px, py, pdz))
+
+    xs = sorted(xs_set)
+    ys = sorted(ys_set)
+
+    def _find_bracket(vals: List[float], v: float) -> Optional[int]:
+        if len(vals) < 2:
+            return None
+        if v <= vals[0]:
+            return 0
+        if v >= vals[-1]:
+            return len(vals) - 2
+        for idx in range(len(vals) - 1):
+            if vals[idx] - 1e-9 <= v <= vals[idx + 1] + 1e-9:
+                return idx
+        return None
 
     def _interp_dz(qx: float, qy: float) -> float:
-        # Inverse-distance weighted interpolation (handles skipped clamp corners cleanly)
-        num, den = 0.0, 0.0
-        for pt in valid_pts:
-            dx = qx - float(pt["x"])
-            dy = qy - float(pt["y"])
-            d2 = dx * dx + dy * dy
+        # Clamp query onto scanned boundary box so outer traces transition cleanly without IDW steps
+        cx = min(max(float(qx), xs[0]), xs[-1])
+        cy = min(max(float(qy), ys[0]), ys[-1])
+        ix = _find_bracket(xs, cx)
+        iy = _find_bracket(ys, cy)
+        if ix is not None and iy is not None:
+            x0, x1 = xs[ix], xs[ix + 1]
+            y0, y1 = ys[iy], ys[iy + 1]
+            q00 = cell_map.get((x0, y0))
+            q10 = cell_map.get((x1, y0))
+            q01 = cell_map.get((x0, y1))
+            q11 = cell_map.get((x1, y1))
+            if q00 is not None and q10 is not None and q01 is not None and q11 is not None:
+                tx = ((cx - x0) / (x1 - x0)) if abs(x1 - x0) > 1e-6 else 0.0
+                ty = ((cy - y0) / (y1 - y0)) if abs(y1 - y0) > 1e-6 else 0.0
+                c0 = q00 * (1.0 - tx) + q10 * tx
+                c1 = q01 * (1.0 - tx) + q11 * tx
+                return c0 * (1.0 - ty) + c1 * ty
+
+        # Smooth IDW over the 4 nearest probed coordinates (handles skipped clamp cells cleanly)
+        nearest: List[Tuple[float, float]] = []
+        for px, py, pdz in pts_xy:
+            d2 = (cx - px) ** 2 + (cy - py) ** 2
             if d2 < 1e-6:
-                return float(pt["dz"])
+                return pdz
+            nearest.append((d2, pdz))
+        nearest.sort(key=lambda item: item[0])
+        num, den = 0.0, 0.0
+        for d2, pdz in nearest[:4]:
             w = 1.0 / d2
-            num += w * float(pt["dz"])
+            num += w * pdz
             den += w
-        return num / den if den > 0 else 0.0
+        return (num / den) if den > 0 else 0.0
+
+    return _interp_dz
+
+
+def transform_gcode_with_heightmap(
+    gcode_text: str,
+    hm_data: Optional[Dict[str, Any]],
+    alignment_data: Optional[Dict[str, Any]] = None,
+    apply_alignment: bool = True,
+    source_filename: str = "",
+    segment_len_mm: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Generate mesh-leveled G-code from flat G-code + bed heightmap data.
+    Subdivides long G1/G2/G3 cutting paths into `<= segment_len_mm` segments and applies
+    border-continuous bilinear (+ IDW fallback) Z surface compensation while guarding against
+    double-leveling and low-retract peck collisions on positive-warped copper zones.
+    """
+    flat_sha256 = hashlib.sha256((gcode_text or "").encode("utf-8", "replace")).hexdigest()[:16]
+    if "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===" in (gcode_text or ""):
+        raw_lines = gcode_text.splitlines()
+        return {
+            "gcode": gcode_text if gcode_text.endswith("\n") else gcode_text + "\n",
+            "applied": False,
+            "already_leveled": True,
+            "stats": {
+                "source_filename": source_filename,
+                "source_sha256": flat_sha256,
+                "heightmap_id": (hm_data or {}).get("heightmap_id", ""),
+                "heightmap_scanned_at": str((hm_data or {}).get("scanned_at") or ""),
+                "flat_lines": len(raw_lines),
+                "leveled_lines": len(raw_lines),
+                "subdivided_segments": 0,
+                "z_offset_min_mm": 0.0,
+                "z_offset_max_mm": 0.0,
+                "z_offset_avg_mm": 0.0,
+                "flat_z_min_mm": 0.0,
+                "leveled_z_min_mm": 0.0,
+                "alignment_applied": False,
+            },
+        }
+
+    flat_text = apply_alignment_to_gcode(gcode_text, alignment_data) if (apply_alignment and alignment_data) else gcode_text
+    raw_lines = flat_text.splitlines()
+    interp_fn = _build_heightmap_interpolator(hm_data)
+    if interp_fn is None:
+        return {
+            "gcode": flat_text if flat_text.endswith("\n") else flat_text + "\n",
+            "applied": False,
+            "stats": {
+                "source_filename": source_filename,
+                "source_sha256": flat_sha256,
+                "heightmap_id": (hm_data or {}).get("heightmap_id", ""),
+                "heightmap_scanned_at": str((hm_data or {}).get("scanned_at") or ""),
+                "flat_lines": len(raw_lines),
+                "leveled_lines": len(raw_lines),
+                "subdivided_segments": 0,
+                "z_offset_min_mm": 0.0,
+                "z_offset_max_mm": 0.0,
+                "z_offset_avg_mm": 0.0,
+                "flat_z_min_mm": 0.0,
+                "leveled_z_min_mm": 0.0,
+                "alignment_applied": bool(apply_alignment and alignment_data and alignment_data.get("enabled")),
+            },
+        }
 
     cur_x, cur_y, cur_z = 0.0, 0.0, 5.0
     is_abs = True
+    after_spindle = False
+    motion_mode = 0  # modal G0/G1/G2/G3
+    seg_step = max(0.5, float(segment_len_mm or 2.0))
     out_lines: List[str] = []
+    dz_samples: List[float] = []
+    flat_cut_zs: List[float] = []
+    leveled_cut_zs: List[float] = []
+    subdivided_count = 0
 
-    for raw in gcode_text.splitlines():
-        code = raw.split(";")[0].strip()
-        up = code.upper()
-        if "G91" in up:
+    for raw in raw_lines:
+        code_no_semi = raw.split(";")[0].strip()
+        code_clean = re.sub(r"\([^()]*\)", "", code_no_semi).strip()
+        up = code_clean.upper()
+
+        if re.search(r"\bG91\b", up):
             is_abs = False
-        elif "G90" in up:
+        elif re.search(r"\bG90\b", up):
             is_abs = True
+        if re.search(r"\bM0*[34]\b", up):
+            after_spindle = True
+        elif re.search(r"\bM0*5\b", up):
+            after_spindle = False
 
-        if not is_abs or "G53" in up or code.startswith("(") or not code:
+        is_g53 = bool(re.search(r"\bG53\b", up))
+        if not is_g53 and not re.search(r"\bG38\b", up):
+            g_match = re.search(r"\bG0*([0-3])(?=\s|$|[XYZIJF])", up)
+            if g_match:
+                motion_mode = int(g_match.group(1))
+
+        if not is_abs or is_g53 or not code_clean or up.startswith(("M", "T", "S", "$", "(")):
             out_lines.append(raw)
             continue
 
-        mx = re.search(r"X([-0-9.]+)", code, re.IGNORECASE)
-        my = re.search(r"Y([-0-9.]+)", code, re.IGNORECASE)
-        mz = re.search(r"Z([-0-9.]+)", code, re.IGNORECASE)
+        mx = re.search(r"X([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+        my = re.search(r"Y([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+        mz = re.search(r"Z([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+        mi = re.search(r"I([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+        mj = re.search(r"J([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+        mf = re.search(r"F([-+]?\d+(?:\.\d+)?)", code_clean, re.IGNORECASE)
+
+        if not (mx or my or mz):
+            out_lines.append(raw)
+            continue
+
         nx = float(mx.group(1)) if mx else cur_x
         ny = float(my.group(1)) if my else cur_y
         nz = float(mz.group(1)) if mz else cur_z
+        feed_suffix = f" F{float(mf.group(1)):.1f}" if mf else ""
+        dist2d = math.hypot(nx - cur_x, ny - cur_y)
 
-        if up.startswith("G1") and nz < 0.0:
-            dz = _interp_dz(nx, ny)
-            adj_z = nz + dz
-            if mz:
-                new_code = re.sub(r"Z[-0-9.]+", f"Z{adj_z:.3f}", code, count=1, flags=re.IGNORECASE)
-            else:
-                new_code = f"{code} Z{adj_z:.3f}"
-            out_lines.append(new_code)
-        else:
+        # Ensure low G0/G1 retracts/hops (e.g. peck_drill G0 Z0.500) still clear positive-warped copper
+        if motion_mode in (0, 1) and mz and after_spindle and dist2d < 1e-5 and nz >= 0.0:
+            dz_ret = interp_fn(nx, ny)
+            if dz_ret > 0.0 and nz < dz_ret + 0.5:
+                safe_ret_z = nz + dz_ret
+                new_code = re.sub(r"Z[-+]?\d+(?:\.\d+)?", f"Z{safe_ret_z:.4f}", code_no_semi, count=1, flags=re.IGNORECASE)
+                out_lines.append(new_code)
+                cur_x, cur_y, cur_z = nx, ny, nz
+                continue
+
+        is_cutting_motion = (motion_mode in (1, 2, 3)) and (nz <= 0.0 or cur_z < 0.0)
+        if motion_mode == 0 or (nz > 0.0 and cur_z >= 0.0) or not is_cutting_motion:
             out_lines.append(raw)
+            cur_x, cur_y, cur_z = nx, ny, nz
+            continue
+
+        # Circular arc (G2 CW / G3 CCW) with I/J offsets: subdivide into chord segments for continuous Z contouring
+        if motion_mode in (2, 3) and (mi or mj):
+            cx = cur_x + (float(mi.group(1)) if mi else 0.0)
+            cy = cur_y + (float(mj.group(1)) if mj else 0.0)
+            r = math.hypot(cur_x - cx, cur_y - cy)
+            if r > 1e-4:
+                a0 = math.atan2(cur_y - cy, cur_x - cx)
+                a1 = math.atan2(ny - cy, nx - cx)
+                da = a1 - a0
+                if motion_mode == 2:  # CW
+                    if da >= -1e-6:
+                        da -= 2.0 * math.pi
+                else:  # CCW
+                    if da <= 1e-6:
+                        da += 2.0 * math.pi
+                arc_len = abs(da) * r
+                n_steps = max(1, int(math.ceil(arc_len / min(1.5, seg_step))))
+                subdivided_count += max(0, n_steps - 1)
+                for s_idx in range(1, n_steps + 1):
+                    t = s_idx / n_steps
+                    ang = a0 + da * t
+                    sx = nx if s_idx == n_steps else (cx + r * math.cos(ang))
+                    sy = ny if s_idx == n_steps else (cy + r * math.sin(ang))
+                    sz_base = cur_z + (nz - cur_z) * t
+                    dz = interp_fn(sx, sy)
+                    adj_z = sz_base + dz
+                    dz_samples.append(dz)
+                    flat_cut_zs.append(sz_base)
+                    leveled_cut_zs.append(adj_z)
+                    fs = feed_suffix if s_idx == 1 else ""
+                    out_lines.append(f"G1 X{sx:.3f} Y{sy:.3f} Z{adj_z:.4f}{fs}")
+                cur_x, cur_y, cur_z = nx, ny, nz
+                continue
+
+        if dist2d < 1e-5:
+            # Pure Z retract above Z=0 stays unmodified; plunges <= 0 get mesh compensation
+            if nz > 0.0:
+                out_lines.append(raw)
+                cur_x, cur_y, cur_z = nx, ny, nz
+                continue
+            dz = interp_fn(nx, ny)
+            adj_z = nz + dz
+            dz_samples.append(dz)
+            flat_cut_zs.append(nz)
+            leveled_cut_zs.append(adj_z)
+            if mz:
+                new_code = re.sub(r"Z[-+]?\d+(?:\.\d+)?", f"Z{adj_z:.4f}", code_no_semi, count=1, flags=re.IGNORECASE)
+            else:
+                new_code = f"G1 Z{adj_z:.4f}{feed_suffix}"
+            out_lines.append(new_code)
+            cur_x, cur_y, cur_z = nx, ny, nz
+            continue
+
+        # Linear G1 cutting move: subdivide across bed mesh for curved contour tracking
+        n_steps = max(1, int(math.ceil(dist2d / seg_step)))
+        subdivided_count += max(0, n_steps - 1)
+        for s_idx in range(1, n_steps + 1):
+            t = s_idx / n_steps
+            sx = nx if s_idx == n_steps else (cur_x + (nx - cur_x) * t)
+            sy = ny if s_idx == n_steps else (cur_y + (ny - cur_y) * t)
+            sz_base = cur_z + (nz - cur_z) * t
+            dz = interp_fn(sx, sy)
+            adj_z = sz_base + dz
+            dz_samples.append(dz)
+            flat_cut_zs.append(sz_base)
+            leveled_cut_zs.append(adj_z)
+            fs = feed_suffix if s_idx == 1 else ""
+            out_lines.append(f"G1 X{sx:.3f} Y{sy:.3f} Z{adj_z:.4f}{fs}")
         cur_x, cur_y, cur_z = nx, ny, nz
 
-    return "\n".join(out_lines) + "\n"
+    hm_id = str((hm_data or {}).get("heightmap_id") or "active-heightmap")
+    hdr = [
+        "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===",
+        f"; Source Flat G-Code : {source_filename or 'step.gcode'}",
+        f"; Height-Map Mesh ID : {hm_id} ({hm_data.get('nx', 0)}x{hm_data.get('ny', 0)} grid, range {hm_data.get('range_mm', 0.0)} mm)",
+        f"; Segmented Paths <= {seg_step:.1f}mm | Z Delta [{min(dz_samples) if dz_samples else 0.0:+.4f} .. {max(dz_samples) if dz_samples else 0.0:+.4f}] mm",
+    ]
+    leveled_text = "\n".join(hdr + out_lines) + "\n"
+    return {
+        "gcode": leveled_text,
+        "applied": True,
+        "stats": {
+            "source_filename": source_filename,
+            "source_sha256": flat_sha256,
+            "heightmap_id": hm_id,
+            "heightmap_scanned_at": str(hm_data.get("scanned_at") or ""),
+            "flat_lines": len(raw_lines),
+            "leveled_lines": len(out_lines),
+            "subdivided_segments": subdivided_count,
+            "z_offset_min_mm": round(min(dz_samples), 4) if dz_samples else 0.0,
+            "z_offset_max_mm": round(max(dz_samples), 4) if dz_samples else 0.0,
+            "z_offset_avg_mm": round(sum(dz_samples) / len(dz_samples), 4) if dz_samples else 0.0,
+            "flat_z_min_mm": round(min(flat_cut_zs), 4) if flat_cut_zs else 0.0,
+            "leveled_z_min_mm": round(min(leveled_cut_zs), 4) if leveled_cut_zs else 0.0,
+            "alignment_applied": bool(apply_alignment and alignment_data and alignment_data.get("enabled")),
+        },
+    }
+
+
+def apply_heightmap_to_gcode(gcode_text: str, hm_data: Optional[Dict[str, Any]], enabled: bool = True, segment_len_mm: float = 2.0) -> str:
+    """Apply bilinear + IDW Z auto-leveling from saved bed_heightmap.json to cutting moves."""
+    if not enabled or not hm_data or "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===" in (gcode_text or ""):
+        return gcode_text
+    return transform_gcode_with_heightmap(gcode_text, hm_data, apply_alignment=False, segment_len_mm=segment_len_mm)["gcode"]
+
+
+def resolve_standalone_dispatch_gcode(req_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Shared standalone G-code resolver enforcing active heightmap + alignment validation on stream/upload."""
+    fname = os.path.basename(req_data.get("filename", ""))
+    inline_gcode = req_data.get("gcode", "")
+    has_inline = isinstance(inline_gcode, str) and bool(inline_gcode.strip())
+    gcode_mode = str(req_data.get("gcode_mode") or "auto").lower().strip()
+    is_macro = bool(req_data.get("is_macro"))
+
+    flat_p = None
+    if fname:
+        candidates = [
+            ("manufacture_gcode", os.path.join("manufacture_gcode", fname)),
+            ("macros", os.path.join("macros", fname)),
+            (".", os.path.join(".", fname)),
+        ]
+        for root, _, files in os.walk("manufacture_gcode"):
+            if fname in files:
+                candidates.append(("manufacture_gcode", os.path.join(root, fname)))
+                break
+        for src_kind, cand_p in candidates:
+            if os.path.isfile(cand_p):
+                flat_p = cand_p
+                if src_kind == "macros":
+                    is_macro = True
+                break
+
+    # Custom/macro/unsaved inline G-code when no non-macro file on disk or explicit inline mode
+    if is_macro or (has_inline and (gcode_mode == "inline" or not flat_p)):
+        if has_inline:
+            if not is_macro and not should_skip_heightmap_for_file(fname, is_macro=False):
+                ucfg = load_ui_config()
+                want_lvl = (gcode_mode == "leveled") or (gcode_mode == "auto" and ucfg.get("enable_heightmap_leveling", True))
+                if want_lvl and "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===" not in inline_gcode:
+                    hm = load_saved_heightmap()
+                    if hm and _build_heightmap_interpolator(hm) is not None:
+                        res_hm = transform_gcode_with_heightmap(
+                            inline_gcode, hm, alignment_data=load_board_alignment(), source_filename=fname
+                        )
+                        return {"ok": True, "gcode": res_hm["gcode"], "effective_mode": "leveled", "is_macro": False, "heightmap_id": (res_hm.get("stats") or {}).get("heightmap_id", "")}
+                    if gcode_mode == "leveled":
+                        return {"ok": False, "status": 400, "needs_scan": True, "error": "No valid Bed Height-Map found. Scan Bed first."}
+            return {"ok": True, "gcode": inline_gcode, "effective_mode": "flat" if is_macro else (gcode_mode or "inline"), "is_macro": is_macro}
+
+    if not flat_p or not os.path.isfile(flat_p):
+        return {"ok": False, "status": 404, "error": f"File {fname} not found"}
+
+    with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+        raw_txt = gf.read()
+
+    skip_warp = should_skip_heightmap_for_file(fname, is_macro=is_macro)
+    if skip_warp:
+        return {"ok": True, "gcode": raw_txt, "effective_mode": "flat", "is_macro": is_macro}
+
+    al = load_board_alignment()
+    if gcode_mode == "flat":
+        return {"ok": True, "gcode": apply_alignment_to_gcode(raw_txt, al), "effective_mode": "flat", "is_macro": is_macro}
+
+    ucfg = load_ui_config()
+    want_leveled = (gcode_mode == "leveled") or (gcode_mode == "auto" and ucfg.get("enable_heightmap_leveling", True))
+    if want_leveled:
+        hm = load_saved_heightmap()
+        if not hm or _build_heightmap_interpolator(hm) is None:
+            if gcode_mode == "leveled":
+                return {"ok": False, "status": 400, "needs_scan": True, "error": "No valid Bed Height-Map found. Scan Bed first."}
+            return {"ok": True, "gcode": apply_alignment_to_gcode(raw_txt, al), "effective_mode": "flat", "is_macro": is_macro}
+        res_hm = transform_gcode_with_heightmap(raw_txt, hm, alignment_data=al, source_filename=fname)
+        out_txt = res_hm["gcode"]
+        if res_hm.get("applied"):
+            os.makedirs("manufacture_gcode_leveled", exist_ok=True)
+            with open(os.path.join("manufacture_gcode_leveled", fname), "w", encoding="utf-8") as lf:
+                lf.write(out_txt)
+            with open(os.path.join("manufacture_gcode_leveled", f"{fname}.hm_meta.json"), "w", encoding="utf-8") as mf:
+                json.dump(res_hm["stats"], mf, indent=2)
+        return {
+            "ok": True,
+            "gcode": out_txt,
+            "effective_mode": "leveled" if res_hm.get("applied") else "flat",
+            "is_macro": is_macro,
+            "heightmap_id": (res_hm.get("stats") or {}).get("heightmap_id", ""),
+        }
+
+    return {"ok": True, "gcode": apply_alignment_to_gcode(raw_txt, al), "effective_mode": "flat", "is_macro": is_macro}
+
+
+def relevel_gcode_directory(
+    gcode_dir: str,
+    leveled_dir: str,
+    hm_data: Optional[Dict[str, Any]],
+    alignment_data: Optional[Dict[str, Any]] = None,
+    segment_len_mm: float = 2.0,
+) -> int:
+    """Clean stale leveled files and regenerate fresh leveled G-code for every millable file in `gcode_dir`."""
+    if os.path.isdir(leveled_dir):
+        shutil.rmtree(leveled_dir, ignore_errors=True)
+    if not hm_data or _build_heightmap_interpolator(hm_data) is None or not os.path.isdir(gcode_dir):
+        return 0
+    os.makedirs(leveled_dir, exist_ok=True)
+    count = 0
+    for fn in sorted(os.listdir(gcode_dir)):
+        if should_skip_heightmap_for_file(fn):
+            continue
+        fp = os.path.join(gcode_dir, fn)
+        if not os.path.isfile(fp):
+            continue
+        with open(fp, "r", encoding="utf-8", errors="replace") as gf:
+            flat_txt = gf.read()
+        res_hm = transform_gcode_with_heightmap(
+            flat_txt, hm_data, alignment_data=alignment_data,
+            apply_alignment=bool(alignment_data and alignment_data.get("enabled")),
+            source_filename=fn, segment_len_mm=segment_len_mm,
+        )
+        if res_hm.get("applied"):
+            with open(os.path.join(leveled_dir, fn), "w", encoding="utf-8") as lf:
+                lf.write(res_hm["gcode"])
+            with open(os.path.join(leveled_dir, f"{fn}.hm_meta.json"), "w", encoding="utf-8") as mf:
+                json.dump(res_hm["stats"], mf, indent=2)
+            count += 1
+    return count
 
 
 def upload_gcode_to_fluidnc(ip: str, filename: str, content: bytes, target: str = "sd", timeout: float = 15.0) -> Tuple[bool, str]:
@@ -13836,6 +18277,12 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Range, User-Agent")
         super().end_headers()
+
+    def finish(self):
+        try:
+            super().finish()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def do_OPTIONS(self):
         self.send_response(200)
@@ -13953,7 +18400,20 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(json.dumps({"heightmap": hm, "defaults": cat.get("heightmap_defaults", {})}).encode("utf-8"))
+            self.wfile.write(json.dumps({
+                "heightmap": hm,
+                "saved_heightmaps": [hm] if hm else [],
+                "leveled_files": {},
+                "scan_state": CNC_BRIDGE.get_heightmap_scan_snapshot(),
+                "defaults": cat.get("heightmap_defaults", {}),
+            }).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/heightmap_scan/status":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True, "scan_state": CNC_BRIDGE.get_heightmap_scan_snapshot()}).encode("utf-8"))
             return
 
         if parsed.path == "/api/board_alignment":
@@ -14058,7 +18518,7 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                             break
 
                     if auto_convert:
-                        cmd = [sys.executable, "gerber_to_gcode_easyeda.py", target_folder, gcode_dir, "--config", "tool_config.json"]
+                        cmd = [sys.executable, "gerber_to_gcode.py", target_folder, gcode_dir, "--config", "tool_config.json", "--clear-tool-dia", "0"]
                         subprocess.run(cmd, check=False, capture_output=True, text=True)
 
                 elif has_gerber and auto_convert:
@@ -14067,11 +18527,11 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                         single_name, single_path, _ = saved_raw_files[0]
                         base_out = os.path.splitext(single_name)[0] + ".gcode"
                         out_path = os.path.join(gcode_dir, base_out)
-                        cmd = [sys.executable, "gerber_to_gcode_easyeda.py", single_path, out_path, "--config", "tool_config.json"]
+                        cmd = [sys.executable, "gerber_to_gcode.py", single_path, out_path, "--config", "tool_config.json", "--clear-tool-dia", "0"]
                         subprocess.run(cmd, check=False, capture_output=True, text=True)
                     else:
                         # Multiple gerber files in raw_dir
-                        cmd = [sys.executable, "gerber_to_gcode_easyeda.py", raw_dir, gcode_dir, "--config", "tool_config.json"]
+                        cmd = [sys.executable, "gerber_to_gcode.py", raw_dir, gcode_dir, "--config", "tool_config.json", "--clear-tool-dia", "0"]
                         subprocess.run(cmd, check=False, capture_output=True, text=True)
 
                 # Collect direct .gcode or .nc files
@@ -14186,24 +18646,93 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
                 return
 
+        if parsed.path == "/api/heightmap_scan/abort":
+            snap = CNC_BRIDGE.abort_heightmap_scan()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps({"success": True, "scan_state": snap}).encode("utf-8"))
+            return
+
+        if parsed.path == "/api/gcode/apply_heightmap":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                req_data = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length else {}
+                fname = os.path.basename(req_data.get("filename", ""))
+                hm = load_saved_heightmap()
+                if not hm or _build_heightmap_interpolator(hm) is None:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": False, "needs_scan": True, "error": "No valid Bed Height-Map found. Scan Bed first."}).encode("utf-8"))
+                    return
+                fpath = next((os.path.join(d, fname) for d in ("manufacture_gcode", "macros") if fname and os.path.isfile(os.path.join(d, fname))), None)
+                if not fpath:
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": False, "error": f"File {fname} not found"}).encode("utf-8"))
+                    return
+                with open(fpath, "r", encoding="utf-8", errors="replace") as gf:
+                    flat_txt = gf.read()
+                res_hm = transform_gcode_with_heightmap(
+                    flat_txt, hm, alignment_data=load_board_alignment(),
+                    apply_alignment=bool(req_data.get("apply_alignment", True)),
+                    source_filename=fname,
+                    segment_len_mm=float(req_data.get("segment_len_mm", 2.0)),
+                )
+                os.makedirs("manufacture_gcode_leveled", exist_ok=True)
+                lev_p = os.path.join("manufacture_gcode_leveled", fname)
+                with open(lev_p, "w", encoding="utf-8") as lf:
+                    lf.write(res_hm["gcode"])
+                with open(f"{lev_p}.hm_meta.json", "w", encoding="utf-8") as mf:
+                    json.dump(res_hm["stats"], mf, indent=2)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "success": True,
+                    "mode": "leveled",
+                    "filename": fname,
+                    "gcode": res_hm["gcode"],
+                    "leveled_bucket_url": f"/manufacture_gcode_leveled/{fname}",
+                    "saved_in_bucket": True,
+                    "stats": res_hm["stats"],
+                }).encode("utf-8"))
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
+
+        if parsed.path == "/api/heightmap/probe_test":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                req_data = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length else {}
+                ip = str(req_data.get("ip", "192.168.8.109")).strip() or "192.168.8.109"
+                res = probe_bridge_pin_status(ip)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, **res}).encode("utf-8"))
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
+
         if parsed.path == "/api/heightmap_scan":
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
-                ok, data = scan_bed_heightmap(
-                    ip=ip,
-                    x_min=float(req_data.get("x_min", 25.0)),
-                    x_max=float(req_data.get("x_max", 185.0)),
-                    y_min=float(req_data.get("y_min", 25.0)),
-                    y_max=float(req_data.get("y_max", 130.0)),
-                    nx=int(req_data.get("nx", 5)),
-                    ny=int(req_data.get("ny", 4)),
-                    safe_z=float(req_data.get("safe_z", 5.0)),
-                    probe_min_z=float(req_data.get("probe_min_z", -3.0)),
-                    feed=float(req_data.get("feed", 60.0)),
-                    half=str(req_data.get("half", "front")),
-                )
+                ok, data = scan_bed_heightmap(ip=ip, **extract_heightmap_scan_kwargs(req_data))
+                if ok and isinstance(data, dict) and load_ui_config().get("enable_heightmap_leveling", True) and os.path.isdir("manufacture_gcode"):
+                    relevel_gcode_directory("manufacture_gcode", "manufacture_gcode_leveled", data, alignment_data=load_board_alignment())
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -14343,25 +18872,20 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
                 fname = os.path.basename(req_data.get("filename", ""))
-                gcode_text = req_data.get("gcode", "")
-                is_macro = bool(fname and os.path.isfile(os.path.join("macros", fname)))
-                if not gcode_text and fname:
-                    for folder in ("manufacture_gcode", "macros"):
-                        fpath = os.path.join(folder, fname)
-                        if os.path.isfile(fpath):
-                            with open(fpath, "r", encoding="utf-8", errors="replace") as gf:
-                                gcode_text = gf.read()
-                            if folder == "macros":
-                                is_macro = True
-                            break
-                if not is_macro and fname not in ("edge_4pt_align.gcode", "z_tool_zero.gcode", "bed_height_scan.gcode", "pcb_z_zero_thickness.gcode", "pcb_z_zero_switch.gcode") and "_Step0P_" not in fname and "_Step0V_" not in fname:
-                    al = load_board_alignment()
-                    gcode_text = apply_alignment_to_gcode(gcode_text, al)
-                    ucfg = load_ui_config()
-                    if ucfg.get("enable_heightmap_leveling", True):
-                        hm = load_saved_heightmap()
-                        gcode_text = apply_heightmap_to_gcode(gcode_text, hm, enabled=True)
-                res_obj = start_fluidnc_stream_session(ip, gcode_text, filename=fname, is_macro=is_macro)
+                disp = resolve_standalone_dispatch_gcode(req_data)
+                if not disp.get("ok"):
+                    self.send_response(int(disp.get("status", 400)))
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", "Unable to resolve G-code."),
+                    }).encode("utf-8"))
+                    return
+                res_obj = start_fluidnc_stream_session(ip, disp["gcode"], filename=fname, is_macro=bool(disp.get("is_macro")))
+                res_obj["gcode_mode"] = disp.get("effective_mode", "auto")
+                res_obj["heightmap_id"] = disp.get("heightmap_id", "")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -14396,18 +18920,27 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length", 0))
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
-                gcode_text = req_data.get("gcode", "")
-                if not gcode_text and req_data.get("filename"):
-                    fname = os.path.basename(req_data["filename"])
-                    fpath = os.path.join("manufacture_gcode", fname)
-                    if os.path.isfile(fpath):
-                        with open(fpath, "r", encoding="utf-8", errors="replace") as gf:
-                            gcode_text = gf.read()
-                ok, msg = stream_gcode_to_fluidnc(ip, gcode_text)
+                disp = resolve_standalone_dispatch_gcode(req_data)
+                if not disp.get("ok"):
+                    self.send_response(int(disp.get("status", 400)))
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", "Unable to resolve G-code."),
+                    }).encode("utf-8"))
+                    return
+                ok, msg = stream_gcode_to_fluidnc(ip, disp["gcode"])
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"success": ok, "message": msg}).encode("utf-8"))
+                self.wfile.write(json.dumps({
+                    "success": ok,
+                    "message": msg,
+                    "gcode_mode": disp.get("effective_mode", "auto"),
+                    "heightmap_id": disp.get("heightmap_id", ""),
+                }).encode("utf-8"))
                 return
             except Exception as e:
                 self.send_response(500)
@@ -14529,31 +19062,20 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
                 fname = os.path.basename(req_data.get("filename", ""))
                 target = req_data.get("target", "sd")
-
-                candidates = [
-                    os.path.join("manufacture_gcode", fname),
-                    os.path.join(".", fname),
-                ]
-                for root, _, files in os.walk("manufacture_gcode"):
-                    if fname in files:
-                        candidates.append(os.path.join(root, fname))
-                        break
-
-                target_path = None
-                for c in candidates:
-                    if os.path.isfile(c):
-                        target_path = c
-                        break
-
-                if not target_path:
-                    self.send_response(404)
+                if not req_data.get("gcode_mode"):
+                    req_data = {**req_data, "gcode_mode": "auto"}
+                disp = resolve_standalone_dispatch_gcode(req_data)
+                if not disp.get("ok"):
+                    self.send_response(int(disp.get("status", 400)))
                     self.send_header("Content-Type", "application/json")
                     self.end_headers()
-                    self.wfile.write(json.dumps({"success": False, "error": f"File {fname} not found"}).encode("utf-8"))
+                    self.wfile.write(json.dumps({
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", f"File {fname} not found"),
+                    }).encode("utf-8"))
                     return
-
-                with open(target_path, "rb") as f:
-                    content = f.read()
+                content = disp["gcode"].encode("utf-8")
 
                 ok, msg = upload_gcode_to_fluidnc(ip, fname, content, target=target)
                 run_now = bool(req_data.get("run", False))
@@ -14564,7 +19086,13 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"success": ok, "filename": fname, "message": msg}).encode("utf-8"))
+                self.wfile.write(json.dumps({
+                    "success": ok,
+                    "filename": fname,
+                    "gcode_mode": disp.get("effective_mode", "auto"),
+                    "heightmap_id": disp.get("heightmap_id", ""),
+                    "message": msg,
+                }).encode("utf-8"))
                 return
             except Exception as e:
                 self.send_response(500)
@@ -14583,6 +19111,12 @@ def serve_dashboard(port=8088):
     class _DashboardHTTPServer(http.server.ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+
+        def handle_error(self, request, client_address):
+            _, exc, _ = sys.exc_info()
+            if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                return
+            super().handle_error(request, client_address)
 
     print(f"\n[SERVER] Serving Manufacturing Dashboard at: http://localhost:{port}/manufacture_guides/")
     print("[SERVER] Active bridges: Option A (Python WS Proxy + SSE /api/fluidnc_events) & Option 1 (Python USB Serial /api/cnc_connect)")
@@ -14612,6 +19146,8 @@ def main():
     parser.add_argument("--out-guides", default="manufacture_guides", help="Output directory for guides & checklist.")
     parser.add_argument("--fluidnc-ip", default="192.168.8.109", help="FluidNC controller IP address.")
     parser.add_argument("--breakaway-mode", default=None, help="Optional override for pcb_tag_strip.breakaway_mode.")
+    parser.add_argument("--hybrid-bulk-clear", action="store_true", help="Offload open non-copper regions to a separate flat-endmill Bulk Clear job instead of clearing everything with the V-bit.")
+    parser.add_argument("--no-clear-copper", action="store_true", help="Only route isolation outlines around copper geometry without clearing non-copper pockets.")
     parser.add_argument("--send-to-cnc", action="store_true", help="Send generated G-code files to FluidNC over network.")
     parser.add_argument("--serve", action="store_true", help="Run local web server on port 8088 to view dashboard and auto-sync checklist.")
     args = parser.parse_args()
@@ -14629,9 +19165,21 @@ def main():
         cfg.setdefault("pcb_tag_strip", {})["breakaway_mode"] = args.breakaway_mode
 
     import gerber_to_gcode
-    cli_tool_params, _ = gerber_to_gcode.load_tool_config(args.tool_config)
+    cli_tool_params, resolved_cli_tool_p = gerber_to_gcode.load_tool_config(args.tool_config)
+    raw_cli_tool_cfg = {}
+    if resolved_cli_tool_p and os.path.isfile(resolved_cli_tool_p):
+        try:
+            with open(resolved_cli_tool_p, "r", encoding="utf-8") as tf:
+                raw_cli_tool_cfg = json.load(tf)
+        except Exception:
+            raw_cli_tool_cfg = {}
     if cli_tool_params:
         ts_cfg = cfg.setdefault("pcb_tag_strip", {})
+        caps = raw_cli_tool_cfg.get("capabilities") if isinstance(raw_cli_tool_cfg.get("capabilities"), dict) else {}
+        if not args.breakaway_mode and (raw_cli_tool_cfg.get("recommended_breakaway_mode") == "v_bit_only" or caps.get("v_bit_only_cutout")):
+            ts_cfg["breakaway_mode"] = "v_bit_only"
+        if caps.get("v_bit_only_clearing"):
+            cfg.setdefault("copper_clearing", {})["hybrid_bulk_clear"] = False
         if "milling_tool_dia_mm" not in ts_cfg or args.tool_config != "tool_config.json":
             eff_mill = cli_tool_params.get("cutout_tool_dia") or cli_tool_params.get("slot_milling_tool_dia")
             if eff_mill:
@@ -14682,16 +19230,30 @@ def main():
         sheets=sheets, layer_cache=layer_cache, holders_mgr=holder_mgr,
         config=cfg, out_gcode_dir=args.out_gcode, out_svg_dir=args.out_svg,
         out_guides_dir=args.out_guides, tool_config_path=args.tool_config,
+        hybrid_bulk_clear=args.hybrid_bulk_clear, no_clear_copper=args.no_clear_copper,
     )
     generated_files = pipeline.run()
 
     html_out = os.path.join(args.out_guides, "index.html")
     sync_root = (os.path.normpath(args.out_guides) == "manufacture_guides")
+    if sync_root and load_ui_config().get("enable_heightmap_leveling", True):
+        hm_cli = load_saved_heightmap()
+        if hm_cli:
+            relevel_gcode_directory(
+                args.out_gcode, "manufacture_gcode_leveled",
+                hm_cli, alignment_data=load_board_alignment(),
+            )
+    dash_tool_info = {
+        "iso_label": pipeline.iso_tool_label,
+        "mask_label": pipeline.mask_tool_label,
+        "mask_dia": pipeline.mask_tool_dia,
+        "cutout_label": pipeline.iso_tool_label if pipeline.vbit_only_cutout else pipeline.cutout_tool_label,
+    }
     generate_html_dashboard(
         sheets, holder_mgr, generated_files,
         config=cfg, fluidnc_ip=args.fluidnc_ip, output_html=html_out,
         bed_operations=pipeline.bed_operations, layer_cache=layer_cache,
-        sync_root_dashboard=sync_root,
+        sync_root_dashboard=sync_root, tool_info=dash_tool_info,
     )
 
     if args.send_to_cnc:

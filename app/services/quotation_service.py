@@ -819,11 +819,19 @@ class QuotationService:
         currency_code: str = "LKR",
         tool_change_fee: float = 150.0,
         hole_wear_fee: float = 2.0,
+        override_total_time_min: Optional[float] = None,
+        motion_time_minutes: Optional[float] = None,
+        setup_pause_minutes: Optional[float] = None,
+        kinematics_summary: str = "",
+        formatted_time: str = "",
     ) -> Dict[str, Any]:
-        cutting_time_min = toolpath_length_mm / 300.0
-        drilling_time_min = (holes_count * 4.0) / 60.0
-        toolchange_time_min = (tool_changes_count * 30.0) / 60.0
-        total_time_min = round(cutting_time_min + drilling_time_min + toolchange_time_min, 1)
+        if override_total_time_min is not None and float(override_total_time_min) > 0:
+            total_time_min = round(float(override_total_time_min), 1)
+        else:
+            cutting_time_min = toolpath_length_mm / 300.0
+            drilling_time_min = (holes_count * 4.0) / 60.0
+            toolchange_time_min = (tool_changes_count * 30.0) / 60.0
+            total_time_min = round(cutting_time_min + drilling_time_min + toolchange_time_min, 1)
 
         machine_cost_lkr = (total_time_min / 60.0) * machine_hourly_rate
         wear_cost_lkr = tool_changes_count * float(tool_change_fee) + holes_count * float(hole_wear_fee)
@@ -838,6 +846,13 @@ class QuotationService:
             "currency": currency_code.upper(),
             "symbol": conv["symbol"],
             "total_time_minutes": total_time_min,
+            "motion_time_minutes": round(float(motion_time_minutes), 1) if motion_time_minutes is not None else total_time_min,
+            "setup_pause_minutes": round(float(setup_pause_minutes), 1) if setup_pause_minutes is not None else 0.0,
+            "formatted_time": formatted_time or f"{total_time_min} min",
+            "kinematics_summary": kinematics_summary,
+            "machine_hourly_rate_lkr": float(machine_hourly_rate),
+            "material_cost_lkr": float(material_cost_lkr),
+            "tool_wear_cost_lkr": float(wear_cost_lkr),
             "machine_cost": round(machine_cost_lkr * factor, 2),
             "material_cost": round(material_cost_lkr * factor, 2),
             "tool_wear_cost": round(wear_cost_lkr * factor, 2),

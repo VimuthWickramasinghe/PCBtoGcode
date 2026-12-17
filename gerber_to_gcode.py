@@ -814,7 +814,7 @@ class ToolpathGenerator:
         if cur is None or cur.is_empty:
             return []
         rings = self._extract_rings(cur)
-        eff_stepover = max(0.2, min(float(stepover), 0.55))
+        eff_stepover = max(0.2, min(float(stepover), 0.48))
         step = float(tool_dia) * eff_stepover
         if step <= 1e-6:
             return rings
@@ -869,23 +869,28 @@ class ToolpathGenerator:
                         break
             return [], fine_rings
 
+        has_cu = (geom is not None and not geom.is_empty)
         bulk_rings = []
         bulk_swept = None
         if use_bulk and self.clear_tool_dia > self.tool_dia + 1e-6:
             big_r = self.clear_tool_dia / 2.0
-            bulk_safe = clean_geometry(
-                board_poly.buffer(-big_r * 0.99).difference(geom.buffer(big_r * 0.99))
-            )
+            bulk_base = board_poly.buffer(-big_r * 0.99)
+            if has_cu:
+                bulk_base = bulk_base.difference(geom.buffer(big_r * 0.99))
+            bulk_safe = clean_geometry(bulk_base)
             if bulk_safe and not bulk_safe.is_empty:
                 bulk_rings = self._pocket_rings(bulk_safe, self.clear_tool_dia, self.clear_stepover)
                 valid_bulk = [r for r in bulk_rings if len(r) >= 2]
                 if valid_bulk:
                     bulk_swept = clean_geometry(MultiLineString(valid_bulk).buffer(big_r * 0.99))
 
-        vbit_safe = clean_geometry(
-            board_poly.buffer(-self.tool_rad * 0.98).difference(geom.buffer(self.tool_rad * 0.98))
-        )
+        vbit_base = board_poly.buffer(-self.tool_rad * 0.98)
+        if has_cu:
+            vbit_base = vbit_base.difference(geom.buffer(self.tool_rad * 0.98))
+        vbit_safe = clean_geometry(vbit_base)
         if not vbit_safe or vbit_safe.is_empty:
+            if not has_cu:
+                return bulk_rings, []
             # Extremely narrow board where traces touch edge; fallback to direct trace perimeter isolation
             fine_rings = self._extract_rings(clean_geometry(geom.buffer(self.tool_rad)))
             return bulk_rings, fine_rings
@@ -901,22 +906,21 @@ class ToolpathGenerator:
 
     def generate(self):
         """Generate single-tool isolation/clearing loops and edge engrave paths."""
-        if self.copper is None or self.copper.is_empty:
-            return [], [], 0.0
-
         geom, board_poly = self._prepare_transformed_state()
-        if geom is None or geom.is_empty:
+        has_cu = (geom is not None and not geom.is_empty)
+        if not has_cu and not (self.clear_copper and not self.inside_only and board_poly is not None and not board_poly.is_empty):
             return [], self.transformed_edge_paths, 0.0
 
-        if self.clear_copper and (board_poly is not None or self.inside_only):
+        if self.clear_copper and (board_poly is not None or (self.inside_only and has_cu)):
             _, raw_rings = self._compute_clearing_rings(geom, board_poly, use_bulk=False)
         else:
             raw_rings = []
-            for pass_idx in range(self.passes):
-                offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
-                iso_geom = clean_geometry(geom.buffer(offset))
-                if iso_geom:
-                    raw_rings.extend(self._extract_rings(iso_geom))
+            if has_cu:
+                for pass_idx in range(self.passes):
+                    offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
+                    iso_geom = clean_geometry(geom.buffer(offset))
+                    if iso_geom:
+                        raw_rings.extend(self._extract_rings(iso_geom))
 
         optimized_loops, total_rapid = self._optimize_paths(raw_rings)
         return optimized_loops, self.transformed_edge_paths, total_rapid
@@ -930,24 +934,23 @@ class ToolpathGenerator:
             "fine_rapid": 0.0,
             "edge_paths": [],
         }
-        if self.copper is None or self.copper.is_empty:
-            return empty_res
-
         geom, board_poly = self._prepare_transformed_state()
-        if geom is None or geom.is_empty:
+        has_cu = (geom is not None and not geom.is_empty)
+        if not has_cu and not (self.clear_copper and not self.inside_only and board_poly is not None and not board_poly.is_empty):
             empty_res["edge_paths"] = self.transformed_edge_paths
             return empty_res
 
-        if self.clear_copper and (board_poly is not None or self.inside_only):
+        if self.clear_copper and (board_poly is not None or (self.inside_only and has_cu)):
             raw_bulk, raw_fine = self._compute_clearing_rings(geom, board_poly, use_bulk=True)
         else:
             raw_bulk = []
             raw_fine = []
-            for pass_idx in range(self.passes):
-                offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
-                iso_geom = clean_geometry(geom.buffer(offset))
-                if iso_geom:
-                    raw_fine.extend(self._extract_rings(iso_geom))
+            if has_cu:
+                for pass_idx in range(self.passes):
+                    offset = self.tool_rad + pass_idx * (self.tool_dia * self.stepover)
+                    iso_geom = clean_geometry(geom.buffer(offset))
+                    if iso_geom:
+                        raw_fine.extend(self._extract_rings(iso_geom))
 
         bulk_loops, bulk_rapid = self._optimize_paths(raw_bulk)
         fine_loops, fine_rapid = self._optimize_paths(raw_fine)

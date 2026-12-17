@@ -36,6 +36,7 @@
             <span class="nav-item-left"><span data-icon="jobs"></span><span>Jobs</span></span>
             <span class="nav-count" id="nav-jobs-count">0</span>
           </button>
+          <div id="sidebar-open-jobs" class="sidebar-open-jobs hidden"></div>
 
           <div class="nav-section-label">Configuration</div>
           <button type="button" class="nav-item" id="nav-machines" onclick="App.switchView('machines')">
@@ -74,6 +75,7 @@
         </div>
         <div class="topbar-actions" id="top-action-bar"></div>
       </header>
+      <div id="workspace-job-tabs" class="workspace-job-tabs hidden" role="tablist" aria-label="Selected Job Tabs"></div>
 
       <div class="viewport" id="app-viewport"></div>
     </main>

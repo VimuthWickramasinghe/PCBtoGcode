@@ -186,6 +186,10 @@ window.MachinesView = {
         title: 'Tick Tools Rack & Smart Selection',
         descHtml: 'Tick every physical V-bit, flat endmill, cutout corn bit, and carbide drill size mounted/available for this CNC machine. In <strong>Smart Auto</strong> mode, KiBlocks picks the optimal V-bit/endmill per PCB job and matches <strong>every hole diameter individually</strong> against your ticked drill bits.',
       },
+      m_kinematics: {
+        title: 'Machine Kinematics & Time Calculation',
+        descHtml: 'Imported directly from your controller config (<code>axes.x/y/z</code> in FluidNC YAML, <code>$110-$122</code> in GRBL, or Klipper/Marlin). KiBlocks simulates trapezoidal acceleration/deceleration and corner junction speeds across every G-code move to estimate real machining duration per machine.',
+      },
     });
   },
 
@@ -262,6 +266,9 @@ window.MachinesView = {
             <button type="button" class="btn btn-secondary" onclick="MachinesView.refreshFleet()">
               <span data-icon="refresh"></span><span>Scan USB &amp; Probe Fleet</span>
             </button>
+            <button type="button" class="btn btn-secondary" onclick="MachinesView.openImportConfigModal()">
+              <span data-icon="upload"></span><span>Import Config (.yaml / $$)</span>
+            </button>
             <button type="button" class="btn btn-primary" onclick="MachinesView.openMachineModal(null, false)">
               <span data-icon="plus"></span><span>Add Machine</span>
             </button>
@@ -310,6 +317,13 @@ window.MachinesView = {
       : '--, --, --';
     const wa = m.work_area || {};
     const zp = m.z_probe || {};
+    const kin = m.kinematics || {};
+    const cfgMeta = m.config_import_meta || {};
+    const kinRateLabel = `${Math.round(kin.max_rate_x_mm_min || 2000)}×${Math.round(kin.max_rate_y_mm_min || 2000)} Z${Math.round(kin.max_rate_z_mm_min || 600)} mm/min`;
+    const kinAccLabel = `A ${Math.round(kin.accel_x_mm_s2 || 150)}/${Math.round(kin.accel_y_mm_s2 || 150)}/${Math.round(kin.accel_z_mm_s2 || 50)} mm/s²`;
+    const backupLabel = cfgMeta.backup_count > 0
+      ? `${cfgMeta.filename || 'Saved'} (${cfgMeta.backup_count} backup${cfgMeta.backup_count === 1 ? '' : 's'})`
+      : 'None imported';
     const endpointLabel = m.firmware === 'klipper'
       ? `http://${m.host}:${m.net_port || 7125}`
       : (m.transport === 'usb'
@@ -366,13 +380,25 @@ window.MachinesView = {
             <div class="field-hint">Y-Split &middot; Z-Probe</div>
             <div class="mono" style="margin-top:2px;">${wa.y_split_threshold_mm || 165} mm &middot; ${zp.enabled ? `${zp.x_mm}, ${zp.y_mm} (H=${zp.switch_height_mm})` : 'Disabled'}</div>
           </div>
+          <div>
+            <div class="field-hint">Max Rate &amp; Accel (Time Est.)</div>
+            <div class="mono" style="margin-top:2px;" title="Used to compute real CNC job duration">${App.esc(kinRateLabel)} &middot; ${App.esc(kinAccLabel)}</div>
+          </div>
+          <div>
+            <div class="field-hint">Config File &amp; Backups</div>
+            <div class="mono" style="margin-top:2px;">
+              ${cfgMeta.latest_bucket_url
+                ? `<a href="${App.esc(cfgMeta.latest_bucket_url)}?download=1" style="color:var(--accent); text-decoration:none; font-weight:600;" title="Download latest raw config backup">${App.esc(backupLabel)}</a>`
+                : App.esc(backupLabel)}
+            </div>
+          </div>
         </div>
 
         ${live.last_error ? `<div class="callout callout-warning" style="padding:6px 10px; font-size:12px;"><span data-icon="alert"></span><span>${App.esc(live.last_error)}</span></div>` : ''}
         <div class="field-hint mono">Plan: <strong>${App.esc(planObj?.name || m.process_plan_id || 'PLAN-0001')}</strong> &middot; Tool Rack: <strong>${App.esc(rackLabel)}</strong> &middot; <span style="color:var(--accent); font-weight:600;">${App.esc(modeLabel)}</span></div>
         ${m.notes ? `<div class="field-hint">${App.esc(m.notes)}</div>` : ''}
 
-        <div style="display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
+        <div style="margin-top:auto; display:flex; flex-wrap:wrap; gap:6px; align-items:center;">
           ${online ? `
             <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.toggleConnect('${App.esc(mid)}', 'disconnect')">Disconnect</button>
           ` : `
@@ -395,6 +421,9 @@ window.MachinesView = {
           <div style="display:flex; gap:6px; flex-wrap:wrap;">
             <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.openMachineModal('${App.esc(mid)}', false)">
               <span data-icon="edit"></span><span>Edit Config</span>
+            </button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.openMachineModal('${App.esc(mid)}', false, 'kinematics')">
+              <span data-icon="upload"></span><span>Config &amp; Backups</span>
             </button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.openToolsForMachine('${App.esc(mid)}')">
               <span data-icon="tooling"></span><span>Tick Tools &amp; Plan</span>
@@ -457,6 +486,12 @@ window.MachinesView = {
 
   async openToolsForMachine(machineId) {
     await this.openMachineModal(machineId, false, 'tools');
+  },
+
+  async openImportConfigModal() {
+    const machines = App.state.machines || [];
+    const def = machines.find(m => m.is_default) || machines[0];
+    await this.openMachineModal(def ? (def.machine_id || def._id) : null, false, 'kinematics');
   },
 
   async setDefault(machineId) {
@@ -525,6 +560,13 @@ window.MachinesView = {
         spindle_max_rpm: 10000,
       },
       z_probe: { enabled: true, x_mm: 272.001, y_mm: 135.002, switch_height_mm: 7.2 },
+      kinematics: {
+        max_rate_x_mm_min: 2000, max_rate_y_mm_min: 2000, max_rate_z_mm_min: 600,
+        accel_x_mm_s2: 150, accel_y_mm_s2: 150, accel_z_mm_s2: 50,
+        junction_deviation_mm: 0.01, arc_tolerance_mm: 0.002,
+        spindle_spinup_sec: 1.5, tool_change_sec: 30, m0_confirm_sec: 15, time_calibration_factor: 1.0,
+      },
+      config_import_meta: { backup_count: 0 },
       equipped_tool_ids: [...allToolIds],
       smart_tool_select: true,
       assigned_tools: {
@@ -551,8 +593,9 @@ window.MachinesView = {
     );
     const smartOn = seed.smart_tool_select !== false;
     const assigns = seed.assigned_tools || {};
+    const kin = seed.kinematics || {};
     const seedPlanId = seed.process_plan_id || toolingData.default_plan_id || 'PLAN-0001';
-    const activeTab = initialTab === 'tools' ? 'tools' : 'controller';
+    const activeTab = initialTab === 'tools' ? 'tools' : (initialTab === 'kinematics' ? 'kinematics' : 'controller');
 
     const fw = seed.firmware || 'fluidnc';
     const ports = App.state.usbPorts || [];
@@ -568,6 +611,9 @@ window.MachinesView = {
         <div style="display:flex; gap:8px; flex-wrap:wrap; padding-bottom:10px; border-bottom:1px solid var(--border-hairline);">
           <button type="button" id="m-tab-btn-controller" class="btn ${activeTab === 'controller' ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="MachinesView.switchModalTab('controller')">
             <span data-icon="cpu"></span><span>Controller, Bed &amp; Probe</span>
+          </button>
+          <button type="button" id="m-tab-btn-kinematics" class="btn ${activeTab === 'kinematics' ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="MachinesView.switchModalTab('kinematics')">
+            <span data-icon="upload"></span><span>Config File, Kinematics &amp; Backups</span>
           </button>
           <button type="button" id="m-tab-btn-tools" class="btn ${activeTab === 'tools' ? 'btn-primary' : 'btn-secondary'} btn-sm" onclick="MachinesView.switchModalTab('tools')">
             <span data-icon="tooling"></span><span id="m-tab-tools-lbl">Tick Tools (${tickedSet.size}) &amp; Smart Plan</span>
@@ -777,6 +823,89 @@ window.MachinesView = {
             Calculating smart tool rack preview...
           </div>
         </div>
+
+        <div id="m-panel-kinematics" style="display:${activeTab === 'kinematics' ? 'flex' : 'none'}; flex-direction:column; gap:12px;">
+          <div class="card-subtle" style="padding:10px 12px; display:flex; flex-direction:column; gap:10px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+              <div>
+                <div style="font-size:13px; font-weight:700;">Import Controller Configuration File (with Automatic Backup)</div>
+                <div class="field-hint">Supports FluidNC <code>config.yaml</code>, GRBL <code>$$</code> dumps, Klipper <code>printer.cfg</code>, Marlin <code>M503</code>, or JSON. Raw file is archived safely per machine.</div>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                ${isEdit ? `<button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.pullLiveConfigIntoModal()" id="m-btn-pull-live"><span data-icon="refresh"></span><span>Pull Live Config from CNC</span></button>` : ''}
+                <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                  <span data-icon="upload"></span><span>Choose File</span>
+                  <input id="m-cfg-file-input" type="file" accept=".yaml,.yml,.cfg,.conf,.ini,.txt,.nc,.json" style="display:none;" onchange="MachinesView.handleConfigFileSelect(this)">
+                </label>
+              </div>
+            </div>
+
+            <div class="grid-2" style="gap:10px;">
+              <div class="field-group">
+                <label class="field-label" for="m-cfg-filename">Source Filename</label>
+                <input id="m-cfg-filename" class="input mono" placeholder="config.yaml or grbl_settings.txt" value="${App.esc(seed.config_import_meta?.filename || 'config.yaml')}">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="m-cfg-target-mode">Import Target</label>
+                <select id="m-cfg-target-mode" class="select">
+                  ${isEdit ? `<option value="update" selected>Update "${App.esc(seed.name || src.machine_id)}" &amp; save backup</option>` : ''}
+                  <option value="new" ${!isEdit ? 'selected' : ''}>Create as New CNC Machine + save backup</option>
+                </select>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="m-cfg-raw-text">Raw Configuration Content (or Upload above)</label>
+              <textarea id="m-cfg-raw-text" class="input mono" rows="5" style="font-size:11.5px; resize:vertical;" placeholder="Paste FluidNC config.yaml, GRBL $$ output ($110=..., $120=..., $130=...), Klipper printer.cfg, or Marlin M503..."></textarea>
+            </div>
+
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; flex-wrap:wrap;">
+              <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:12px;">
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="m-cfg-apply-wa" checked> Apply Bed/Spindle</label>
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="m-cfg-apply-kin" checked> Apply Rates &amp; Accel</label>
+                <label style="display:flex; align-items:center; gap:5px; cursor:pointer;"><input type="checkbox" id="m-cfg-apply-name"> Apply Board Name</label>
+              </div>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.parseConfigPreviewInModal()">Preview Parsed Values</button>
+                <button type="button" class="btn btn-primary btn-sm" id="m-btn-import-cfg" onclick="MachinesView.importConfigInModal()">Import &amp; Save Backup</button>
+              </div>
+            </div>
+            <div id="m-cfg-parse-status" class="field-hint mono" style="display:none; padding:7px 9px; border-radius:6px; background:var(--bg-surface); border:1px solid var(--border-hairline);"></div>
+          </div>
+
+          <div style="border-top:1px solid var(--border-hairline); padding-top:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:8px; flex-wrap:wrap;">
+              <span class="field-label-row">
+                <span class="field-label" style="font-weight:700; color:var(--text-primary);">Kinematics &amp; Time Estimation Parameters</span>
+                <button type="button" class="info-tip-btn" data-help-key="m_kinematics" aria-label="Explain Machine Kinematics"><span data-icon="info"></span></button>
+              </span>
+              <span class="field-hint">Auto-populated on config import; used to compute exact CNC machining times</span>
+            </div>
+            <div class="grid-3">
+              <div class="field-group"><label class="field-label" for="m-kin-rx">Max Rate X (mm/min)</label><input id="m-kin-rx" type="number" step="50" min="30" class="input mono" value="${kin.max_rate_x_mm_min ?? 2000}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-ry">Max Rate Y (mm/min)</label><input id="m-kin-ry" type="number" step="50" min="30" class="input mono" value="${kin.max_rate_y_mm_min ?? 2000}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-rz">Max Rate Z (mm/min)</label><input id="m-kin-rz" type="number" step="20" min="15" class="input mono" value="${kin.max_rate_z_mm_min ?? 600}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-ax">Accel X (mm/s&sup2;)</label><input id="m-kin-ax" type="number" step="5" min="5" class="input mono" value="${kin.accel_x_mm_s2 ?? 150}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-ay">Accel Y (mm/s&sup2;)</label><input id="m-kin-ay" type="number" step="5" min="5" class="input mono" value="${kin.accel_y_mm_s2 ?? 150}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-az">Accel Z (mm/s&sup2;)</label><input id="m-kin-az" type="number" step="5" min="2" class="input mono" value="${kin.accel_z_mm_s2 ?? 50}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-jd">Junction Dev (mm)</label><input id="m-kin-jd" type="number" step="0.002" min="0.0005" class="input mono" value="${kin.junction_deviation_mm ?? 0.01}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-m0s">M0 Pause Est. (s)</label><input id="m-kin-m0s" type="number" step="1" min="0" class="input mono" value="${kin.m0_confirm_sec ?? 15}"></div>
+              <div class="field-group"><label class="field-label" for="m-kin-tcs">Tool Change Est. (s)</label><input id="m-kin-tcs" type="number" step="1" min="0" class="input mono" value="${kin.tool_change_sec ?? 30}"></div>
+            </div>
+          </div>
+
+          <div style="border-top:1px solid var(--border-hairline); padding-top:8px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; flex-wrap:wrap;">
+              <span class="field-label" style="font-weight:700; color:var(--text-primary);">Saved Configuration Backups</span>
+              <div style="display:flex; gap:6px; flex-wrap:wrap;">
+                ${isEdit ? `<button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.saveProfileBackupSnapshot()">Save Current Profile Snapshot</button>` : '<span class="field-hint">Save or import first to store backups</span>'}
+              </div>
+            </div>
+            <div id="m-backups-list" style="display:flex; flex-direction:column; gap:6px; max-height:190px; overflow-y:auto;">
+              <div class="field-hint">${isEdit ? 'Loading saved backups...' : 'No backups yet for unsaved machine.'}</div>
+            </div>
+          </div>
+        </div>
       </form>
     `;
 
@@ -794,18 +923,305 @@ window.MachinesView = {
     );
     this._syncRoleOverrideDropdowns(true);
     this.refreshModalSmartPreview();
+    if (isEdit) this.loadMachineBackupsInModal(src.machine_id || src._id);
   },
 
   switchModalTab(tab) {
     const isTools = tab === 'tools';
+    const isKin = tab === 'kinematics';
     const cPanel = document.getElementById('m-panel-controller');
     const tPanel = document.getElementById('m-panel-tools');
+    const kPanel = document.getElementById('m-panel-kinematics');
     const cBtn = document.getElementById('m-tab-btn-controller');
     const tBtn = document.getElementById('m-tab-btn-tools');
-    if (cPanel) cPanel.style.display = isTools ? 'none' : 'flex';
+    const kBtn = document.getElementById('m-tab-btn-kinematics');
+    if (cPanel) cPanel.style.display = (!isTools && !isKin) ? 'flex' : 'none';
     if (tPanel) tPanel.style.display = isTools ? 'flex' : 'none';
-    if (cBtn) cBtn.className = `btn ${isTools ? 'btn-secondary' : 'btn-primary'} btn-sm`;
+    if (kPanel) kPanel.style.display = isKin ? 'flex' : 'none';
+    if (cBtn) cBtn.className = `btn ${(!isTools && !isKin) ? 'btn-primary' : 'btn-secondary'} btn-sm`;
     if (tBtn) tBtn.className = `btn ${isTools ? 'btn-primary' : 'btn-secondary'} btn-sm`;
+    if (kBtn) kBtn.className = `btn ${isKin ? 'btn-primary' : 'btn-secondary'} btn-sm`;
+  },
+
+  handleConfigFileSelect(inputEl) {
+    const file = inputEl?.files?.[0];
+    if (!file) return;
+    const fnEl = document.getElementById('m-cfg-filename');
+    if (fnEl) fnEl.value = file.name;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const ta = document.getElementById('m-cfg-raw-text');
+      if (ta) ta.value = String(reader.result || '');
+      this.parseConfigPreviewInModal();
+    };
+    reader.readAsText(file);
+  },
+
+  _applyParsedFieldsToModal(parsed, opts = {}) {
+    if (!parsed || !parsed.success) return;
+    const applyWa = opts.applyWorkArea ?? !!document.getElementById('m-cfg-apply-wa')?.checked;
+    const applyKin = opts.applyKinematics ?? !!document.getElementById('m-cfg-apply-kin')?.checked;
+    const applyName = opts.applyName ?? !!document.getElementById('m-cfg-apply-name')?.checked;
+
+    if (applyName && parsed.name) {
+      const nEl = document.getElementById('m-name');
+      if (nEl) nEl.value = parsed.name;
+    }
+    if (parsed.firmware) {
+      const fwEl = document.getElementById('m-firmware');
+      if (fwEl && fwEl.value !== parsed.firmware) {
+        fwEl.value = parsed.firmware;
+        this.onModalFirmwareChange();
+      }
+    }
+    if (applyWa && parsed.work_area) {
+      const wa = parsed.work_area;
+      const setV = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = String(v); };
+      setV('m-bed-x', wa.bed_travel_x_mm);
+      setV('m-bed-y', wa.bed_travel_y_mm);
+      setV('m-mill-x', wa.bed_milling_x_mm);
+      setV('m-mill-y', wa.bed_milling_y_mm);
+      setV('m-rpm', wa.spindle_max_rpm);
+    }
+    if (applyKin && parsed.kinematics) {
+      const k = parsed.kinematics;
+      const setV = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = String(v); };
+      setV('m-kin-rx', k.max_rate_x_mm_min);
+      setV('m-kin-ry', k.max_rate_y_mm_min);
+      setV('m-kin-rz', k.max_rate_z_mm_min);
+      setV('m-kin-ax', k.accel_x_mm_s2);
+      setV('m-kin-ay', k.accel_y_mm_s2);
+      setV('m-kin-az', k.accel_z_mm_s2);
+      setV('m-kin-jd', k.junction_deviation_mm);
+      setV('m-kin-m0s', k.m0_confirm_sec);
+      setV('m-kin-tcs', k.tool_change_sec);
+    }
+  },
+
+  async parseConfigPreviewInModal() {
+    const content = document.getElementById('m-cfg-raw-text')?.value || '';
+    const filename = document.getElementById('m-cfg-filename')?.value || '';
+    const box = document.getElementById('m-cfg-parse-status');
+    if (!content.trim()) {
+      if (box) { box.style.display = 'block'; box.textContent = 'Paste or choose a configuration file first.'; }
+      return null;
+    }
+    const res = await fetch('/api/machines/config/parse', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, filename }),
+    });
+    const out = await res.json();
+    if (box) {
+      box.style.display = 'block';
+      if (!out.success) {
+        box.innerHTML = `<span style="color:var(--danger-fg); font-weight:700;">Parse failed:</span> ${App.esc(out.error || 'Unknown format')}`;
+        return null;
+      }
+      const det = (out.detected_fields || []).slice(0, 12).map(d => `<span class="pill pill-design_verified" style="font-size:10.5px;">${App.esc(d)}</span>`).join(' ');
+      const warn = (out.warnings || []).map(w => `<div style="color:var(--warn-fg); margin-top:4px;">&#9888; ${App.esc(w)}</div>`).join('');
+      box.innerHTML = `<div><strong>Detected:</strong> ${App.esc((out.format || '').toUpperCase())} (${App.esc((out.firmware || '').toUpperCase())})</div><div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:4px;">${det}</div>${warn}`;
+    }
+    this._applyParsedFieldsToModal(out);
+    return out;
+  },
+
+  async importConfigInModal() {
+    const content = document.getElementById('m-cfg-raw-text')?.value || '';
+    const filename = (document.getElementById('m-cfg-filename')?.value || 'config.yaml').trim() || 'config.yaml';
+    const box = document.getElementById('m-cfg-parse-status');
+    if (!content.trim()) {
+      if (box) { box.style.display = 'block'; box.textContent = 'Upload or paste controller config text first.'; }
+      return;
+    }
+    const targetMode = document.getElementById('m-cfg-target-mode')?.value || 'new';
+    const editId = (document.getElementById('m-edit-id')?.value || '').trim();
+    const createNew = (targetMode === 'new' || !editId);
+    const btn = document.getElementById('m-btn-import-cfg');
+    if (btn) { btn.disabled = true; btn.textContent = 'Importing & Saving Backup...'; }
+    try {
+      const res = await fetch('/api/machines/config/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machine_id: createNew ? '' : editId,
+          create_new: createNew,
+          filename,
+          content,
+          source: 'upload',
+          name: createNew ? ((document.getElementById('m-name')?.value || '').trim() || undefined) : undefined,
+          host: (document.getElementById('m-host')?.value || '').trim() || undefined,
+          apply_work_area: !!document.getElementById('m-cfg-apply-wa')?.checked,
+          apply_kinematics: !!document.getElementById('m-cfg-apply-kin')?.checked,
+          apply_name: !!document.getElementById('m-cfg-apply-name')?.checked,
+        }),
+      });
+      const out = await res.json();
+      if (!out.success) {
+        if (box) { box.style.display = 'block'; box.innerHTML = `<span style="color:var(--danger-fg);">${App.esc(out.error || 'Import failed')}</span>`; }
+        return;
+      }
+      const newMid = out.machine?.machine_id || editId;
+      const edEl = document.getElementById('m-edit-id');
+      if (edEl && newMid) edEl.value = newMid;
+      this._applyParsedFieldsToModal(out.parsed);
+      if (out.machine?.name && document.getElementById('m-name')) {
+        document.getElementById('m-name').value = out.machine.name;
+      }
+      await App.loadMachines();
+      this._renderBackupsHtml(newMid, out.backups || []);
+      if (box) {
+        box.style.display = 'block';
+        box.innerHTML = `<strong style="color:var(--ok-fg);">Imported &amp; Backed Up:</strong> ${App.esc(out.backup?.stored_name || filename)} &middot; <a href="${App.esc(out.backup?.download_url || '#')}" style="color:var(--accent);">Download Backup</a>`;
+      }
+      const vp = document.getElementById('app-viewport');
+      if (vp && App.state.activeView === 'machines') this._renderContent(vp);
+    } finally {
+      if (btn) { btn.disabled = false; btn.textContent = 'Import & Save Backup'; }
+    }
+  },
+
+  async pullLiveConfigIntoModal() {
+    const mid = (document.getElementById('m-edit-id')?.value || '').trim();
+    const box = document.getElementById('m-cfg-parse-status');
+    const btn = document.getElementById('m-btn-pull-live');
+    if (!mid) return;
+    if (btn) { btn.disabled = true; btn.textContent = 'Pulling...'; }
+    try {
+      const res = await fetch('/api/machines/config/pull_live', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          machine_id: mid,
+          host: (document.getElementById('m-host')?.value || '').trim() || undefined,
+          apply_work_area: !!document.getElementById('m-cfg-apply-wa')?.checked,
+          apply_kinematics: !!document.getElementById('m-cfg-apply-kin')?.checked,
+          apply_name: !!document.getElementById('m-cfg-apply-name')?.checked,
+        }),
+      });
+      const out = await res.json();
+      if (!out.success) {
+        if (box) { box.style.display = 'block'; box.innerHTML = `<span style="color:var(--warn-fg);">${App.esc(out.error || 'Could not reach controller')}</span>`; }
+        return;
+      }
+      const ta = document.getElementById('m-cfg-raw-text');
+      if (ta && out.raw_text) ta.value = out.raw_text;
+      const fnEl = document.getElementById('m-cfg-filename');
+      if (fnEl && out.backup?.filename) fnEl.value = out.backup.filename;
+      this._applyParsedFieldsToModal(out.parsed);
+      await App.loadMachines();
+      this._renderBackupsHtml(mid, out.backups || []);
+      if (box) {
+        box.style.display = 'block';
+        box.innerHTML = `<strong style="color:var(--ok-fg);">${App.esc(out.message || 'Pulled & Backed Up')}</strong> &middot; ${App.esc(out.backup?.stored_name || '')}`;
+      }
+    } finally {
+      if (btn) { btn.disabled = false; btn.innerHTML = '<span data-icon="refresh"></span><span>Pull Live Config from CNC</span>'; App.hydrateIcons(btn); }
+    }
+  },
+
+  async loadMachineBackupsInModal(mid) {
+    if (!mid) return;
+    try {
+      const res = await fetch(`/api/machines/${encodeURIComponent(mid)}/backups`, { cache: 'no-store' });
+      const out = await res.json();
+      if (out.success) this._renderBackupsHtml(mid, out.backups || []);
+    } catch (_) {}
+  },
+
+  _renderBackupsHtml(mid, backups) {
+    const el = document.getElementById('m-backups-list');
+    if (!el) return;
+    if (!backups.length) {
+      el.innerHTML = '<div class="field-hint">No saved configuration backups for this machine yet.</div>';
+      return;
+    }
+    el.innerHTML = backups.map(b => `
+      <div class="card-subtle" style="padding:7px 10px; display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; font-size:11.5px;">
+        <div style="min-width:0; flex:1;">
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <strong class="mono">${App.esc(b.filename || b.stored_name)}</strong>
+            <span class="pill pill-design_verified" style="font-size:10px;">${App.esc((b.format || 'cfg').toUpperCase())}</span>
+            <span class="field-hint mono">${((b.size_bytes || 0) / 1024).toFixed(1)} KB &middot; ${App.esc(b.source || '')}</span>
+          </div>
+          <div class="field-hint mono" style="margin-top:2px;">${App.esc(b.created_at || '')}${b.parsed_summary ? ` &middot; ${App.esc(b.parsed_summary)}` : ''}</div>
+        </div>
+        <div style="display:flex; gap:5px; flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.viewBackupFile('${App.esc(b.bucket_url || '')}')">View</button>
+          <a href="${App.esc(b.download_url || '#')}" class="btn btn-secondary btn-sm">Download</a>
+          <button type="button" class="btn btn-primary btn-sm" onclick="MachinesView.restoreBackup('${App.esc(mid)}', '${App.esc(b.stored_name)}')">Restore</button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="MachinesView.deleteBackup('${App.esc(mid)}', '${App.esc(b.stored_name)}')">Delete</button>
+        </div>
+      </div>
+    `).join('');
+  },
+
+  async viewBackupFile(url) {
+    if (!url) return;
+    const res = await fetch(url, { cache: 'no-store' });
+    const txt = await res.text();
+    const ta = document.getElementById('m-cfg-raw-text');
+    if (ta) {
+      ta.value = txt;
+      this.parseConfigPreviewInModal();
+    } else {
+      alert(txt.slice(0, 2000));
+    }
+  },
+
+  async saveProfileBackupSnapshot() {
+    const mid = (document.getElementById('m-edit-id')?.value || '').trim();
+    if (!mid) return;
+    const res = await fetch('/api/machines/config/backup_snapshot', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: mid }),
+    });
+    const out = await res.json();
+    if (out.success) {
+      await App.loadMachines();
+      this._renderBackupsHtml(mid, out.backups || []);
+    } else {
+      alert(out.error || 'Snapshot backup failed.');
+    }
+  },
+
+  async restoreBackup(mid, storedName) {
+    if (!confirm(`Restore machine ${mid} settings and kinematics from backup "${storedName}"?`)) return;
+    const res = await fetch('/api/machines/config/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: mid, stored_name: storedName }),
+    });
+    const out = await res.json();
+    if (!out.success) {
+      alert(out.error || 'Restore failed.');
+      return;
+    }
+    this._applyParsedFieldsToModal(out.parsed, { applyWorkArea: true, applyKinematics: true });
+    await App.loadMachines();
+    this._renderBackupsHtml(mid, out.backups || []);
+    const box = document.getElementById('m-cfg-parse-status');
+    if (box) {
+      box.style.display = 'block';
+      box.innerHTML = `<strong style="color:var(--ok-fg);">Restored from backup:</strong> ${App.esc(storedName)}`;
+    }
+    const vp = document.getElementById('app-viewport');
+    if (vp && App.state.activeView === 'machines') this._renderContent(vp);
+  },
+
+  async deleteBackup(mid, storedName) {
+    if (!confirm(`Delete backup file "${storedName}"?`)) return;
+    const res = await fetch('/api/machines/config/delete_backup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ machine_id: mid, stored_name: storedName }),
+    });
+    const out = await res.json();
+    if (out.success) {
+      await App.loadMachines();
+      this._renderBackupsHtml(mid, out.backups || []);
+    }
   },
 
   syncModalPlanSelect(planId) {
@@ -1097,6 +1513,17 @@ window.MachinesView = {
         x_mm: Number(document.getElementById('m-zp-x')?.value || 272.001),
         y_mm: Number(document.getElementById('m-zp-y')?.value || 135.002),
         switch_height_mm: Number(document.getElementById('m-zp-h')?.value || 7.2),
+      },
+      kinematics: {
+        max_rate_x_mm_min: Number(document.getElementById('m-kin-rx')?.value || 2000),
+        max_rate_y_mm_min: Number(document.getElementById('m-kin-ry')?.value || 2000),
+        max_rate_z_mm_min: Number(document.getElementById('m-kin-rz')?.value || 600),
+        accel_x_mm_s2: Number(document.getElementById('m-kin-ax')?.value || 150),
+        accel_y_mm_s2: Number(document.getElementById('m-kin-ay')?.value || 150),
+        accel_z_mm_s2: Number(document.getElementById('m-kin-az')?.value || 50),
+        junction_deviation_mm: Number(document.getElementById('m-kin-jd')?.value || 0.01),
+        m0_confirm_sec: Number(document.getElementById('m-kin-m0s')?.value || 15),
+        tool_change_sec: Number(document.getElementById('m-kin-tcs')?.value || 30),
       },
       equipped_tool_ids: equippedIds,
       smart_tool_select: smartSelect ? !!smartSelect.checked : true,

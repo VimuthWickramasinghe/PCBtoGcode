@@ -146,9 +146,9 @@ const OrdersView = {
             ` : ''}
           </div>
           <div class="mono field-hint">${App.esc(pcbId)} &middot; ${qty} pcs${o.physical_specs?.dimensions_mm?.width ? ` &middot; ${o.physical_specs.dimensions_mm.width}&times;${o.physical_specs.dimensions_mm.height}mm` : ''}</div>
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-top:2px;">
-            <span class="mono" style="font-size:12px; font-weight:600;">${App.esc(costLabel)}</span>
-            ${totalLabel ? `<span class="field-hint mono">${App.esc(totalLabel)}</span>` : ''}
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:2px 8px; margin-top:2px;">
+            <span class="mono" style="font-size:12px; font-weight:600; white-space:nowrap;">${App.esc(costLabel)}</span>
+            ${totalLabel ? `<span class="field-hint mono" style="white-space:nowrap;">${App.esc(totalLabel)}</span>` : ''}
           </div>
           ${o.assigned_job_id ? `<div class="field-hint mono" style="margin-top:2px;">Job ${App.esc(o.assigned_job_id)} (${o.job_progress || 0}%)</div>` : ''}
           ${(o.status === 'shipping' || o.status === 'completed') ? `
@@ -248,7 +248,7 @@ const OrdersView = {
                 <span data-icon="download"></span><span>Job G-Code ZIP</span>
               </a>
               <button type="button" class="btn btn-primary btn-sm" onclick="App.closeModal(); App.switchView('jobs/detail', '${App.esc(o.assigned_job_id)}')">
-                Open Job Studio
+                Open Job Tab
               </button>
             ` : ''}
           </div>
@@ -465,34 +465,54 @@ const OrdersView = {
     this._updateCreateJobPlanPreview();
   },
 
+  _generatingJob: false,
+
   _renderCreateJobFooterHtml() {
     const cnt = App.state.selectedOrderIds.size;
     return `
       <span class="field-hint mono">${cnt} order(s) selected</span>
-      <button type="button" class="btn btn-primary" ${cnt === 0 ? 'disabled' : ''} onclick="OrdersView.confirmGenerateJob()">
+      <button type="button" id="btn-cj-generate" class="btn btn-primary" ${cnt === 0 ? 'disabled' : ''} onclick="OrdersView.confirmGenerateJob()">
         <span data-icon="check"></span><span>Confirm &amp; Generate Job + G-Code Buckets</span>
       </button>
     `;
   },
 
   async confirmGenerateJob() {
+    if (this._generatingJob) return;
     const orderIds = Array.from(App.state.selectedOrderIds);
     if (!orderIds.length) return;
-    const title = (document.getElementById('cj-job-title')?.value || '').trim();
-    const machineId = (document.getElementById('cj-machine-id')?.value || '').trim();
-    const planId = (document.getElementById('cj-plan-id')?.value || '').trim();
-    const res = await fetch('/api/jobs/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ order_ids: orderIds, title, machine_id: machineId || undefined, plan_id: planId || undefined }),
-    });
-    const out = await res.json();
-    if (!out.success) {
-      alert(out.error || 'Failed generating Manufacturing Job.');
-      return;
+    const btn = document.getElementById('btn-cj-generate');
+    const origHtml = btn ? btn.innerHTML : '';
+    this._generatingJob = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span>Generating Job &amp; G-Code Buckets...</span>';
     }
-    App.state.selectedOrderIds.clear();
-    await App.refreshData();
-    App.switchView('jobs/detail', out.job.job_id);
+    try {
+      const title = (document.getElementById('cj-job-title')?.value || '').trim();
+      const machineId = (document.getElementById('cj-machine-id')?.value || '').trim();
+      const planId = (document.getElementById('cj-plan-id')?.value || '').trim();
+      const res = await fetch('/api/jobs/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ order_ids: orderIds, title, machine_id: machineId || undefined, plan_id: planId || undefined }),
+      });
+      const out = await res.json();
+      if (!out.success) {
+        alert(out.error || 'Failed generating Manufacturing Job.');
+        return;
+      }
+      App.state.selectedOrderIds.clear();
+      await App.refreshData();
+      App.switchView('jobs/detail', out.job.job_id);
+    } catch (e) {
+      alert('Failed generating Manufacturing Job: ' + e);
+    } finally {
+      this._generatingJob = false;
+      if (btn && document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.innerHTML = origHtml;
+      }
+    }
   },
 };

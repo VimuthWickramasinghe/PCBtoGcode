@@ -8,6 +8,8 @@ Light/Dark design tokens, MongoDB / local JSON persistence, and CNC Bridge APIs.
 """
 import os
 import re
+import sys
+import errno
 import json
 import time
 import queue
@@ -35,6 +37,13 @@ from app.services import (
     TOOL_SLOT_ROLES,
     DEFAULT_PROCESS_STAGES,
     ROUTINE_STEP_TYPES,
+)
+from app.services.machine_kinematics import (
+    estimate_gcode_time,
+    estimate_job_time,
+    format_duration_hms,
+    normalize_kinematics,
+    parse_machine_config_text,
 )
 from app.services import cnc_bridge
 
@@ -191,6 +200,313 @@ def _effective_bridge_ip(br, raw_ip: str, explicit_mid: str) -> str:
     return clean or br.ip
 
 
+def _has_valid_heightmap_points(hm_data: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(hm_data, dict):
+        return False
+    pts = hm_data.get("points") or []
+    valid_pts = [p for p in pts if isinstance(p, dict) and p.get("dz") is not None and not p.get("skipped")]
+    if len(valid_pts) >= 2:
+        return True
+    z_grid = hm_data.get("z_grid") or []
+    return isinstance(z_grid, list) and len(z_grid) >= 2
+
+
+def _resolve_active_heightmap(
+    mod,
+    bucket_fs_obj,
+    hm_id: Optional[str] = None,
+    machine_id: Optional[str] = None,
+    job_id: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
+    hm = bucket_fs_obj.get_heightmap(hm_id=hm_id, machine_id=machine_id, job_id=job_id or None)
+    if not _has_valid_heightmap_points(hm) and hasattr(mod, "load_saved_heightmap"):
+        saved_hm = mod.load_saved_heightmap()
+        if _has_valid_heightmap_points(saved_hm):
+            hm = saved_hm
+    if _has_valid_heightmap_points(hm) and not hm.get("heightmap_id"):
+        hm = bucket_fs_obj.save_heightmap(hm, machine_id=hm.get("machine_id") or machine_id, job_id=job_id or None)
+    return hm
+
+
+def _sync_heightmap_and_relevel_job(
+    mod,
+    bucket_fs_obj,
+    hm_data: Dict[str, Any],
+    machine_id: Optional[str] = None,
+    machine_name: str = "",
+    job_id: Optional[str] = None,
+) -> int:
+    """Keep legacy macros/bed_heightmap.json in sync and rebuild job leveled G-codes when present."""
+    if not isinstance(hm_data, dict):
+        return 0
+    hm_file = os.path.join(BASE_DIR, "macros", "bed_heightmap.json")
+    try:
+        os.makedirs(os.path.dirname(hm_file), exist_ok=True)
+        with open(hm_file, "w", encoding="utf-8") as hf:
+            json.dump(hm_data, hf, indent=2)
+    except Exception:
+        pass
+
+    if not job_id:
+        return 0
+    guides_dir = os.path.join(bucket_fs_obj.buckets["gcode_packages"], job_id, "guides")
+    if os.path.isdir(guides_dir):
+        try:
+            with open(os.path.join(guides_dir, "bed_heightmap.json"), "w", encoding="utf-8") as jf:
+                json.dump(hm_data, jf, indent=2)
+        except Exception:
+            pass
+
+    gcode_dir = os.path.join(bucket_fs_obj.buckets["gcode_packages"], job_id, "gcode")
+    if not os.path.isdir(gcode_dir):
+        return 0
+    bucket_fs_obj.clear_leveled_gcodes(job_id)
+    ui_cfg = mod.load_ui_config() if hasattr(mod, "load_ui_config") else {}
+    if not ui_cfg.get("enable_heightmap_leveling", True) or not _has_valid_heightmap_points(hm_data):
+        return 0
+
+    al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+    hm_id = str(hm_data.get("heightmap_id") or "").strip()
+    hm_scanned = str(hm_data.get("scanned_at") or "").strip()
+    hm_datum = str(hm_data.get("datum_mode") or "mean").strip()
+    re_count = 0
+    for fn in sorted(os.listdir(gcode_dir)):
+        if not fn.lower().endswith(".gcode"):
+            continue
+        fp = os.path.join(gcode_dir, fn)
+        if not os.path.isfile(fp):
+            continue
+        if hasattr(mod, "should_skip_heightmap_for_file") and mod.should_skip_heightmap_for_file(fn, is_macro=False):
+            continue
+        with open(fp, "r", encoding="utf-8", errors="replace") as gf:
+            flat_txt = gf.read()
+        res_hm = mod.transform_gcode_with_heightmap(flat_txt, hm_data, alignment_data=al, source_filename=fn)
+        stats = res_hm.get("stats") or {}
+        if res_hm.get("applied"):
+            bucket_fs_obj.save_leveled_gcode(
+                job_id,
+                fn,
+                res_hm["gcode"],
+                meta={
+                    **stats,
+                    "heightmap_id": hm_id,
+                    "heightmap_scanned_at": hm_scanned,
+                    "datum_mode": hm_datum,
+                    "machine_id": machine_id or hm_data.get("machine_id", ""),
+                    "machine_name": machine_name,
+                    "heightmap_bucket_url": hm_data.get("bucket_url", ""),
+                },
+            )
+            re_count += 1
+    return re_count
+
+
+def _ensure_leveled_gcode_for_request(
+    mod,
+    bucket_fs_obj,
+    fname: str,
+    flat_path: str,
+    job_id: Optional[str] = None,
+    machine_id: Optional[str] = None,
+    machine_name: str = "",
+    hm_id: Optional[str] = None,
+    is_macro: bool = False,
+    apply_alignment: bool = True,
+    segment_len_mm: float = 2.0,
+    save_to_bucket: bool = True,
+    force_regenerate: bool = False,
+) -> Dict[str, Any]:
+    """Return validated fresh leveled G-code (regenerating automatically if cached copy is stale or missing)."""
+    hm = _resolve_active_heightmap(mod, bucket_fs_obj, hm_id=hm_id, machine_id=machine_id, job_id=job_id)
+    skip_warp = hasattr(mod, "should_skip_heightmap_for_file") and mod.should_skip_heightmap_for_file(fname, is_macro=is_macro)
+    if skip_warp:
+        with open(flat_path, "r", encoding="utf-8", errors="replace") as gf:
+            flat_txt = gf.read()
+        return {
+            "ok": True,
+            "skipped": True,
+            "mode": "flat",
+            "gcode": flat_txt,
+            "stats": {"applied": False, "skipped_reason": "macro_or_setup_file"},
+            "meta": None,
+            "bucket_url": "",
+            "hm": hm,
+            "regenerated": False,
+        }
+
+    if not force_regenerate:
+        is_fresh, _, cached_meta = bucket_fs_obj.check_leveled_gcode_freshness(
+            job_id or None, fname, hm_data=hm, flat_path=flat_path
+        )
+        if is_fresh:
+            if job_id:
+                lev_p = os.path.join(bucket_fs_obj.buckets["gcode_packages"], job_id, "leveled", fname)
+            else:
+                lev_p = os.path.join(bucket_fs_obj.buckets["heightmaps"], "leveled_standalone", fname)
+            if os.path.isfile(lev_p):
+                with open(lev_p, "r", encoding="utf-8", errors="replace") as lf:
+                    cached_txt = lf.read()
+                if "KiBlocks Mesh-Bed Height-Map" in cached_txt:
+                    return {
+                        "ok": True,
+                        "skipped": False,
+                        "mode": "leveled",
+                        "gcode": cached_txt,
+                        "stats": (cached_meta or {}).get("stats") or (cached_meta or {}),
+                        "meta": cached_meta,
+                        "bucket_url": (cached_meta or {}).get("bucket_url", ""),
+                        "hm": hm,
+                        "regenerated": False,
+                    }
+
+    if not _has_valid_heightmap_points(hm):
+        return {
+            "ok": False,
+            "needs_scan": True,
+            "error": "No valid bed heightmap found in bucket. Please scan a bed mesh over WebSocket first.",
+            "meta": None,
+            "hm": hm,
+        }
+
+    with open(flat_path, "r", encoding="utf-8", errors="replace") as gf:
+        flat_txt = gf.read()
+    al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+    res_hm = mod.transform_gcode_with_heightmap(
+        flat_txt,
+        hm,
+        alignment_data=al,
+        apply_alignment=apply_alignment,
+        source_filename=fname,
+        segment_len_mm=segment_len_mm,
+    )
+    stats = res_hm.get("stats") or {}
+    applied = bool(res_hm.get("applied"))
+    saved_lev = None
+    if save_to_bucket and applied:
+        saved_lev = bucket_fs_obj.save_leveled_gcode(
+            job_id or None,
+            fname,
+            res_hm["gcode"],
+            meta={
+                **stats,
+                "heightmap_id": hm.get("heightmap_id", ""),
+                "heightmap_scanned_at": hm.get("scanned_at", ""),
+                "datum_mode": hm.get("datum_mode", "mean"),
+                "machine_id": machine_id or hm.get("machine_id", ""),
+                "machine_name": machine_name,
+                "heightmap_bucket_url": hm.get("bucket_url", ""),
+                "stats": stats,
+            },
+        )
+    return {
+        "ok": True,
+        "skipped": False,
+        "mode": "leveled" if applied else "flat",
+        "gcode": res_hm["gcode"],
+        "stats": stats,
+        "meta": saved_lev["meta"] if saved_lev else None,
+        "bucket_url": saved_lev["bucket_url"] if saved_lev else "",
+        "hm": hm,
+        "regenerated": True,
+    }
+
+
+def _prepare_gcode_for_dispatch(
+    mod,
+    bucket_fs_obj,
+    fname: str,
+    gcode_mode: str,
+    job_id: Optional[str] = None,
+    machine_id: Optional[str] = None,
+    machine_name: str = "",
+    hm_id: Optional[str] = None,
+    is_macro: bool = False,
+    inline_gcode: Optional[str] = None,
+    routine_id: str = "",
+) -> Dict[str, Any]:
+    """Resolve and validate G-code text for streaming or SD/LocalFS upload without serving stale leveled or inline files."""
+    mode = (gcode_mode or "auto").lower().strip()
+    has_inline = isinstance(inline_gcode, str) and bool(inline_gcode.strip())
+    flat_p, resolved_macro = (None, False)
+    if fname:
+        flat_p, resolved_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs_obj, job_id=job_id, prefer_leveled=False)
+    is_macro = bool(is_macro or resolved_macro or routine_id)
+
+    # Custom routines / macros / unsaved inline buffers (when no flat manufacturing file exists on disk)
+    if is_macro or routine_id or (has_inline and (mode == "inline" or not flat_p or not os.path.isfile(flat_p))):
+        if has_inline:
+            if not is_macro and mode in ("leveled", "auto") and hasattr(mod, "load_ui_config"):
+                ucfg = mod.load_ui_config()
+                want_lvl = (mode == "leveled") or ucfg.get("enable_heightmap_leveling", True)
+                skip_w = hasattr(mod, "should_skip_heightmap_for_file") and mod.should_skip_heightmap_for_file(fname, is_macro=False)
+                if want_lvl and not skip_w and "KiBlocks Mesh-Bed Height-Map" not in inline_gcode:
+                    hm = _resolve_active_heightmap(mod, bucket_fs_obj, hm_id=hm_id, machine_id=machine_id, job_id=job_id)
+                    if _has_valid_heightmap_points(hm):
+                        al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+                        res_hm = mod.transform_gcode_with_heightmap(inline_gcode, hm, alignment_data=al, source_filename=fname)
+                        st = res_hm.get("stats") or {}
+                        return {
+                            "ok": True,
+                            "gcode": res_hm["gcode"],
+                            "effective_mode": "leveled" if res_hm.get("applied") else "flat",
+                            "is_macro": False,
+                            "heightmap_id": (hm or {}).get("heightmap_id", ""),
+                            "stats": st,
+                        }
+                    if mode == "leveled":
+                        return {"ok": False, "status": 400, "needs_scan": True, "error": "No valid bed heightmap found in bucket. Please scan a bed mesh first."}
+            return {"ok": True, "gcode": inline_gcode, "effective_mode": "flat" if is_macro else (mode or "inline"), "is_macro": is_macro}
+
+    if not flat_p or not os.path.isfile(flat_p):
+        return {"ok": False, "status": 404, "error": f"File '{fname}' not found."}
+
+    skip_warp = hasattr(mod, "should_skip_heightmap_for_file") and mod.should_skip_heightmap_for_file(fname, is_macro=is_macro)
+    al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+
+    if skip_warp:
+        with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+            return {"ok": True, "gcode": gf.read(), "effective_mode": "flat", "is_macro": is_macro}
+
+    if mode == "flat":
+        with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+            flat_txt = gf.read()
+        return {"ok": True, "gcode": mod.apply_alignment_to_gcode(flat_txt, al), "effective_mode": "flat", "is_macro": is_macro}
+
+    ui_cfg = mod.load_ui_config() if hasattr(mod, "load_ui_config") else {}
+    want_leveled = (mode == "leveled") or (mode == "auto" and ui_cfg.get("enable_heightmap_leveling", True))
+    if want_leveled:
+        lev_res = _ensure_leveled_gcode_for_request(
+            mod,
+            bucket_fs_obj,
+            fname,
+            flat_p,
+            job_id=job_id,
+            machine_id=machine_id,
+            machine_name=machine_name,
+            hm_id=hm_id,
+            is_macro=is_macro,
+            save_to_bucket=True,
+        )
+        if lev_res.get("ok"):
+            hm = lev_res.get("hm") or {}
+            st = lev_res.get("stats") or {}
+            return {
+                "ok": True,
+                "gcode": lev_res["gcode"],
+                "effective_mode": lev_res.get("mode", "leveled"),
+                "is_macro": is_macro,
+                "regenerated": bool(lev_res.get("regenerated", False)),
+                "heightmap_id": hm.get("heightmap_id", ""),
+                "stats": st,
+            }
+        if mode == "leveled":
+            return {"ok": False, "status": 400, "needs_scan": True, "error": lev_res.get("error", "Heightmap scan required.")}
+
+    with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+        flat_txt = gf.read()
+    return {"ok": True, "gcode": mod.apply_alignment_to_gcode(flat_txt, al), "effective_mode": "flat", "is_macro": is_macro}
+
+
 def _get_active_theme_mode() -> str:
     prefs = theme_col.find_one({"_id": "user_theme_prefs"}) or {}
     eff = ThemeService.get_effective_theme(prefs, time.localtime().tm_hour)
@@ -207,6 +523,180 @@ def _get_account_currency_and_service():
     country = acc.get("country") or QuotationService.CURRENCY_RATES_FROM_LKR.get(currency, {}).get("country", "Sri Lanka")
     svc = qcfg.get("default_service_charge") or {"enabled": True, "type": "percentage", "static_scope": "per_board", "value": 15.0}
     return currency, country, svc, qcfg
+
+
+def _recompute_job_time_for_machine(
+    job: Dict[str, Any],
+    mprof: Optional[Dict[str, Any]],
+    update_db: bool = True,
+) -> Dict[str, Any]:
+    """Compute machine-kinematics-aware machining durations & cost for a stored job."""
+    real_jid = str(job.get("job_id") or job.get("_id") or "")
+    gcode_dir = os.path.join(bucket_fs.buckets["gcode_packages"], real_jid, "gcode")
+    sheets = job.get("sheets") or []
+    ops_flat = [op for sh in sheets for op in (sh.get("operations") or [])]
+    est = estimate_job_time(gcode_dir, ops_flat, mprof)
+
+    old_fc = job.get("final_costing") if isinstance(job.get("final_costing"), dict) else {}
+    curr_code, _, _, cfg = _get_account_currency_and_service()
+    eff_curr = str(old_fc.get("currency") or curr_code or "LKR").upper()
+    hr_rate = float(old_fc.get("machine_hourly_rate_lkr") or cfg.get("machine_hourly_rate", 4500.0))
+    mat_cost = float(old_fc.get("material_cost_lkr") or (float(cfg.get("raw_a4_material_cost", 1500.0)) * max(1, len(sheets))))
+    tc_fee = float(cfg.get("tool_change_fee", 150.0))
+    hw_fee = float(cfg.get("hole_wear_fee", 2.0))
+
+    updated_fc = dict(old_fc)
+    if est.get("files_count", 0) > 0:
+        updated_fc = QuotationService.calculate_final_machining_cost(
+            toolpath_length_mm=max(450.0, float(est.get("cut_dist_mm") or 0.0)),
+            holes_count=max(12, int(est.get("plunge_count") or 0)),
+            tool_changes_count=max(6, int(est.get("tool_changes") or len(ops_flat))),
+            material_cost_lkr=mat_cost,
+            machine_hourly_rate=hr_rate,
+            currency_code=eff_curr,
+            tool_change_fee=tc_fee,
+            hole_wear_fee=hw_fee,
+            override_total_time_min=est.get("total_minutes"),
+            motion_time_minutes=est.get("motion_minutes"),
+            setup_pause_minutes=round(float(est.get("setup_pause_sec", 0.0)) / 60.0, 1),
+            kinematics_summary=est.get("kinematics_summary", ""),
+            formatted_time=est.get("formatted", ""),
+        )
+        per_file_est = est.get("per_file") or {}
+        for sh in sheets:
+            sh_sec = 0.0
+            for op in (sh.get("operations") or []):
+                fe = per_file_est.get(os.path.basename(str(op.get("gcode_file") or "")), {})
+                if fe:
+                    op["est_time_sec"] = fe.get("total_sec", 0.0)
+                    op["est_motion_sec"] = fe.get("motion_sec", 0.0)
+                    op["est_time_formatted"] = fe.get("formatted", "")
+                    sh_sec += float(fe.get("total_sec", 0.0) or 0.0)
+            sh["est_time_sec"] = round(sh_sec, 1)
+
+    if update_db and real_jid:
+        patch = {
+            "final_costing": updated_fc,
+            "time_estimate": {k: v for k, v in est.items() if k != "per_file"},
+            "sheets": sheets,
+        }
+        jobs_col.update_one({"_id": job.get("_id", real_jid)}, {"$set": patch})
+        unit_count = max(int(job.get("total_units") or 1), 1)
+        per_unit_final = round(float(updated_fc.get("final_cost", 0.0)) / unit_count, 2)
+        for oid in (job.get("order_ids") or []):
+            odoc = orders_col.find_one({"_id": oid})
+            if not odoc:
+                continue
+            qty = max(len(odoc.get("unit_ids") or []), 1)
+            orders_col.update_one(
+                {"_id": oid},
+                {"$set": {
+                    "final_costing": {
+                        "currency": updated_fc.get("currency", eff_curr),
+                        "symbol": updated_fc.get("symbol", "Rs. "),
+                        "unit_cost": per_unit_final,
+                        "total_cost": round(per_unit_final * qty, 2),
+                        "total_time_minutes": updated_fc.get("total_time_minutes", 0),
+                        "formatted_time": updated_fc.get("formatted_time", ""),
+                    }
+                }},
+            )
+
+    return {"estimate": est, "final_costing": updated_fc}
+
+
+def _apply_and_backup_machine_config(
+    mcol,
+    mid: str,
+    existing: Optional[Dict[str, Any]],
+    raw_text: str,
+    filename: str,
+    source: str,
+    apply_work_area: bool = True,
+    apply_kinematics: bool = True,
+    apply_name: bool = False,
+    extra_overrides: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
+    parsed = parse_machine_config_text(raw_text, filename)
+    if not parsed.get("success"):
+        return None, parsed
+
+    kin = parsed.get("kinematics") or {}
+    wa = parsed.get("work_area") or {}
+    kin_summary = (
+        f"X/Y {kin.get('max_rate_x_mm_min', 2000):.0f}×{kin.get('max_rate_y_mm_min', 2000):.0f} "
+        f"Z{kin.get('max_rate_z_mm_min', 600):.0f} mm/min · "
+        f"Accel {kin.get('accel_x_mm_s2', 150):.0f}/{kin.get('accel_y_mm_s2', 150):.0f}/{kin.get('accel_z_mm_s2', 50):.0f} mm/s²"
+    )
+    backup_entry = bucket_fs.save_machine_config_backup(
+        mid,
+        filename or "config.yaml",
+        raw_text,
+        meta={
+            "format": parsed.get("format", ""),
+            "source": source,
+            "parsed_summary": kin_summary,
+            "kinematics": kin,
+            "work_area": wa,
+        },
+    )
+    all_backups = bucket_fs.list_machine_config_backups(mid)
+
+    raw_update: Dict[str, Any] = dict(extra_overrides or {})
+    if parsed.get("firmware") and (not existing or source in ("upload", "paste", "live_controller", "restore")):
+        raw_update.setdefault("firmware", parsed["firmware"])
+    if apply_name and parsed.get("name"):
+        raw_update["name"] = parsed["name"]
+    elif not existing and parsed.get("name") and not raw_update.get("name"):
+        raw_update["name"] = parsed["name"]
+    if parsed.get("baudrate"):
+        raw_update.setdefault("baudrate", parsed["baudrate"])
+    if parsed.get("host"):
+        raw_update.setdefault("host", parsed["host"])
+    if parsed.get("net_port"):
+        raw_update.setdefault("net_port", parsed["net_port"])
+    if parsed.get("transport"):
+        raw_update.setdefault("transport", parsed["transport"])
+    if parsed.get("serial_port"):
+        raw_update.setdefault("serial_port", parsed["serial_port"])
+
+    if apply_work_area and wa:
+        cur_wa = dict((existing or {}).get("work_area") or {})
+        cur_wa.update(wa)
+        raw_update["work_area"] = cur_wa
+    if apply_work_area and parsed.get("z_probe"):
+        cur_zp = dict((existing or {}).get("z_probe") or {})
+        cur_zp.update(parsed["z_probe"])
+        raw_update["z_probe"] = cur_zp
+    if apply_kinematics and kin:
+        cur_kin = dict((existing or {}).get("kinematics") or {})
+        cur_kin.update(kin)
+        raw_update["kinematics"] = cur_kin
+
+    raw_update["config_import_meta"] = {
+        "format": parsed.get("format", ""),
+        "filename": backup_entry.get("filename", filename),
+        "board": parsed.get("board", (existing or {}).get("config_import_meta", {}).get("board", "")),
+        "last_imported_at": backup_entry.get("created_at", ""),
+        "latest_backup_id": backup_entry.get("backup_id", ""),
+        "latest_stored_name": backup_entry.get("stored_name", ""),
+        "latest_bucket_url": backup_entry.get("bucket_url", ""),
+        "backup_count": len(all_backups),
+    }
+
+    norm = MachineService.normalize_profile(raw_update, mid, existing=existing)
+    if norm.get("is_default"):
+        mcol.update_many({"_id": {"$ne": mid}}, {"$set": {"is_default": False}})
+    if existing:
+        mcol.update_one({"_id": mid}, {"$set": norm})
+    else:
+        mcol.insert_one(norm)
+
+    mod = cnc_bridge.get_pipeline_module()
+    machines = _get_seeded_machines(sync_pool=True)
+    enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+    saved = next((m for m in enriched if m.get("machine_id") == mid), norm)
+    return saved, {"backup": backup_entry, "backups": all_backups, "parsed": parsed, "machines": enriched}
 
 
 def _sync_draft_orders_costing(saved_cfg: Optional[Dict[str, Any]] = None) -> int:
@@ -916,10 +1406,36 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Thumbnail not found"})
             return
 
+        if path.startswith("/bucket/heightmap/"):
+            rel_hm = urllib.parse.unquote(path[18:]).strip("/")
+            hm_root = os.path.abspath(bucket_fs.buckets["heightmaps"])
+            p = os.path.abspath(os.path.join(hm_root, rel_hm))
+            if p.startswith(hm_root) and os.path.isfile(p):
+                mime = "application/json; charset=utf-8" if rel_hm.lower().endswith(".json") else "text/plain; charset=utf-8"
+                self._serve_file(p, mime)
+            else:
+                self._send_json(404, {"error": "Heightmap bucket asset not found"})
+            return
+
+        if path.startswith("/bucket/machine_config/"):
+            rest = urllib.parse.unquote(path[22:]).strip("/")
+            parts = rest.split("/", 1)
+            if len(parts) == 2:
+                mid, stored_fn = parts
+                p = bucket_fs.get_machine_config_backup_path(mid, stored_fn)
+                if p:
+                    if query.get("download", ["0"])[0] in ("1", "true", "yes"):
+                        self._serve_download(p, stored_fn)
+                    else:
+                        self._serve_file(p, "text/plain; charset=utf-8")
+                    return
+            self._send_json(404, {"error": "Machine config backup not found"})
+            return
+
         if path.startswith("/bucket/job/"):
             rest = urllib.parse.unquote(path[12:])
             parts = rest.split("/", 2)
-            if len(parts) == 3 and parts[1] in ("guides", "svg", "gcode"):
+            if len(parts) == 3 and parts[1] in ("guides", "svg", "gcode", "leveled"):
                 job_id, subdir, rel_fn = parts
                 p = bucket_fs.get_job_asset_path(job_id, subdir, rel_fn)
                 if p:
@@ -982,6 +1498,22 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(200, {"jobs": jobs})
             return
 
+        if path == "/api/jobs/estimate_time":
+            jid = (query.get("job_id", [""])[0]).strip()
+            mid = (query.get("machine_id", [""])[0]).strip()
+            job = jobs_col.find_one({"_id": jid}) or jobs_col.find_one({"job_id": jid})
+            if not job:
+                self._send_json(404, {"success": False, "error": f"Job '{jid}' not found."})
+                return
+            machines = _get_seeded_machines(sync_pool=True)
+            eff_mid = mid or job.get("assigned_machine_id") or ""
+            mprof = next((m for m in machines if m.get("machine_id") == eff_mid or m.get("_id") == eff_mid), None)
+            if not mprof:
+                mprof = next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
+            res_t = _recompute_job_time_for_machine(job, mprof, update_db=False)
+            self._send_json(200, {"success": True, "job_id": jid, **res_t})
+            return
+
         if path.startswith("/api/jobs/"):
             job_id = urllib.parse.unquote(path[10:])
             job = jobs_col.find_one({"_id": job_id}) or jobs_col.find_one({"job_id": job_id})
@@ -1029,7 +1561,24 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/machines/"):
-            mid = urllib.parse.unquote(path[14:]).strip()
+            rest = urllib.parse.unquote(path[14:]).strip("/")
+            if rest.endswith("/backups"):
+                mid = rest[:-8].strip("/")
+                machines = _get_seeded_machines(sync_pool=False)
+                m = next((x for x in machines if x.get("machine_id") == mid or x.get("_id") == mid), None)
+                if not m:
+                    self._send_json(404, {"success": False, "error": "Machine not found"})
+                    return
+                backups = bucket_fs.list_machine_config_backups(mid)
+                self._send_json(200, {
+                    "success": True,
+                    "machine_id": mid,
+                    "kinematics": m.get("kinematics") or {},
+                    "config_import_meta": m.get("config_import_meta") or {},
+                    "backups": backups,
+                })
+                return
+            mid = rest
             probe = query.get("probe", ["0"])[0] in ("1", "true", "yes")
             mod = cnc_bridge.get_pipeline_module()
             machines = _get_seeded_machines(sync_pool=True)
@@ -1083,11 +1632,13 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             jobs = jobs_col.find()
             sheets_count = sum(len(j.get("sheets", [])) for j in jobs)
             machines_count = len(_get_seeded_machines(sync_pool=False))
+            machine_backups_count = bucket_fs.count_machine_config_backups()
             tools, plans, routines = _get_seeded_tooling()
             self._send_json(200, {
                 "orders_count": orders_col.count_documents(),
                 "jobs_count": len(jobs),
                 "machines_count": machines_count,
+                "machine_backups_count": machine_backups_count,
                 "tools_count": len(tools),
                 "plans_count": len(plans),
                 "routines_count": len(routines),
@@ -1112,8 +1663,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Disposition", f'attachment; filename="{col_name}_export.json"')
             self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            if self._safe_end_headers():
+                self._safe_write(payload)
             return
 
         if path == "/api/backup/export":
@@ -1505,6 +2056,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                             "unit_cost": per_unit_final,
                             "total_cost": round(per_unit_final * qty, 2),
                             "total_time_minutes": final_cost.get("total_time_minutes", 0),
+                            "formatted_time": final_cost.get("formatted_time", ""),
                         },
                     }},
                 )
@@ -1621,6 +2173,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     "serial_port": mprof.get("serial_port", "auto"),
                     "baudrate": mprof.get("baudrate", 115200),
                     "work_area": mprof.get("work_area") or {},
+                    "kinematics": mprof.get("kinematics") or {},
                 },
             }
             req_plan_id = str(state.get("plan_id") or "").strip()
@@ -1631,8 +2184,33 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     patch["assigned_plan_id"] = pdoc.get("plan_id") or pdoc.get("_id")
                     patch["assigned_plan_name"] = pdoc.get("name", "")
             jobs_col.update_one({"_id": job["_id"]}, {"$set": patch})
-            updated = jobs_col.find_one({"_id": job["_id"]}) or {**job, **patch}
-            self._send_json(200, {"success": True, "job": updated, "machine": mprof})
+            merged_job = {**job, **patch}
+            recalc = _recompute_job_time_for_machine(merged_job, mprof, update_db=True)
+            updated = jobs_col.find_one({"_id": job["_id"]}) or merged_job
+            self._send_json(200, {
+                "success": True,
+                "job": updated,
+                "machine": mprof,
+                "time_estimate": recalc.get("estimate"),
+            })
+            return
+
+        if path == "/api/jobs/estimate_time":
+            jid = str(state.get("job_id") or "").strip()
+            mid = str(state.get("machine_id") or "").strip()
+            job = jobs_col.find_one({"_id": jid}) or jobs_col.find_one({"job_id": jid})
+            if not job:
+                self._send_json(404, {"success": False, "error": f"Job '{jid}' not found."})
+                return
+            machines = _get_seeded_machines(sync_pool=True)
+            eff_mid = mid or job.get("assigned_machine_id") or ""
+            mprof = next((m for m in machines if m.get("machine_id") == eff_mid or m.get("_id") == eff_mid), None)
+            if not mprof:
+                mprof = next((m for m in machines if m.get("is_default")), machines[0] if machines else {})
+            if isinstance(state.get("kinematics"), dict):
+                mprof = {**mprof, "kinematics": normalize_kinematics(state["kinematics"], fallback=mprof.get("kinematics"))}
+            recalc = _recompute_job_time_for_machine(job, mprof, update_db=False)
+            self._send_json(200, {"success": True, "job_id": jid, **recalc})
             return
 
         if path == "/api/jobs/regenerate":
@@ -1713,6 +2291,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                             "unit_cost": per_unit_final,
                             "total_cost": round(per_unit_final * qty, 2),
                             "total_time_minutes": final_cost.get("total_time_minutes", 0),
+                            "formatted_time": final_cost.get("formatted_time", ""),
                         },
                     }},
                 )
@@ -1872,6 +2451,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(400, {"success": False, "error": "Cannot delete the last remaining CNC machine profile."})
                 return
             mcol.delete_one({"_id": target_doc["_id"]})
+            bucket_fs.delete_machine_all_backups(mid)
             mod = cnc_bridge.get_pipeline_module()
             mod.CNC_POOL.remove_bridge(mid)
             machines = _get_seeded_machines(sync_pool=True)
@@ -1882,6 +2462,193 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 "machines": enriched,
                 "default_machine_id": mod.CNC_POOL.default_machine_id,
             })
+            return
+
+        if path == "/api/machines/config/parse":
+            raw_text = str(state.get("content") or "")
+            filename = str(state.get("filename") or "")
+            parsed = parse_machine_config_text(raw_text, filename)
+            self._send_json(200 if parsed.get("success") else 400, parsed)
+            return
+
+        if path == "/api/machines/config/import":
+            mcol = _get_machines_col()
+            MachineService.ensure_seeded(mcol)
+            raw_text = str(state.get("content") or "")
+            filename = str(state.get("filename") or "config.yaml").strip() or "config.yaml"
+            source = str(state.get("source") or "upload").strip() or "upload"
+            apply_wa = bool(state.get("apply_work_area", True))
+            apply_kin = bool(state.get("apply_kinematics", True))
+            apply_name = bool(state.get("apply_name", False))
+            create_new = bool(state.get("create_new", False))
+            raw_mid = str(state.get("machine_id") or "").strip()
+
+            if create_new or not raw_mid:
+                mid = _allocate_unique_machine_id()
+                existing = None
+            else:
+                mid = raw_mid
+                existing = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+                if existing:
+                    mid = existing.get("_id") or mid
+
+            extra_ovr = {}
+            if state.get("name"):
+                extra_ovr["name"] = str(state["name"]).strip()[:80]
+            if state.get("host"):
+                extra_ovr["host"] = str(state["host"]).strip()
+            if state.get("is_default") is not None:
+                extra_ovr["is_default"] = bool(state["is_default"])
+
+            saved, info = _apply_and_backup_machine_config(
+                mcol, mid, existing, raw_text, filename, source,
+                apply_work_area=apply_wa, apply_kinematics=apply_kin,
+                apply_name=apply_name, extra_overrides=extra_ovr,
+            )
+            if not saved:
+                self._send_json(400, info)
+                return
+            self._send_json(200, {"success": True, "machine": saved, **info})
+            return
+
+        if path == "/api/machines/config/pull_live":
+            mid = str(state.get("machine_id") or "").strip()
+            mcol = _get_machines_col()
+            machines = _get_seeded_machines(sync_pool=True)
+            prof = next((m for m in machines if m.get("machine_id") == mid or m.get("_id") == mid), None)
+            if not prof:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            if state.get("host"):
+                prof = {**prof, "host": str(state["host"]).strip()}
+            mod = cnc_bridge.get_pipeline_module()
+            ok, fname, raw_text, msg = MachineService.pull_live_controller_config(prof, mod)
+            if not ok:
+                self._send_json(502, {"success": False, "error": msg})
+                return
+            saved, info = _apply_and_backup_machine_config(
+                mcol, prof.get("_id") or mid, prof, raw_text, fname, "live_controller",
+                apply_work_area=bool(state.get("apply_work_area", True)),
+                apply_kinematics=bool(state.get("apply_kinematics", True)),
+                apply_name=bool(state.get("apply_name", False)),
+            )
+            if not saved:
+                self._send_json(400, {"success": False, "error": info.get("error", msg), "raw_text": raw_text})
+                return
+            self._send_json(200, {"success": True, "message": msg, "machine": saved, "raw_text": raw_text, **info})
+            return
+
+        if path == "/api/machines/config/backup_snapshot":
+            mid = str(state.get("machine_id") or "").strip()
+            mcol = _get_machines_col()
+            existing = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            if not existing:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            real_mid = existing.get("machine_id") or existing.get("_id") or mid
+            snap_payload = json.dumps(existing, indent=2, ensure_ascii=False)
+            kin = normalize_kinematics(existing.get("kinematics"))
+            kin_summary = (
+                f"X/Y {kin['max_rate_x_mm_min']:.0f}×{kin['max_rate_y_mm_min']:.0f} "
+                f"Z{kin['max_rate_z_mm_min']:.0f} mm/min · Accel {kin['accel_x_mm_s2']:.0f} mm/s²"
+            )
+            backup_entry = bucket_fs.save_machine_config_backup(
+                real_mid,
+                f"{re.sub(r'[^A-Za-z0-9_-]', '_', existing.get('name', real_mid))}_profile.json",
+                snap_payload,
+                meta={
+                    "format": "json_profile",
+                    "source": "manual_snapshot",
+                    "parsed_summary": kin_summary,
+                    "kinematics": kin,
+                    "work_area": existing.get("work_area") or {},
+                },
+            )
+            backups = bucket_fs.list_machine_config_backups(real_mid)
+            meta = dict(existing.get("config_import_meta") or {})
+            meta.update({
+                "latest_backup_id": backup_entry["backup_id"],
+                "latest_stored_name": backup_entry["stored_name"],
+                "latest_bucket_url": backup_entry["bucket_url"],
+                "backup_count": len(backups),
+            })
+            mcol.update_one({"_id": existing["_id"]}, {"$set": {"config_import_meta": meta}})
+            self._send_json(200, {"success": True, "backup": backup_entry, "backups": backups})
+            return
+
+        if path == "/api/machines/config/restore":
+            mid = str(state.get("machine_id") or "").strip()
+            stored_name = str(state.get("stored_name") or "").strip()
+            mcol = _get_machines_col()
+            existing = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            if not existing:
+                self._send_json(404, {"success": False, "error": f"Machine '{mid}' not found."})
+                return
+            real_mid = existing.get("machine_id") or existing.get("_id") or mid
+            raw_text = bucket_fs.read_machine_config_backup(real_mid, stored_name)
+            if raw_text is None:
+                self._send_json(404, {"success": False, "error": f"Backup '{stored_name}' not found."})
+                return
+            parsed = parse_machine_config_text(raw_text, stored_name)
+            if not parsed.get("success"):
+                self._send_json(400, parsed)
+                return
+            kin = parsed.get("kinematics") or {}
+            wa = parsed.get("work_area") or {}
+            patch_raw: Dict[str, Any] = {}
+            if wa:
+                cur_wa = dict(existing.get("work_area") or {})
+                cur_wa.update(wa)
+                patch_raw["work_area"] = cur_wa
+            if kin:
+                cur_kin = dict(existing.get("kinematics") or {})
+                cur_kin.update(kin)
+                patch_raw["kinematics"] = cur_kin
+            if parsed.get("firmware"):
+                patch_raw["firmware"] = parsed["firmware"]
+            if parsed.get("baudrate"):
+                patch_raw["baudrate"] = parsed["baudrate"]
+            if parsed.get("host"):
+                patch_raw["host"] = parsed["host"]
+            backups = bucket_fs.list_machine_config_backups(real_mid)
+            patch_raw["config_import_meta"] = {
+                **(existing.get("config_import_meta") or {}),
+                "format": parsed.get("format", ""),
+                "filename": stored_name,
+                "latest_stored_name": stored_name,
+                "latest_bucket_url": f"/bucket/machine_config/{real_mid}/{stored_name}",
+                "backup_count": len(backups),
+                "last_imported_at": time.strftime("%Y-%m-%dT%H:%M:%S+05:30"),
+            }
+            norm = MachineService.normalize_profile(patch_raw, existing["_id"], existing=existing)
+            mcol.update_one({"_id": existing["_id"]}, {"$set": norm})
+            mod = cnc_bridge.get_pipeline_module()
+            machines = _get_seeded_machines(sync_pool=True)
+            enriched = MachineService.enrich_with_live(machines, mod.CNC_POOL, probe=False)
+            saved = next((m for m in enriched if m.get("machine_id") == real_mid or m.get("_id") == existing["_id"]), norm)
+            self._send_json(200, {"success": True, "machine": saved, "machines": enriched, "backups": backups, "parsed": parsed})
+            return
+
+        if path == "/api/machines/config/delete_backup":
+            mid = str(state.get("machine_id") or "").strip()
+            stored_name = str(state.get("stored_name") or "").strip()
+            ok = bucket_fs.delete_machine_config_backup(mid, stored_name)
+            if not ok:
+                self._send_json(404, {"success": False, "error": f"Backup '{stored_name}' not found."})
+                return
+            mcol = _get_machines_col()
+            existing = mcol.find_one({"_id": mid}) or mcol.find_one({"machine_id": mid})
+            backups = bucket_fs.list_machine_config_backups(mid)
+            if existing:
+                meta = dict(existing.get("config_import_meta") or {})
+                meta["backup_count"] = len(backups)
+                if meta.get("latest_stored_name") == stored_name:
+                    latest = backups[0] if backups else {}
+                    meta["latest_backup_id"] = latest.get("backup_id", "")
+                    meta["latest_stored_name"] = latest.get("stored_name", "")
+                    meta["latest_bucket_url"] = latest.get("bucket_url", "")
+                mcol.update_one({"_id": existing["_id"]}, {"$set": {"config_import_meta": meta}})
+            self._send_json(200, {"success": True, "backups": backups})
             return
 
         if path == "/api/machines/connect":
@@ -2172,13 +2939,16 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Connection", "keep-alive")
-                self.end_headers()
+                if not self._safe_end_headers():
+                    return True
                 q = br.subscribe_sse()
                 try:
                     init_status = br.get_status_snapshot(probe_if_idle=False)
                     init_stream = br.get_stream_snapshot()
-                    self.wfile.write(f"event: status\ndata: {json.dumps(init_status)}\n\n".encode("utf-8"))
-                    self.wfile.write(f"event: stream\ndata: {json.dumps(init_stream)}\n\n".encode("utf-8"))
+                    if not self._safe_write(f"event: status\ndata: {json.dumps(init_status)}\n\n".encode("utf-8")):
+                        return True
+                    if not self._safe_write(f"event: stream\ndata: {json.dumps(init_stream)}\n\n".encode("utf-8")):
+                        return True
                     self.wfile.flush()
                     while True:
                         try:
@@ -2186,7 +2956,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                             pkt = f"event: {ev_name}\ndata: {ev_json}\n\n".encode("utf-8")
                         except queue.Empty:
                             pkt = b": keepalive\n\n"
-                        self.wfile.write(pkt)
+                        if not self._safe_write(pkt):
+                            return True
                         self.wfile.flush()
                 except Exception:
                     pass
@@ -2221,8 +2992,58 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
 
             if path == "/api/heightmap":
                 mod = cnc_bridge.get_pipeline_module()
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 cat = mod.load_macros_catalog(os.path.join(BASE_DIR, "macros"))
-                self._send_json(200, {"heightmap": mod.load_saved_heightmap(), "defaults": cat.get("heightmap_defaults", {})})
+                req_hm_id = (query.get("heightmap_id", [""])[0]).strip() or None
+                hm = _resolve_active_heightmap(mod, bucket_fs, hm_id=req_hm_id, machine_id=br.machine_id, job_id=job_id or None)
+                defaults = dict(cat.get("heightmap_defaults", {}))
+                wa = br.work_area or {}
+                if wa.get("bed_milling_x_mm"):
+                    defaults["bed_max_x_mm"] = float(wa["bed_milling_x_mm"])
+                if wa.get("bed_milling_y_mm"):
+                    defaults["bed_max_y_mm"] = float(wa["bed_milling_y_mm"])
+                self._send_json(200, {
+                    "heightmap": hm,
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
+                    "leveled_files": bucket_fs.list_leveled_gcodes(job_id, active_hm=hm) if job_id else {},
+                    "scan_state": br.get_heightmap_scan_snapshot(),
+                    "defaults": defaults,
+                })
+                return True
+
+            if path == "/api/heightmaps":
+                self._send_json(200, {
+                    "success": True,
+                    "heightmaps": bucket_fs.list_heightmaps(machine_id=machine_id or None),
+                })
+                return True
+
+            if path == "/api/heightmap_scan/status":
+                mod = cnc_bridge.get_pipeline_module()
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                self._send_json(200, {"success": True, "scan_state": br.get_heightmap_scan_snapshot()})
+                return True
+
+            if path == "/api/gcode/bucket_status":
+                mod = cnc_bridge.get_pipeline_module()
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                eff_mid = br.machine_id or (machine_id or None)
+                fname = os.path.basename((query.get("filename", [""])[0]).strip())
+                flat_p, is_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id or None, prefer_leveled=False)
+                active_hm = _resolve_active_heightmap(mod, bucket_fs, machine_id=eff_mid, job_id=job_id or None)
+                leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm) if job_id else {}
+                l_meta = leveled_map.get(fname)
+                self._send_json(200, {
+                    "success": bool(flat_p),
+                    "filename": fname,
+                    "is_macro": is_macro,
+                    "has_flat": bool(flat_p),
+                    "has_leveled_in_bucket": bool(l_meta),
+                    "leveled_is_stale": bool(l_meta.get("is_stale")) if isinstance(l_meta, dict) else False,
+                    "leveled_meta": l_meta,
+                    "active_heightmap_id": (active_hm or {}).get("heightmap_id", ""),
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=eff_mid),
+                })
                 return True
 
             if path == "/api/board_alignment":
@@ -2235,14 +3056,19 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, mod.load_ui_config())
                 return True
         except Exception as exc:
+            if _is_client_disconnect(exc):
+                self.close_connection = True
+                return True
             self._send_json(500, {"error": str(exc)})
             return True
         return False
 
     def _handle_cnc_post(self, path: str) -> bool:
         cnc_paths = {
-            "/api/macros_save", "/api/macros_run", "/api/heightmap_scan", "/api/fluidnc_cmd",
-            "/api/ui_config", "/api/board_alignment_save", "/api/board_alignment_probe",
+            "/api/macros_save", "/api/macros_run", "/api/heightmap_scan", "/api/heightmap_scan/abort",
+            "/api/heightmap/select", "/api/heightmap/save", "/api/heightmap/delete",
+            "/api/heightmap/probe_test", "/api/gcode/apply_heightmap", "/api/gcode/inspect",
+            "/api/fluidnc_cmd", "/api/ui_config", "/api/board_alignment_save", "/api/board_alignment_probe",
             "/api/cnc_connect", "/api/fluidnc_stream_start", "/api/fluidnc_stream_action",
             "/api/fluidnc_stream", "/api/printer_config", "/api/printer_test",
             "/api/printer_print", "/api/send_existing_gcode",
@@ -2286,21 +3112,187 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/heightmap_scan":
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                scan_kwargs = mod.extract_heightmap_scan_kwargs(req_data)
                 ok, data = mod.scan_bed_heightmap(
                     ip=target_ip,
-                    x_min=float(req_data.get("x_min", 25.0)),
-                    x_max=float(req_data.get("x_max", 185.0)),
-                    y_min=float(req_data.get("y_min", 25.0)),
-                    y_max=float(req_data.get("y_max", 130.0)),
-                    nx=int(req_data.get("nx", 5)),
-                    ny=int(req_data.get("ny", 4)),
-                    safe_z=float(req_data.get("safe_z", 5.0)),
-                    probe_min_z=float(req_data.get("probe_min_z", -3.0)),
-                    feed=float(req_data.get("feed", 60.0)),
-                    half=str(req_data.get("half", "front")),
                     machine_id=br.machine_id,
+                    job_id=job_id or None,
+                    **scan_kwargs,
                 )
-                self._send_json(200, {"success": ok, **data})
+                re_leveled_count = 0
+                if isinstance(data, dict) and data.get("probed_count", 0) >= 1 and "error" not in data:
+                    data = bucket_fs.save_heightmap(data, machine_id=br.machine_id, job_id=job_id or None)
+                    re_leveled_count = _sync_heightmap_and_relevel_job(
+                        mod, bucket_fs, data, machine_id=br.machine_id, machine_name=br.name, job_id=job_id or None
+                    )
+                self._send_json(200, {
+                    "success": ok,
+                    **data,
+                    "re_leveled_count": re_leveled_count,
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
+                })
+                return True
+
+            if path == "/api/heightmap/probe_test":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
+                pin_info = mod.probe_bridge_pin_status(target_ip, machine_id=br.machine_id)
+                self._send_json(200, {"success": True, **pin_info})
+                return True
+
+            if path == "/api/heightmap_scan/abort":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                self._send_json(200, {"success": True, "scan_state": br.abort_heightmap_scan()})
+                return True
+
+            if path == "/api/heightmap/select":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                hm_id = str(req_data.get("heightmap_id") or "").strip()
+                hm = bucket_fs.get_heightmap(hm_id=hm_id, machine_id=br.machine_id, job_id=job_id or None)
+                if not hm:
+                    self._send_json(404, {"success": False, "error": f"Heightmap '{hm_id}' not found in bucket."})
+                    return True
+                hm["activated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+                hm = bucket_fs.save_heightmap(hm, hm_id=hm.get("heightmap_id"), machine_id=br.machine_id, job_id=job_id or None)
+                re_leveled_count = _sync_heightmap_and_relevel_job(
+                    mod, bucket_fs, hm, machine_id=br.machine_id, machine_name=br.name, job_id=job_id or None
+                )
+                self._send_json(200, {
+                    "success": True,
+                    "heightmap": hm,
+                    "re_leveled_count": re_leveled_count,
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
+                })
+                return True
+
+            if path == "/api/heightmap/save":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                hm_in = req_data.get("heightmap") if isinstance(req_data.get("heightmap"), dict) else req_data
+                if not isinstance(hm_in, dict) or not isinstance(hm_in.get("points"), list):
+                    self._send_json(400, {"success": False, "error": "Invalid heightmap payload: 'points' list required."})
+                    return True
+                hm_in = dict(hm_in)
+                hm_in["activated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
+                saved = bucket_fs.save_heightmap(hm_in, hm_id=hm_in.get("heightmap_id"), machine_id=br.machine_id, job_id=job_id or None)
+                re_leveled_count = _sync_heightmap_and_relevel_job(
+                    mod, bucket_fs, saved, machine_id=br.machine_id, machine_name=br.name, job_id=job_id or None
+                )
+                self._send_json(200, {
+                    "success": True,
+                    "heightmap": saved,
+                    "re_leveled_count": re_leveled_count,
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
+                })
+                return True
+
+            if path == "/api/heightmap/delete":
+                hm_id = str(req_data.get("heightmap_id") or "").strip()
+                deleted = bucket_fs.delete_heightmap(hm_id)
+                self._send_json(200, {
+                    "success": deleted,
+                    "deleted_heightmap_id": hm_id,
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=machine_id or None),
+                })
+                return True
+
+            if path == "/api/gcode/apply_heightmap":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                fname = os.path.basename(req_data.get("filename", ""))
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
+                flat_p, is_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id or None, prefer_leveled=False)
+                if not flat_p or not os.path.isfile(flat_p):
+                    self._send_json(404, {"success": False, "error": f"Flat G-code file '{fname}' not found."})
+                    return True
+                lev_res = _ensure_leveled_gcode_for_request(
+                    mod,
+                    bucket_fs,
+                    fname,
+                    flat_p,
+                    job_id=job_id or None,
+                    machine_id=br.machine_id,
+                    machine_name=br.name,
+                    hm_id=hm_id,
+                    is_macro=is_macro,
+                    apply_alignment=bool(req_data.get("apply_alignment", True)),
+                    segment_len_mm=float(req_data.get("segment_len_mm", 2.0)),
+                    save_to_bucket=bool(req_data.get("save_to_bucket", True)),
+                    force_regenerate=True,
+                )
+                if not lev_res.get("ok"):
+                    self._send_json(400, {
+                        "success": False,
+                        "needs_scan": bool(lev_res.get("needs_scan")),
+                        "error": lev_res.get("error", "No valid bed heightmap found."),
+                    })
+                    return True
+                hm = lev_res.get("hm") or {}
+                self._send_json(200, {
+                    "success": True,
+                    "mode": lev_res.get("mode", "leveled"),
+                    "filename": fname,
+                    "is_macro": is_macro,
+                    "gcode": lev_res["gcode"],
+                    "stats": lev_res["stats"],
+                    "saved_in_bucket": bool(lev_res.get("meta")),
+                    "leveled_bucket_url": lev_res.get("bucket_url", ""),
+                    "leveled_meta": lev_res.get("meta") or {},
+                    "heightmap": {k: v for k, v in hm.items() if k not in ("points", "z_matrix", "dz_matrix")},
+                })
+                return True
+
+            if path == "/api/gcode/inspect":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                fname = os.path.basename(req_data.get("filename", ""))
+                mode = str(req_data.get("mode") or "flat").lower().strip()
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
+                flat_p, is_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id or None, prefer_leveled=False)
+                if not flat_p or not os.path.isfile(flat_p):
+                    self._send_json(404, {"success": False, "error": f"File '{fname}' not found."})
+                    return True
+                active_hm = _resolve_active_heightmap(mod, bucket_fs, hm_id=hm_id, machine_id=br.machine_id, job_id=job_id or None)
+                out_mode = "flat"
+                l_meta = None
+                regenerated = False
+                gcode_txt = ""
+                if mode == "leveled":
+                    lev_res = _ensure_leveled_gcode_for_request(
+                        mod,
+                        bucket_fs,
+                        fname,
+                        flat_p,
+                        job_id=job_id or None,
+                        machine_id=br.machine_id,
+                        machine_name=br.name,
+                        hm_id=hm_id,
+                        is_macro=is_macro,
+                        save_to_bucket=True,
+                    )
+                    if lev_res.get("ok"):
+                        gcode_txt = lev_res["gcode"]
+                        out_mode = lev_res.get("mode", "leveled")
+                        l_meta = lev_res.get("meta")
+                        regenerated = bool(lev_res.get("regenerated", False))
+                        active_hm = lev_res.get("hm") or active_hm
+                    else:
+                        with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+                            gcode_txt = gf.read()
+                else:
+                    with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+                        gcode_txt = gf.read()
+                    leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm) if job_id else {}
+                    l_meta = leveled_map.get(fname)
+                self._send_json(200, {
+                    "success": True,
+                    "filename": fname,
+                    "mode": out_mode,
+                    "is_macro": is_macro,
+                    "regenerated": regenerated,
+                    "has_leveled_in_bucket": bool(l_meta),
+                    "leveled_meta": l_meta,
+                    "active_heightmap_id": (active_hm or {}).get("heightmap_id", ""),
+                    "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
+                    "gcode": gcode_txt,
+                })
                 return True
 
             if path == "/api/fluidnc_cmd":
@@ -2329,6 +3321,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     with open(os.path.join(BASE_DIR, "macros", "board_alignment.json"), "w", encoding="utf-8") as af:
                         json.dump(cur, af, indent=2)
                     res_obj = cur
+                if job_id:
+                    bucket_fs.clear_leveled_gcodes(job_id)
                 self._send_json(200, {"success": True, **res_obj})
                 return True
 
@@ -2336,6 +3330,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 ok, data = mod.probe_4pt_edge_alignment(ip=target_ip, machine_id=br.machine_id)
+                if ok and job_id:
+                    bucket_fs.clear_leveled_gcodes(job_id)
                 self._send_json(200, {"success": ok, **data})
                 return True
 
@@ -2372,33 +3368,47 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 fname = os.path.basename(req_data.get("filename", ""))
-                gcode_text = req_data.get("gcode", "")
+                inline_gcode = req_data.get("gcode", "")
+                gcode_mode = str(req_data.get("gcode_mode") or "auto").lower().strip()
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
                 routine_id = str(req_data.get("routine_id") or "").strip()
                 is_macro = bool(req_data.get("is_macro") or routine_id)
-                if routine_id and not gcode_text:
+                if routine_id and not inline_gcode:
                     rdoc = _get_routines_col().find_one({"_id": routine_id}) or _get_routines_col().find_one({"routine_id": routine_id})
                     if rdoc:
-                        gcode_text = rdoc.get("gcode", "")
+                        inline_gcode = rdoc.get("gcode", "")
                         if not fname:
                             fname = f"{rdoc.get('name', routine_id)}.gcode"
-                if not gcode_text and fname:
-                    gpath, resolved_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id)
-                    is_macro = is_macro or resolved_macro
-                    if gpath and os.path.isfile(gpath):
-                        with open(gpath, "r", encoding="utf-8", errors="replace") as gf:
-                            gcode_text = gf.read()
-                skip_warp = is_macro or fname in (
-                    "edge_4pt_align.gcode", "z_tool_zero.gcode", "bed_height_scan.gcode",
-                    "pcb_z_zero_thickness.gcode", "pcb_z_zero_switch.gcode"
-                ) or "_Step0P_" in fname or "_Step0V_" in fname
-                if gcode_text and not skip_warp:
-                    al = mod.load_board_alignment()
-                    gcode_text = mod.apply_alignment_to_gcode(gcode_text, al)
-                    ucfg = mod.load_ui_config()
-                    if ucfg.get("enable_heightmap_leveling", True):
-                        hm = mod.load_saved_heightmap()
-                        gcode_text = mod.apply_heightmap_to_gcode(gcode_text, hm, enabled=True)
-                res_obj = mod.start_fluidnc_stream_session(target_ip, gcode_text, filename=fname, is_macro=is_macro, machine_id=br.machine_id)
+                disp = _prepare_gcode_for_dispatch(
+                    mod,
+                    bucket_fs,
+                    fname,
+                    gcode_mode,
+                    job_id=job_id or None,
+                    machine_id=br.machine_id,
+                    machine_name=br.name,
+                    hm_id=hm_id,
+                    is_macro=is_macro,
+                    inline_gcode=inline_gcode,
+                    routine_id=routine_id,
+                )
+                if not disp.get("ok"):
+                    self._send_json(int(disp.get("status", 400)), {
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", "Unable to resolve G-code."),
+                    })
+                    return True
+                res_obj = mod.start_fluidnc_stream_session(
+                    target_ip,
+                    disp["gcode"],
+                    filename=fname,
+                    is_macro=bool(disp.get("is_macro", is_macro)),
+                    machine_id=br.machine_id,
+                )
+                res_obj["gcode_mode"] = disp.get("effective_mode", gcode_mode)
+                res_obj["heightmap_id"] = disp.get("heightmap_id", "")
+                res_obj["regenerated"] = bool(disp.get("regenerated", False))
                 self._send_json(200, res_obj)
                 return True
 
@@ -2412,14 +3422,38 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             if path == "/api/fluidnc_stream":
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
-                gcode_text = req_data.get("gcode", "")
-                if not gcode_text and req_data.get("filename"):
-                    gpath, _ = cnc_bridge.resolve_gcode_path(req_data["filename"], bucket_fs, job_id=job_id)
-                    if gpath:
-                        with open(gpath, "r", encoding="utf-8", errors="replace") as gf:
-                            gcode_text = gf.read()
-                ok, msg = mod.stream_gcode_to_fluidnc(target_ip, gcode_text, machine_id=br.machine_id)
-                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
+                fname = os.path.basename(req_data.get("filename", ""))
+                inline_gcode = req_data.get("gcode", "")
+                gcode_mode = str(req_data.get("gcode_mode") or "auto").lower().strip()
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
+                disp = _prepare_gcode_for_dispatch(
+                    mod,
+                    bucket_fs,
+                    fname,
+                    gcode_mode,
+                    job_id=job_id or None,
+                    machine_id=br.machine_id,
+                    machine_name=br.name,
+                    hm_id=hm_id,
+                    is_macro=bool(req_data.get("is_macro")),
+                    inline_gcode=inline_gcode,
+                )
+                if not disp.get("ok"):
+                    self._send_json(int(disp.get("status", 400)), {
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", "Unable to resolve G-code."),
+                    })
+                    return True
+                ok, msg = mod.stream_gcode_to_fluidnc(target_ip, disp["gcode"], machine_id=br.machine_id)
+                self._send_json(200, {
+                    "success": ok,
+                    "message": msg,
+                    "gcode_mode": disp.get("effective_mode", gcode_mode),
+                    "heightmap_id": disp.get("heightmap_id", ""),
+                    "regenerated": bool(disp.get("regenerated", False)),
+                    "machine_id": br.machine_id,
+                })
                 return True
 
             if path == "/api/printer_config":
@@ -2488,23 +3522,68 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 fname = os.path.basename(req_data.get("filename", ""))
                 target = req_data.get("target", "sd")
-                fpath, _ = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id)
-                if not fpath:
-                    self._send_json(404, {"success": False, "error": f"File {fname} not found"})
-                    return True
+                gcode_mode = str(req_data.get("gcode_mode") or "auto").lower().strip()
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
+                inline_gcode = req_data.get("gcode")
                 if br.firmware not in ("fluidnc", "klipper"):
                     self._send_json(200, {"success": False, "error": f"File upload not supported on {br.firmware.upper()}; use Run Stream instead."})
                     return True
+                disp = _prepare_gcode_for_dispatch(
+                    mod,
+                    bucket_fs,
+                    fname,
+                    gcode_mode,
+                    job_id=job_id or None,
+                    machine_id=br.machine_id,
+                    machine_name=br.name,
+                    hm_id=hm_id,
+                    inline_gcode=inline_gcode,
+                )
+                if not disp.get("ok"):
+                    self._send_json(int(disp.get("status", 400)), {
+                        "success": False,
+                        "needs_scan": bool(disp.get("needs_scan")),
+                        "error": disp.get("error", f"File {fname} not found"),
+                    })
+                    return True
+                gcode_mode = disp.get("effective_mode", gcode_mode)
+                content_bytes = disp["gcode"].encode("utf-8")
                 snap = br.get_status_snapshot(probe_if_idle=True, ip=target_ip)
                 if not snap.get("online"):
                     self._send_json(200, {"success": False, "error": f"Controller offline: {snap.get('status', 'Offline')}"})
                     return True
-                with open(fpath, "rb") as gf:
-                    ok, msg = br.upload_gcode(fname, gf.read(), target=target)
-                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
+                ok, msg = br.upload_gcode(fname, content_bytes, target=target)
+                run_now = bool(req_data.get("run", False))
+                if ok and run_now:
+                    if br.firmware == "fluidnc":
+                        run_cmd = f"${'SD' if target == 'sd' else 'LocalFS'}/Run=/{fname.lstrip('/')}"
+                        run_ok, run_msg = br.send_command(target_ip, run_cmd, timeout=5.0)
+                        if not run_ok:
+                            run_ok, run_msg = mod.run_gcode_on_fluidnc(target_ip, fname, target=target)
+                        ok = ok and run_ok
+                        msg = f"{msg} | {run_msg}"
+                    elif br.firmware == "klipper":
+                        try:
+                            st_url = f"http://{br.ip}:{br.net_port or 7125}/printer/print/start?filename={urllib.parse.quote(fname)}"
+                            st_req = urllib.request.Request(st_url, data=b"", method="POST")
+                            with urllib.request.urlopen(st_req, timeout=5.0) as sr:
+                                msg = f"{msg} | Klipper print started ({sr.status})"
+                        except Exception as ke:
+                            ok = False
+                            msg = f"{msg} | Start print error: {ke}"
+                self._send_json(200, {
+                    "success": ok,
+                    "filename": fname,
+                    "gcode_mode": gcode_mode,
+                    "message": msg,
+                    "machine_id": br.machine_id,
+                })
                 return True
 
         except Exception as exc:
+            if _is_client_disconnect(exc):
+                self.close_connection = True
+                return True
             self._send_json(500, {"success": False, "error": str(exc)})
             return True
         return True
@@ -2949,42 +4028,73 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             pass
         return {}
 
+    def _safe_end_headers(self) -> bool:
+        """Flush HTTP response headers, returning False quietly if client closed socket."""
+        try:
+            self.end_headers()
+            return True
+        except Exception as exc:
+            if _is_client_disconnect(exc):
+                self.close_connection = True
+                return False
+            raise
+
+    def _safe_write(self, payload: bytes) -> bool:
+        """Write bytes to client socket, returning False quietly on client disconnect."""
+        try:
+            self.wfile.write(payload)
+            return True
+        except Exception as exc:
+            if _is_client_disconnect(exc):
+                self.close_connection = True
+                return False
+            raise
+
+    def finish(self):
+        try:
+            super().finish()
+        except Exception as exc:
+            if not _is_client_disconnect(exc):
+                raise
+
     def _send_json(self, status: int, data: Any):
         payload = json.dumps(data, indent=2, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.end_headers()
-        self.wfile.write(payload)
+        if self._safe_end_headers():
+            self._safe_write(payload)
 
     def _serve_file(self, file_path: str, content_type: str):
         try:
             with open(file_path, "rb") as f:
                 content = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(content)))
-            if any(ct in content_type for ct in ("javascript", "text/css", "text/html")):
-                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-                self.send_header("Pragma", "no-cache")
-            self.end_headers()
-            self.wfile.write(content)
-        except Exception:
+        except OSError:
             self._send_json(404, {"error": "File not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(content)))
+        if any(ct in content_type for ct in ("javascript", "text/css", "text/html")):
+            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+        if self._safe_end_headers():
+            self._safe_write(content)
 
     def _serve_download(self, file_path: str, filename: str):
         try:
             with open(file_path, "rb") as f:
                 content = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
-            self.send_header("Content-Length", str(len(content)))
-            self.end_headers()
-            self.wfile.write(content)
-        except Exception:
+        except OSError:
             self._send_json(404, {"error": "File not found"})
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/zip")
+        self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+        self.send_header("Content-Length", str(len(content)))
+        if self._safe_end_headers():
+            self._safe_write(content)
 
     def _serve_static(self, rel_path: str):
         static_dir = os.path.join(os.path.dirname(__file__), "static")
@@ -3011,9 +4121,26 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(500, {"error": "index.html template not found"})
 
 
+def _is_client_disconnect(exc: BaseException) -> bool:
+    """Return True for benign client socket disconnects (BrokenPipe, ConnectionReset, EPIPE)."""
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    if isinstance(exc, OSError) and getattr(exc, "errno", None) in (
+        errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED, errno.ESHUTDOWN
+    ):
+        return True
+    return False
+
+
 class ThreadedWebAppServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+
+    def handle_error(self, request, client_address):
+        _, exc, _ = sys.exc_info()
+        if exc is not None and _is_client_disconnect(exc):
+            return
+        super().handle_error(request, client_address)
 
 
 def start_server(host=HOST, port=PORT):

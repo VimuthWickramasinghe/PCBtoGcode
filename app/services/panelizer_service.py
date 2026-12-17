@@ -15,6 +15,7 @@ import subprocess
 from typing import Dict, Any, List, Optional, Tuple
 
 from app.config import BASE_DIR
+from app.services.machine_kinematics import estimate_job_time
 from app.services.quotation_service import QuotationService
 
 
@@ -101,9 +102,13 @@ class JobPanelizerService:
         with open(html_path, "r", encoding="utf-8", errors="replace") as f:
             html = f.read()
 
-        # 1. Rewrite relative SVG/G-code paths to bucket routes
+        # 1. Rewrite relative SVG/G-code paths to bucket routes cleanly (avoid leading double slash '//bucket/...')
         html = html.replace("../manufacture_svg/", f"/bucket/job/{job_id}/svg/")
         html = html.replace("../manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
+        html = html.replace("./manufacture_svg/", f"/bucket/job/{job_id}/svg/")
+        html = html.replace("./manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
+        html = html.replace("/manufacture_svg/", f"/bucket/job/{job_id}/svg/")
+        html = html.replace("/manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
         html = html.replace("manufacture_svg/", f"/bucket/job/{job_id}/svg/")
         html = html.replace("manufacture_gcode/", f"/bucket/job/{job_id}/gcode/")
 
@@ -193,7 +198,8 @@ class JobPanelizerService:
                 html = f.read()
             has_bulk = "btn-dispatch-tick-all" in html and "gcode_files: files" in html
             has_legacy_machine_shim = ('id="cnc-machine-select"' in html) or ("cam-legacy-machine-upgrade" in html)
-            if has_bulk and has_legacy_machine_shim:
+            has_hm_dispatch = ('id="dispatch-heightmap-modal"' in html) or ("cam_heightmap_upgrade.js" in html)
+            if has_bulk and has_legacy_machine_shim and has_hm_dispatch:
                 return
             changed = False
             if "btn-dispatch-tick-all" not in html and 'id="dispatch-done-badge"' in html:
@@ -261,7 +267,7 @@ class JobPanelizerService:
   window.fetch = function(input, init) {{
     try {{
       const u = typeof input === 'string' ? input : (input && input.url) || '';
-      if (u.includes('/api/fluidnc_') || u.includes('/api/cnc_') || u.includes('/api/send_existing_gcode') || u.includes('/api/macros_run') || u.includes('/api/heightmap_scan') || u.includes('/api/board_alignment_probe')) {{
+      if (u.includes('/api/fluidnc_') || u.includes('/api/cnc_') || u.includes('/api/send_existing_gcode') || u.includes('/api/macros_run') || u.includes('/api/heightmap') || u.includes('/api/gcode/') || u.includes('/api/board_alignment_probe')) {{
         if (_activeMid) {{
           const urlObj = new URL(u, window.location.origin);
           if (!urlObj.searchParams.get('machine_id')) urlObj.searchParams.set('machine_id', _activeMid);
@@ -379,11 +385,91 @@ class JobPanelizerService:
 """
                 html = html.replace("</body>", machine_upgrade_script + "\n</body>")
                 changed = True
+            if 'id="dispatch-heightmap-modal"' not in html and "cam_heightmap_upgrade.js" not in html and "</body>" in html:
+                html = html.replace("</body>", '<script src="/static/js/cam_heightmap_upgrade.js"></script>\n</body>')
+                changed = True
+
             if changed:
                 with open(html_path, "w", encoding="utf-8") as f:
                     f.write(html)
         except Exception:
             pass
+
+    @staticmethod
+    def _auto_level_job_bucket(
+        job_id: str,
+        gcode_dir: str,
+        guides_dir: str,
+        bucket_fs,
+        machine_profile: Optional[Dict[str, Any]] = None,
+    ) -> int:
+        """Purge stale leveled G-codes after slicing and re-level millable files if enabled."""
+        removed = bucket_fs.clear_leveled_gcodes(job_id)
+        if not os.path.isdir(gcode_dir):
+            return 0
+        try:
+            from app.services.cnc_bridge import get_pipeline_module
+            mod = get_pipeline_module()
+            ui_cfg = mod.load_ui_config() if hasattr(mod, "load_ui_config") else {}
+            if not ui_cfg.get("enable_heightmap_leveling", True):
+                return 0
+            mid = str((machine_profile or {}).get("machine_id") or (machine_profile or {}).get("_id") or "").strip() or None
+            hm = bucket_fs.get_heightmap(machine_id=mid, job_id=job_id)
+            if not hm and hasattr(mod, "load_saved_heightmap"):
+                hm = mod.load_saved_heightmap()
+            if not isinstance(hm, dict) or not (hm.get("points") or hm.get("z_grid")):
+                return 0
+
+            # Keep job guides/bed_heightmap.json aligned with the active machine heightmap used
+            if guides_dir and os.path.isdir(guides_dir):
+                try:
+                    with open(os.path.join(guides_dir, "bed_heightmap.json"), "w", encoding="utf-8") as hf:
+                        json.dump(hm, hf, indent=2)
+                except Exception:
+                    pass
+
+            hm_id = str(hm.get("heightmap_id") or "").strip()
+            hm_scanned = str(hm.get("scanned_at") or "").strip()
+            hm_datum = str(hm.get("datum_mode") or "mean").strip()
+            hm_mid = str(hm.get("machine_id") or mid or "").strip()
+            al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+            leveled_count = 0
+            for fn in sorted(os.listdir(gcode_dir)):
+                if not fn.lower().endswith(".gcode"):
+                    continue
+                fp = os.path.join(gcode_dir, fn)
+                if not os.path.isfile(fp):
+                    continue
+                if hasattr(mod, "should_skip_heightmap_for_file") and mod.should_skip_heightmap_for_file(fn, is_macro=False):
+                    continue
+                with open(fp, "r", encoding="utf-8", errors="replace") as gf:
+                    flat_txt = gf.read()
+                res = mod.transform_gcode_with_heightmap(
+                    flat_txt, hm, alignment_data=al, source_filename=fn, segment_len_mm=2.0
+                )
+                stats = res.get("stats") or {}
+                if res.get("applied"):
+                    bucket_fs.save_leveled_gcode(
+                        job_id,
+                        fn,
+                        res["gcode"],
+                        meta={
+                            **stats,
+                            "heightmap_id": hm_id,
+                            "heightmap_scanned_at": hm_scanned,
+                            "datum_mode": hm_datum,
+                            "machine_id": hm_mid,
+                            "source_sha256": stats.get("source_sha256") or bucket_fs.compute_text_sha256(flat_txt),
+                            "stats": stats,
+                        },
+                    )
+                    leveled_count += 1
+            if leveled_count or removed:
+                print(f"[AUTO-LEVEL] {job_id}: cleared {removed} stale file(s), leveled {leveled_count} file(s) using {hm_id or 'saved_heightmap'}")
+            return leveled_count
+        except Exception as exc:
+            print(f"[AUTO-LEVEL WARN] {job_id}: skipped auto-leveling ({exc})")
+            return 0
 
     @staticmethod
     def create_job_and_generate(
@@ -467,6 +553,7 @@ class JobPanelizerService:
                 "baudrate": int(machine_profile.get("baudrate") or 115200),
                 "work_area": wa,
                 "z_probe": zp,
+                "kinematics": machine_profile.get("kinematics") or {},
             }
         if isinstance(process_plan, dict):
             cfg["process_plan"] = {
@@ -478,12 +565,17 @@ class JobPanelizerService:
                 "insert_m0_between_stages": bool(process_plan.get("insert_m0_between_stages", False)),
             }
 
-        # Synchronize breakaway milling cutter diameter & cutout depth scale with assigned machine tools
+        # Synchronize breakaway mode, cutter diameter, clearing mode & cutout depth with assigned machine tools
         if isinstance(tool_config_override, dict):
             tag_strip = cfg.setdefault("pcb_tag_strip", {})
             cut_sec = tool_config_override.get("cutout") or {}
             sm_sec = tool_config_override.get("slot_milling") or {}
-            drl_sec = tool_config_override.get("drilling") or {}
+            caps = tool_config_override.get("capabilities") or {}
+            rec_mode = str(tool_config_override.get("recommended_breakaway_mode") or "").strip()
+            if rec_mode == "v_bit_only" or caps.get("v_bit_only_cutout"):
+                tag_strip["breakaway_mode"] = "v_bit_only"
+            if caps.get("v_bit_only_clearing"):
+                cfg.setdefault("copper_clearing", {})["hybrid_bulk_clear"] = False
             eff_mill_dia = cut_sec.get("tool_dia") or sm_sec.get("tool_dia")
             if eff_mill_dia:
                 tag_strip["milling_tool_dia_mm"] = float(eff_mill_dia)
@@ -608,15 +700,39 @@ class JobPanelizerService:
                 job_id, orders, gcode_dir, guides_dir
             )
 
+        # Clear any stale pre-reslice leveled files and auto-level freshly sliced G-code when enabled
+        JobPanelizerService._auto_level_job_bucket(
+            job_id, gcode_dir, guides_dir, bucket_fs, machine_profile=machine_profile
+        )
+
+        all_ops_flat = [op for sh in sheets_out for op in (sh.get("operations") or [])]
+        time_est = estimate_job_time(gcode_dir, all_ops_flat, machine_profile)
+        per_file_est = time_est.get("per_file") or {}
+        for sh in sheets_out:
+            sh_sec = 0.0
+            for op in (sh.get("operations") or []):
+                fe = per_file_est.get(os.path.basename(str(op.get("gcode_file") or "")), {})
+                if fe:
+                    op["est_time_sec"] = fe.get("total_sec", 0.0)
+                    op["est_motion_sec"] = fe.get("motion_sec", 0.0)
+                    op["est_time_formatted"] = fe.get("formatted", "")
+                    sh_sec += float(fe.get("total_sec", 0.0) or 0.0)
+            sh["est_time_sec"] = round(sh_sec, 1)
+
         final_cost = QuotationService.calculate_final_machining_cost(
-            toolpath_length_mm=max(total_path_len, 450.0),
-            holes_count=max(total_holes, 12),
-            tool_changes_count=max(total_ops, 6),
+            toolpath_length_mm=max(float(time_est.get("cut_dist_mm") or 0.0), total_path_len, 450.0),
+            holes_count=max(int(time_est.get("plunge_count") or 0), total_holes, 12),
+            tool_changes_count=max(int(time_est.get("tool_changes") or 0), total_ops, 6),
             material_cost_lkr=float(raw_a4_material_cost) * len(sheets_out),
             machine_hourly_rate=machine_hourly_rate,
             currency_code=currency_code,
             tool_change_fee=tool_change_fee,
             hole_wear_fee=hole_wear_fee,
+            override_total_time_min=time_est.get("total_minutes") if time_est.get("files_count") else None,
+            motion_time_minutes=time_est.get("motion_minutes"),
+            setup_pause_minutes=round(float(time_est.get("setup_pause_sec", 0.0)) / 60.0, 1),
+            kinematics_summary=time_est.get("kinematics_summary", ""),
+            formatted_time=time_est.get("formatted", ""),
         )
 
         # Build order traceability summaries
@@ -650,6 +766,7 @@ class JobPanelizerService:
             "order_ids": order_ids,
             "sheets": sheets_out,
             "final_costing": final_cost,
+            "time_estimate": {k: v for k, v in time_est.items() if k != "per_file"},
             "gcode_zip_url": f"/bucket/download/gcode/{job_id}",
             "dashboard_url": f"/bucket/job/{job_id}/guides/index.html",
             "assigned_machine_id": (machine_profile or {}).get("machine_id"),
@@ -664,6 +781,7 @@ class JobPanelizerService:
                 "serial_port": (machine_profile or {}).get("serial_port", "auto"),
                 "baudrate": (machine_profile or {}).get("baudrate", 115200),
                 "work_area": (machine_profile or {}).get("work_area") or {},
+                "kinematics": (machine_profile or {}).get("kinematics") or {},
             } if machine_profile else None,
             "assigned_plan_id": (process_plan or {}).get("plan_id") or (process_plan or {}).get("_id"),
             "assigned_plan_name": (process_plan or {}).get("name"),

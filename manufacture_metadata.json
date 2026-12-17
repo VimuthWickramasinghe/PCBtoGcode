@@ -3,7 +3,7 @@
   "production_summary": {
     "batch_name": "A4_PCB_PANEL_BATCH",
     "total_sheets": 1,
-    "total_units": 3,
+    "total_units": 1,
     "sheet_dimensions_mm": {
       "width": 206.0,
       "height": 300.0
@@ -30,7 +30,8 @@
       "danger_margin_mm": 6.0,
       "label": "Z-ZERO LIMIT SWITCH (DANGER ZONE)",
       "height_above_bed_mm": 5.5,
-      "description": "Fixed bed tool-length / Z-zero limit switch danger zone"
+      "description": "Fixed bed tool-length / Z-zero limit switch danger zone",
+      "switch_height_mm": 7.2
     },
     "zero_gap_tight_packing": true,
     "single_pass_perimeter_cut": true
@@ -38,7 +39,7 @@
   "sheets": [
     {
       "sheet_number": 1,
-      "sheet_tag": "S01/01 | U:3 | GREEN | FRONT",
+      "sheet_tag": "S01/01 | U:1 | GREEN | FRONT",
       "sheet_tag_corner": {
         "position": "front_right",
         "x_mm": 92.0,
@@ -47,40 +48,40 @@
         "height_mm": 6.0
       },
       "solder_mask_color": "green",
-      "unit_count": 3,
+      "unit_count": 1,
       "units": [
         {
-          "unit_id": "PCB-AC-01-001",
-          "project_name": "AirCooler",
-          "pcb_id": "PCB-AC-01",
+          "unit_id": "PCB-0008-001",
+          "project_name": "PCB-0008",
+          "pcb_id": "PCB-0008",
           "orientation_deg": 0,
           "bounding_box_on_sheet": {
             "x_min": 18.0,
             "y_min": 8.5,
-            "x_max": 147.2,
-            "y_max": 86.7
+            "x_max": 139.97,
+            "y_max": 88.26
           },
           "pcb_dimensions_mm": {
-            "width": 124.2,
-            "height": 78.2
+            "width": 116.97,
+            "height": 79.76
           },
           "tag_strip": {
             "width_mm": 5.0,
             "attached_edge": "shortest",
             "attached_side_on_sheet": "left",
-            "shortest_edge_mm": 78.2,
+            "shortest_edge_mm": 79.76,
             "tag_content": "pcb_id_and_triangle_arrow_only",
             "has_triangle_arrow": true,
             "breakaway_mode": "v_bit_and_milling",
             "retention_tabs": [
               {
-                "start_mm": 25.07,
-                "end_mm": 27.07,
+                "start_mm": 25.59,
+                "end_mm": 27.59,
                 "width_mm": 2.0
               },
               {
-                "start_mm": 51.13,
-                "end_mm": 53.13,
+                "start_mm": 52.17,
+                "end_mm": 54.17,
                 "width_mm": 2.0
               }
             ],
@@ -88,89 +89,7 @@
           },
           "half": "front",
           "solder_mask_color": "green",
-          "drill_holes_count": 78
-        },
-        {
-          "unit_id": "PCB-AC-02-001",
-          "project_name": "Board-01",
-          "pcb_id": "PCB-AC-02",
-          "orientation_deg": 0,
-          "bounding_box_on_sheet": {
-            "x_min": 18.0,
-            "y_min": 89.2,
-            "x_max": 150.25,
-            "y_max": 145.45
-          },
-          "pcb_dimensions_mm": {
-            "width": 127.25,
-            "height": 56.25
-          },
-          "tag_strip": {
-            "width_mm": 5.0,
-            "attached_edge": "shortest",
-            "attached_side_on_sheet": "left",
-            "shortest_edge_mm": 56.25,
-            "tag_content": "pcb_id_and_triangle_arrow_only",
-            "has_triangle_arrow": true,
-            "breakaway_mode": "v_bit_and_milling",
-            "retention_tabs": [
-              {
-                "start_mm": 17.75,
-                "end_mm": 19.75,
-                "width_mm": 2.0
-              },
-              {
-                "start_mm": 36.5,
-                "end_mm": 38.5,
-                "width_mm": 2.0
-              }
-            ],
-            "mouse_bites_count": 0
-          },
-          "half": "front",
-          "solder_mask_color": "green",
-          "drill_holes_count": 67
-        },
-        {
-          "unit_id": "PCB-AC-03-001",
-          "project_name": "Micro Probe",
-          "pcb_id": "PCB-AC-03",
-          "orientation_deg": 90,
-          "bounding_box_on_sheet": {
-            "x_min": 149.7,
-            "y_min": 8.5,
-            "x_max": 179.75,
-            "y_max": 78.05
-          },
-          "pcb_dimensions_mm": {
-            "width": 64.55,
-            "height": 30.05
-          },
-          "tag_strip": {
-            "width_mm": 5.0,
-            "attached_edge": "shortest",
-            "attached_side_on_sheet": "bottom",
-            "shortest_edge_mm": 30.05,
-            "tag_content": "pcb_id_and_triangle_arrow_only",
-            "has_triangle_arrow": true,
-            "breakaway_mode": "v_bit_and_milling",
-            "retention_tabs": [
-              {
-                "start_mm": 9.02,
-                "end_mm": 11.02,
-                "width_mm": 2.0
-              },
-              {
-                "start_mm": 19.03,
-                "end_mm": 21.03,
-                "width_mm": 2.0
-              }
-            ],
-            "mouse_bites_count": 0
-          },
-          "half": "front",
-          "solder_mask_color": "green",
-          "drill_holes_count": 30
+          "drill_holes_count": 57
         }
       ],
       "cnc_bed_operations": [
@@ -191,8 +110,8 @@
           "shift_action": "Mount single-face sheet & drill 4 symmetric clamp holes into spoilboard",
           "gcode_file": "Sheet01_Step0P_Drill_4Pt_Clamp_Holes.gcode",
           "svg_file": "Bed_Sheet01_Op01_Step0P_top_front_3.0mm_Dowel_Drill.svg",
-          "depth_mm": -2.5,
-          "feed_mm_min": 150.0,
+          "depth_mm": -2.2,
+          "feed_mm_min": 160.0,
           "spindle_rpm": 10000,
           "stats_label": "4 holes @ 3.0mm (single-face symmetric)",
           "bounds_x": [
@@ -241,7 +160,7 @@
           "step_code": "Step0A",
           "step_title": "Step 0A: Sheet Data & Ref Marks",
           "work_type": "Alignment Guides",
-          "tool_name": "30\u00b0 V-Bit",
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit",
           "tool_dia_mm": 0.1,
           "board_side": "top",
           "mirrored": false,
@@ -250,11 +169,11 @@
           "started_back_same_tool": false,
           "shift_action": "Mount A4 sheet Top-Side Up at G54 (0,0) FRONT HALF",
           "gcode_file": "Sheet01_Step0A_Front_Alignment_Guides.gcode",
-          "svg_file": "Bed_Sheet01_Op03_Step0A_top_front_30deg_V-Bit.svg",
-          "depth_mm": -0.04,
-          "feed_mm_min": 250.0,
+          "svg_file": "Bed_Sheet01_Op03_Step0A_top_front_20deg_0.1mm_Ultra-Fine_V-Bit.svg",
+          "depth_mm": -0.035,
+          "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "42 strokes, 2 pins",
+          "stats_label": "41 strokes, 2 pins",
           "bounds_x": [
             15.0,
             191.0
@@ -271,7 +190,7 @@
           "step_code": "Step0B",
           "step_title": "Step 0B: Back Alignment Guides",
           "work_type": "Alignment Guides",
-          "tool_name": "30\u00b0 V-Bit",
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit",
           "tool_dia_mm": 0.1,
           "board_side": "top",
           "mirrored": false,
@@ -280,9 +199,9 @@
           "started_back_same_tool": false,
           "shift_action": "Slide sheet -165.0mm along Y-axis ONLY -> BACK HALF",
           "gcode_file": "Sheet01_Step0B_Back_Alignment_Guides.gcode",
-          "svg_file": "Bed_Sheet01_Op04_Step0B_top_back_30deg_V-Bit.svg",
-          "depth_mm": -0.04,
-          "feed_mm_min": 250.0,
+          "svg_file": "Bed_Sheet01_Op04_Step0B_top_back_20deg_0.1mm_Ultra-Fine_V-Bit.svg",
+          "depth_mm": -0.035,
+          "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
           "stats_label": "2 strokes, 0 pins",
           "bounds_x": [
@@ -301,7 +220,7 @@
           "step_code": "Step1_01",
           "step_title": "Step 1 Drilling (0.30mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "0.30mm Carbide Drill",
+          "tool_name": "0.3mm Micro Via Carbide Drill Bit",
           "tool_dia_mm": 0.3,
           "board_side": "top",
           "mirrored": false,
@@ -310,18 +229,18 @@
           "started_back_same_tool": false,
           "shift_action": "Set sheet Top-Side Up at FRONT HALF (Y=0 datum)",
           "gcode_file": "Sheet01_Step1_01_Front_Top_Drills_0.30mm.gcode",
-          "svg_file": "Bed_Sheet01_Op05_Step1_01_top_front_0.30mm_Carbide_Drill.svg",
+          "svg_file": "Bed_Sheet01_Op05_Step1_01_top_front_0.3mm_Micro_Via_Carbide_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 100.0,
           "spindle_rpm": 10000,
-          "stats_label": "5 holes @ 0.30mm",
+          "stats_label": "16 holes @ 0.30mm (Bit: 0.3mm)",
           "bounds_x": [
-            42.71,
-            141.5
+            28.87,
+            93.1
           ],
           "bounds_y": [
-            85.5,
-            139.21
+            16.77,
+            52.18
           ]
         },
         {
@@ -331,8 +250,8 @@
           "step_code": "Step1_02",
           "step_title": "Step 1 Drilling (0.70mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "0.70mm Carbide Drill",
-          "tool_dia_mm": 0.7,
+          "tool_name": "0.6mm Signal / Via Drill Bit",
+          "tool_dia_mm": 0.6,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
@@ -340,18 +259,18 @@
           "started_back_same_tool": false,
           "shift_action": "Stay at FRONT HALF & change drill to 0.70mm (Serpentine: same work, no Y-shift needed!)",
           "gcode_file": "Sheet01_Step1_02_Front_Top_Drills_0.70mm.gcode",
-          "svg_file": "Bed_Sheet01_Op06_Step1_02_top_front_0.70mm_Carbide_Drill.svg",
+          "svg_file": "Bed_Sheet01_Op06_Step1_02_top_front_0.6mm_Signal_Via_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 130.0,
           "spindle_rpm": 10000,
-          "stats_label": "14 holes @ 0.70mm",
+          "stats_label": "3 holes @ 0.70mm (Bit: 0.6mm)",
           "bounds_x": [
-            126.92,
-            166.75
+            30.11,
+            32.65
           ],
           "bounds_y": [
-            26.0,
-            67.81
+            82.29,
+            82.29
           ]
         },
         {
@@ -359,39 +278,9 @@
           "sheet_num": 1,
           "seq": 7,
           "step_code": "Step1_03",
-          "step_title": "Step 1 Drilling (0.75mm)",
-          "work_type": "CNC Drilling",
-          "tool_name": "0.75mm Carbide Drill",
-          "tool_dia_mm": 0.75,
-          "board_side": "top",
-          "mirrored": false,
-          "bed_half": "front",
-          "y_shift_mm": 0.0,
-          "started_back_same_tool": false,
-          "shift_action": "Stay at FRONT HALF & change drill to 0.75mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_03_Front_Top_Drills_0.75mm.gcode",
-          "svg_file": "Bed_Sheet01_Op07_Step1_03_top_front_0.75mm_Carbide_Drill.svg",
-          "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "6 holes @ 0.75mm",
-          "bounds_x": [
-            76.0,
-            76.0
-          ],
-          "bounds_y": [
-            53.0,
-            76.54
-          ]
-        },
-        {
-          "op_id": "S01-OP08",
-          "sheet_num": 1,
-          "seq": 8,
-          "step_code": "Step1_04",
           "step_title": "Step 1 Drilling (0.80mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "0.80mm Carbide Drill",
+          "tool_name": "0.8mm Carbide PCB Drill Bit",
           "tool_dia_mm": 0.8,
           "board_side": "top",
           "mirrored": false,
@@ -399,19 +288,49 @@
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
           "shift_action": "Stay at FRONT HALF & change drill to 0.80mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_04_Front_Top_Drills_0.80mm.gcode",
-          "svg_file": "Bed_Sheet01_Op08_Step1_04_top_front_0.80mm_Carbide_Drill.svg",
+          "gcode_file": "Sheet01_Step1_03_Front_Top_Drills_0.80mm.gcode",
+          "svg_file": "Bed_Sheet01_Op07_Step1_03_top_front_0.8mm_Carbide_PCB_Drill_Bit.svg",
           "depth_mm": -1.8,
           "feed_mm_min": 150.0,
           "spindle_rpm": 10000,
-          "stats_label": "30 holes @ 0.80mm",
+          "stats_label": "2 holes @ 0.80mm (Bit: 0.8mm)",
           "bounds_x": [
-            82.0,
-            166.06
+            55.36,
+            65.56
           ],
           "bounds_y": [
-            22.18,
-            75.0
+            51.93,
+            51.93
+          ]
+        },
+        {
+          "op_id": "S01-OP08",
+          "sheet_num": 1,
+          "seq": 8,
+          "step_code": "Step1_04",
+          "step_title": "Step 1 Drilling (0.90mm)",
+          "work_type": "CNC Drilling",
+          "tool_name": "0.8mm Carbide PCB Drill Bit",
+          "tool_dia_mm": 0.8,
+          "board_side": "top",
+          "mirrored": false,
+          "bed_half": "front",
+          "y_shift_mm": 0.0,
+          "started_back_same_tool": false,
+          "shift_action": "Stay at FRONT HALF & change drill to 0.90mm (Serpentine: same work, no Y-shift needed!)",
+          "gcode_file": "Sheet01_Step1_04_Front_Top_Drills_0.90mm.gcode",
+          "svg_file": "Bed_Sheet01_Op08_Step1_04_top_front_0.8mm_Carbide_PCB_Drill_Bit.svg",
+          "depth_mm": -1.8,
+          "feed_mm_min": 150.0,
+          "spindle_rpm": 10000,
+          "stats_label": "14 holes @ 0.90mm (Bit: 0.8mm)",
+          "bounds_x": [
+            46.24,
+            122.92
+          ],
+          "bounds_y": [
+            14.47,
+            32.22
           ]
         },
         {
@@ -419,29 +338,29 @@
           "sheet_num": 1,
           "seq": 9,
           "step_code": "Step1_05",
-          "step_title": "Step 1 Drilling (0.90mm)",
+          "step_title": "Step 1 Drilling (1.00mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "0.90mm Carbide Drill",
-          "tool_dia_mm": 0.9,
+          "tool_name": "1.0mm Component Pin Drill Bit",
+          "tool_dia_mm": 1.0,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
-          "shift_action": "Stay at FRONT HALF & change drill to 0.90mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_05_Front_Top_Drills_0.90mm.gcode",
-          "svg_file": "Bed_Sheet01_Op09_Step1_05_top_front_0.90mm_Carbide_Drill.svg",
+          "shift_action": "Stay at FRONT HALF & change drill to 1.00mm (Serpentine: same work, no Y-shift needed!)",
+          "gcode_file": "Sheet01_Step1_05_Front_Top_Drills_1.00mm.gcode",
+          "svg_file": "Bed_Sheet01_Op09_Step1_05_top_front_1.0mm_Component_Pin_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 160.0,
           "spindle_rpm": 10000,
-          "stats_label": "20 holes @ 0.90mm",
+          "stats_label": "4 holes @ 1.00mm (Bit: 1mm)",
           "bounds_x": [
-            27.95,
-            153.75
+            15.5,
+            190.5
           ],
           "bounds_y": [
-            39.96,
-            138.97
+            36.0,
+            77.46
           ]
         },
         {
@@ -451,37 +370,7 @@
           "step_code": "Step1_06",
           "step_title": "Step 1 Drilling (1.00mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "1.00mm Carbide Drill",
-          "tool_dia_mm": 1.0,
-          "board_side": "top",
-          "mirrored": false,
-          "bed_half": "front",
-          "y_shift_mm": 0.0,
-          "started_back_same_tool": false,
-          "shift_action": "Stay at FRONT HALF & change drill to 1.00mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_06_Front_Top_Drills_1.00mm.gcode",
-          "svg_file": "Bed_Sheet01_Op10_Step1_06_top_front_1.00mm_Carbide_Drill.svg",
-          "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "49 holes @ 1.00mm",
-          "bounds_x": [
-            15.5,
-            190.5
-          ],
-          "bounds_y": [
-            16.5,
-            135.42
-          ]
-        },
-        {
-          "op_id": "S01-OP11",
-          "sheet_num": 1,
-          "seq": 11,
-          "step_code": "Step1_07",
-          "step_title": "Step 1 Drilling (1.00mm)",
-          "work_type": "CNC Drilling",
-          "tool_name": "1.00mm Carbide Drill",
+          "tool_name": "1.0mm Component Pin Drill Bit",
           "tool_dia_mm": 1.0,
           "board_side": "top",
           "mirrored": false,
@@ -489,12 +378,12 @@
           "y_shift_mm": 165.0,
           "started_back_same_tool": false,
           "shift_action": "Slide sheet -165.0mm along Y-axis ONLY -> BACK HALF",
-          "gcode_file": "Sheet01_Step1_07_Back_Top_Drills_1.00mm.gcode",
-          "svg_file": "Bed_Sheet01_Op11_Step1_07_top_back_1.00mm_Carbide_Drill.svg",
+          "gcode_file": "Sheet01_Step1_06_Back_Top_Drills_1.00mm.gcode",
+          "svg_file": "Bed_Sheet01_Op10_Step1_06_top_back_1.0mm_Component_Pin_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 160.0,
           "spindle_rpm": 10000,
-          "stats_label": "2 holes @ 1.00mm",
+          "stats_label": "2 holes @ 1.00mm (Bit: 1mm)",
           "bounds_x": [
             15.5,
             190.5
@@ -505,103 +394,43 @@
           ]
         },
         {
-          "op_id": "S01-OP12",
+          "op_id": "S01-OP11",
           "sheet_num": 1,
-          "seq": 12,
-          "step_code": "Step1_08",
-          "step_title": "Step 1 Drilling (1.10mm)",
-          "work_type": "CNC Drilling",
-          "tool_name": "1.10mm Carbide Drill",
-          "tool_dia_mm": 1.1,
-          "board_side": "top",
-          "mirrored": false,
-          "bed_half": "front",
-          "y_shift_mm": 0.0,
-          "started_back_same_tool": false,
-          "shift_action": "Slide sheet +165.0mm back along Y-axis ONLY -> FRONT HALF",
-          "gcode_file": "Sheet01_Step1_08_Front_Top_Drills_1.10mm.gcode",
-          "svg_file": "Bed_Sheet01_Op12_Step1_08_top_front_1.10mm_Carbide_Drill.svg",
-          "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "14 holes @ 1.10mm",
-          "bounds_x": [
-            66.34,
-            126.25
-          ],
-          "bounds_y": [
-            19.0,
-            80.25
-          ]
-        },
-        {
-          "op_id": "S01-OP13",
-          "sheet_num": 1,
-          "seq": 13,
-          "step_code": "Step1_09",
+          "seq": 11,
+          "step_code": "Step1_07",
           "step_title": "Step 1 Drilling (1.20mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "1.20mm Carbide Drill",
+          "tool_name": "1.2mm Header / Power Pin Drill Bit",
           "tool_dia_mm": 1.2,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
-          "shift_action": "Stay at FRONT HALF & change drill to 1.20mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_09_Front_Top_Drills_1.20mm.gcode",
-          "svg_file": "Bed_Sheet01_Op13_Step1_09_top_front_1.20mm_Carbide_Drill.svg",
+          "shift_action": "Slide sheet +165.0mm back along Y-axis ONLY -> FRONT HALF",
+          "gcode_file": "Sheet01_Step1_07_Front_Top_Drills_1.20mm.gcode",
+          "svg_file": "Bed_Sheet01_Op11_Step1_07_top_front_1.2mm_Header_Power_Pin_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 170.0,
           "spindle_rpm": 10000,
-          "stats_label": "12 holes @ 1.20mm",
+          "stats_label": "10 holes @ 1.20mm (Bit: 1.2mm)",
           "bounds_x": [
-            82.3,
-            165.75
+            88.25,
+            132.56
           ],
           "bounds_y": [
-            50.0,
-            138.37
+            20.43,
+            54.72
           ]
         },
         {
-          "op_id": "S01-OP14",
+          "op_id": "S01-OP12",
           "sheet_num": 1,
-          "seq": 14,
-          "step_code": "Step1_10",
-          "step_title": "Step 1 Drilling (1.30mm)",
-          "work_type": "CNC Drilling",
-          "tool_name": "1.30mm Carbide Drill",
-          "tool_dia_mm": 1.3,
-          "board_side": "top",
-          "mirrored": false,
-          "bed_half": "front",
-          "y_shift_mm": 0.0,
-          "started_back_same_tool": false,
-          "shift_action": "Stay at FRONT HALF & change drill to 1.30mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_10_Front_Top_Drills_1.30mm.gcode",
-          "svg_file": "Bed_Sheet01_Op14_Step1_10_top_front_1.30mm_Carbide_Drill.svg",
-          "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "6 holes @ 1.30mm",
-          "bounds_x": [
-            34.47,
-            36.5
-          ],
-          "bounds_y": [
-            23.02,
-            80.0
-          ]
-        },
-        {
-          "op_id": "S01-OP15",
-          "sheet_num": 1,
-          "seq": 15,
-          "step_code": "Step1_11",
+          "seq": 12,
+          "step_code": "Step1_08",
           "step_title": "Step 1 Drilling (1.50mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "1.50mm Carbide Drill",
+          "tool_name": "1.5mm Heavy Terminal Drill Bit",
           "tool_dia_mm": 1.5,
           "board_side": "top",
           "mirrored": false,
@@ -609,59 +438,59 @@
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
           "shift_action": "Stay at FRONT HALF & change drill to 1.50mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_11_Front_Top_Drills_1.50mm.gcode",
-          "svg_file": "Bed_Sheet01_Op15_Step1_11_top_front_1.50mm_Carbide_Drill.svg",
+          "gcode_file": "Sheet01_Step1_08_Front_Top_Drills_1.50mm.gcode",
+          "svg_file": "Bed_Sheet01_Op12_Step1_08_top_front_1.5mm_Heavy_Terminal_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
+          "feed_mm_min": 180.0,
           "spindle_rpm": 10000,
-          "stats_label": "10 holes @ 1.50mm",
+          "stats_label": "2 holes @ 1.50mm (Bit: 1.5mm)",
           "bounds_x": [
-            45.9,
-            61.1
+            28.64,
+            34.64
           ],
           "bounds_y": [
-            46.0,
-            80.0
+            68.19,
+            68.19
           ]
         },
         {
-          "op_id": "S01-OP16",
+          "op_id": "S01-OP13",
           "sheet_num": 1,
-          "seq": 16,
-          "step_code": "Step1_12",
+          "seq": 13,
+          "step_code": "Step1_09",
           "step_title": "Step 1 Drilling (1.80mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "1.80mm Carbide Drill",
-          "tool_dia_mm": 1.8,
+          "tool_name": "2.0mm Mounting Hole Drill Bit",
+          "tool_dia_mm": 2.0,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
           "shift_action": "Stay at FRONT HALF & change drill to 1.80mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_12_Front_Top_Drills_1.80mm.gcode",
-          "svg_file": "Bed_Sheet01_Op16_Step1_12_top_front_1.80mm_Carbide_Drill.svg",
+          "gcode_file": "Sheet01_Step1_09_Front_Top_Drills_1.80mm.gcode",
+          "svg_file": "Bed_Sheet01_Op13_Step1_09_top_front_2.0mm_Mounting_Hole_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "4 holes @ 1.80mm",
+          "feed_mm_min": 180.0,
+          "spindle_rpm": 9000,
+          "stats_label": "4 holes @ 1.80mm (Bit: 2mm)",
           "bounds_x": [
-            83.3,
-            98.54
+            131.25,
+            131.25
           ],
           "bounds_y": [
-            95.37,
-            95.37
+            48.1,
+            63.34
           ]
         },
         {
-          "op_id": "S01-OP17",
+          "op_id": "S01-OP14",
           "sheet_num": 1,
-          "seq": 17,
-          "step_code": "Step1_13",
+          "seq": 14,
+          "step_code": "Step1_10",
           "step_title": "Step 1 Drilling (3.00mm)",
           "work_type": "CNC Drilling",
-          "tool_name": "3.00mm Carbide Drill",
+          "tool_name": "3.0mm M3 Mounting / Pin Drill Bit",
           "tool_dia_mm": 3.0,
           "board_side": "top",
           "mirrored": false,
@@ -669,60 +498,60 @@
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
           "shift_action": "Stay at FRONT HALF & change drill to 3.00mm (Serpentine: same work, no Y-shift needed!)",
-          "gcode_file": "Sheet01_Step1_13_Front_Top_Drills_3.00mm.gcode",
-          "svg_file": "Bed_Sheet01_Op17_Step1_13_top_front_3.00mm_Carbide_Drill.svg",
+          "gcode_file": "Sheet01_Step1_10_Front_Top_Drills_3.00mm.gcode",
+          "svg_file": "Bed_Sheet01_Op14_Step1_10_top_front_3.0mm_M3_Mounting_Pin_Drill_Bit.svg",
           "depth_mm": -1.8,
-          "feed_mm_min": 150.0,
-          "spindle_rpm": 10000,
-          "stats_label": "7 holes @ 3.00mm",
+          "feed_mm_min": 160.0,
+          "spindle_rpm": 8000,
+          "stats_label": "4 holes @ 3.00mm (Bit: 3mm)",
           "bounds_x": [
-            75.8,
-            175.75
+            89.75,
+            130.75
           ],
           "bounds_y": [
-            18.0,
-            136.87
+            40.6,
+            81.6
           ]
         },
         {
-          "op_id": "S01-OP18",
+          "op_id": "S01-OP15",
           "sheet_num": 1,
-          "seq": 18,
+          "seq": 15,
           "step_code": "Step1E",
-          "step_title": "Step 1E: PCB Cutting-Edge Drills (1.00mm)",
+          "step_title": "Step 1E: PCB Cutting-Edge Drills (0.80mm)",
           "work_type": "Edge Cut Drills",
-          "tool_name": "1.00mm Edge Drill / Mill",
-          "tool_dia_mm": 1.0,
+          "tool_name": "0.8mm Carbide PCB Drill Bit",
+          "tool_dia_mm": 0.8,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
           "shift_action": "Mount sheet Top-Side Up at FRONT HALF (Y=0 datum)",
-          "gcode_file": "Sheet01_Step1E_Front_Edge_Cut_Drills_1.00mm.gcode",
-          "svg_file": "Bed_Sheet01_Op18_Step1E_top_front_1.00mm_Edge_Drill_Mill.svg",
+          "gcode_file": "Sheet01_Step1E_Front_Edge_Cut_Drills_0.80mm.gcode",
+          "svg_file": "Bed_Sheet01_Op15_Step1E_top_front_0.8mm_Carbide_PCB_Drill_Bit.svg",
           "depth_mm": -1.8,
           "feed_mm_min": 150.0,
           "spindle_rpm": 10000,
-          "stats_label": "62 edge points @ 1.00mm",
+          "stats_label": "22 edge points @ 0.80mm",
           "bounds_x": [
             18.0,
-            179.75
+            139.97
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
           ]
         },
         {
-          "op_id": "S01-OP19",
+          "op_id": "S01-OP16",
           "sheet_num": 1,
-          "seq": 19,
+          "seq": 16,
           "step_code": "Step3A",
-          "step_title": "Step 3A: Top Copper Isolation",
+          "step_title": "Step 3A: Top Copper V-Bit Non-Cu Clear",
           "work_type": "Top Isolation",
-          "tool_name": "30\u00b0 / 0.2mm V-Bit",
-          "tool_dia_mm": 0.2,
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit",
+          "tool_dia_mm": 0.1,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
@@ -730,29 +559,29 @@
           "started_back_same_tool": false,
           "shift_action": "Mount sheet Top-Side Up at G54 (0,0) FRONT HALF",
           "gcode_file": "Sheet01_Step3A_Front_Top_Copper_Isolation.gcode",
-          "svg_file": "Bed_Sheet01_Op19_Step3A_top_front_30deg_0.2mm_V-Bit.svg",
-          "depth_mm": -0.04,
-          "feed_mm_min": 300.0,
+          "svg_file": "Bed_Sheet01_Op16_Step3A_top_front_20deg_0.1mm_Ultra-Fine_V-Bit.svg",
+          "depth_mm": -0.035,
+          "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "309 toolpaths",
+          "stats_label": "868 toolpaths",
           "bounds_x": [
             18.0,
-            179.75
+            139.97
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
           ]
         },
         {
-          "op_id": "S01-OP20",
+          "op_id": "S01-OP17",
           "sheet_num": 1,
-          "seq": 20,
+          "seq": 17,
           "step_code": "Step4A",
-          "step_title": "Step 4A: Bottom Copper Isolation",
+          "step_title": "Step 4A: Bottom Copper V-Bit Non-Cu Clear",
           "work_type": "Bottom Isolation",
-          "tool_name": "30\u00b0 / 0.2mm V-Bit",
-          "tool_dia_mm": 0.2,
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit",
+          "tool_dia_mm": 0.1,
           "board_side": "bottom",
           "mirrored": true,
           "bed_half": "front",
@@ -760,29 +589,29 @@
           "started_back_same_tool": false,
           "shift_action": "FLIP board horizontally along Y-axis (Left <-> Right) -> FRONT HALF",
           "gcode_file": "Sheet01_Step4A_Front_Bottom_Copper_Isolation.gcode",
-          "svg_file": "Bed_Sheet01_Op20_Step4A_bottom_front_30deg_0.2mm_V-Bit.svg",
-          "depth_mm": -0.04,
-          "feed_mm_min": 300.0,
+          "svg_file": "Bed_Sheet01_Op17_Step4A_bottom_front_20deg_0.1mm_Ultra-Fine_V-Bit.svg",
+          "depth_mm": -0.035,
+          "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "198 toolpaths",
+          "stats_label": "1623 toolpaths",
           "bounds_x": [
-            26.25,
+            66.03,
             188.0
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
           ]
         },
         {
-          "op_id": "S01-OP21",
+          "op_id": "S01-OP18",
           "sheet_num": 1,
-          "seq": 21,
+          "seq": 18,
           "step_code": "Step5A",
           "step_title": "Step 5A: Top Mask Clear",
           "work_type": "Solder Mask Clear",
-          "tool_name": "0.4mm Flat Endmill / V-Bit",
-          "tool_dia_mm": 0.4,
+          "tool_name": "0.3mm Micro Endmill (Fine Mask Clear)",
+          "tool_dia_mm": 0.3,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
@@ -790,29 +619,29 @@
           "started_back_same_tool": false,
           "shift_action": "Mount sheet Top-Side Up at FRONT HALF & re-zero Z on cured mask (M0)",
           "gcode_file": "Sheet01_Step5A_Front_Top_Mask_Clear.gcode",
-          "svg_file": "Bed_Sheet01_Op21_Step5A_top_front_0.4mm_Flat_Endmill_V-Bit.svg",
-          "depth_mm": -0.06,
-          "feed_mm_min": 300.0,
+          "svg_file": "Bed_Sheet01_Op18_Step5A_top_front_0.3mm_Micro_Endmill_Fine_Mask_Clear.svg",
+          "depth_mm": -0.05,
+          "feed_mm_min": 240.0,
           "spindle_rpm": 10000,
-          "stats_label": "183 toolpaths",
+          "stats_label": "669 toolpaths",
           "bounds_x": [
             18.0,
-            179.75
+            139.97
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
           ]
         },
         {
-          "op_id": "S01-OP22",
+          "op_id": "S01-OP19",
           "sheet_num": 1,
-          "seq": 22,
+          "seq": 19,
           "step_code": "Step5C",
           "step_title": "Step 5C: Bottom Mask Clear",
           "work_type": "Solder Mask Clear",
-          "tool_name": "0.4mm Flat Endmill / V-Bit",
-          "tool_dia_mm": 0.4,
+          "tool_name": "0.3mm Micro Endmill (Fine Mask Clear)",
+          "tool_dia_mm": 0.3,
           "board_side": "bottom",
           "mirrored": true,
           "bed_half": "front",
@@ -820,24 +649,24 @@
           "started_back_same_tool": false,
           "shift_action": "FLIP board horizontally along Y-axis -> FRONT HALF & re-zero Z on bottom mask (M0)",
           "gcode_file": "Sheet01_Step5C_Front_Bottom_Mask_Clear.gcode",
-          "svg_file": "Bed_Sheet01_Op22_Step5C_bottom_front_0.4mm_Flat_Endmill_V-Bit.svg",
-          "depth_mm": -0.06,
-          "feed_mm_min": 300.0,
+          "svg_file": "Bed_Sheet01_Op19_Step5C_bottom_front_0.3mm_Micro_Endmill_Fine_Mask_Clear.svg",
+          "depth_mm": -0.05,
+          "feed_mm_min": 240.0,
           "spindle_rpm": 10000,
-          "stats_label": "179 toolpaths",
+          "stats_label": "583 toolpaths",
           "bounds_x": [
-            26.25,
+            66.03,
             188.0
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
           ]
         },
         {
-          "op_id": "S01-OP23",
+          "op_id": "S01-OP20",
           "sheet_num": 1,
-          "seq": 23,
+          "seq": 20,
           "step_code": "Step6A",
           "step_title": "Step 6A: Top Silkscreen (Front)",
           "work_type": "Inkjet Silkscreen",
@@ -850,108 +679,198 @@
           "started_back_same_tool": false,
           "shift_action": "Load sheet TOP side up (FRONT half) on flatbed printer",
           "gcode_file": "Sheet01_Step6A_Front_Top_Silkscreen_Inkjet.json",
-          "svg_file": "Bed_Sheet01_Op23_Step6A_top_front_STM32_UV_Inkjet_600_DPI.svg",
+          "svg_file": "Bed_Sheet01_Op20_Step6A_top_front_STM32_UV_Inkjet_600_DPI.svg",
           "depth_mm": 0.0,
           "feed_mm_min": 2400.0,
           "spindle_rpm": 85,
-          "stats_label": "301 silkscreen paths @ 600 DPI",
+          "stats_label": "85 silkscreen paths @ 600 DPI",
           "bounds_x": [
-            26.56,
-            176.33
+            25.14,
+            138.66
           ],
           "bounds_y": [
-            9.84,
-            143.1
+            11.0,
+            86.99
+          ]
+        },
+        {
+          "op_id": "S01-OP21",
+          "sheet_num": 1,
+          "seq": 21,
+          "step_code": "Step6C",
+          "step_title": "Step 6C: Bottom Silkscreen (Front)",
+          "work_type": "Inkjet Silkscreen",
+          "tool_name": "STM32 UV Inkjet (600 DPI)",
+          "tool_dia_mm": 0.05,
+          "board_side": "bottom",
+          "mirrored": true,
+          "bed_half": "front",
+          "y_shift_mm": 0.0,
+          "started_back_same_tool": false,
+          "shift_action": "Load sheet BOTTOM side up (FRONT half) on flatbed printer",
+          "gcode_file": "Sheet01_Step6C_Front_Bottom_Silkscreen_Inkjet.json",
+          "svg_file": "Bed_Sheet01_Op21_Step6C_bottom_front_STM32_UV_Inkjet_600_DPI.svg",
+          "depth_mm": 0.0,
+          "feed_mm_min": 2400.0,
+          "spindle_rpm": 85,
+          "stats_label": "3 silkscreen paths @ 600 DPI",
+          "bounds_x": [
+            110.36,
+            114.04
+          ],
+          "bounds_y": [
+            19.21,
+            27.65
+          ]
+        },
+        {
+          "op_id": "S01-OP22",
+          "sheet_num": 1,
+          "seq": 22,
+          "step_code": "Step7A",
+          "step_title": "Step 7A: Top Endmill Cutout",
+          "work_type": "Cutout & Breakaway",
+          "tool_name": "1.0mm Corn Endmill (Cutout & Slots)",
+          "tool_dia_mm": 1.0,
+          "board_side": "top",
+          "mirrored": false,
+          "bed_half": "front",
+          "y_shift_mm": 0.0,
+          "started_back_same_tool": false,
+          "shift_action": "Mount Top-Side Up at FRONT HALF (Y=0 datum) with 1.0mm Corn Endmill (Cutout & Slots)",
+          "gcode_file": "Sheet01_Step7A_Front_Top_Snap_Cutout.gcode",
+          "svg_file": "Bed_Sheet01_Op22_Step7A_top_front_1.0mm_Corn_Endmill_Cutout_Slots.svg",
+          "depth_mm": -0.85,
+          "feed_mm_min": 200.0,
+          "spindle_rpm": 10000,
+          "stats_label": "8 cut segments (2 passes)",
+          "bounds_x": [
+            18.0,
+            139.97
+          ],
+          "bounds_y": [
+            8.5,
+            88.26
+          ]
+        },
+        {
+          "op_id": "S01-OP23",
+          "sheet_num": 1,
+          "seq": 23,
+          "step_code": "Step7S1",
+          "step_title": "Step 7S1: Top Slot Milling",
+          "work_type": "Cutout & Breakaway",
+          "tool_name": "0.8mm Slot Milling Endmill",
+          "tool_dia_mm": 0.8,
+          "board_side": "top",
+          "mirrored": false,
+          "bed_half": "front",
+          "y_shift_mm": 0.0,
+          "started_back_same_tool": false,
+          "shift_action": "Mount 0.8mm Slot Milling Endmill at FRONT HALF (Y=0 datum)",
+          "gcode_file": "Sheet01_Step7S1_Front_Top_Slots.gcode",
+          "svg_file": "Bed_Sheet01_Op23_Step7S1_top_front_0.8mm_Slot_Milling_Endmill.svg",
+          "depth_mm": -0.85,
+          "feed_mm_min": 160.0,
+          "spindle_rpm": 10000,
+          "stats_label": "3 cut segments (2 passes)",
+          "bounds_x": [
+            22.5,
+            22.5
+          ],
+          "bounds_y": [
+            8.5,
+            88.26
           ]
         },
         {
           "op_id": "S01-OP24",
           "sheet_num": 1,
           "seq": 24,
-          "step_code": "Step7A",
-          "step_title": "Step 7A: Top Endmill Cutout",
+          "step_code": "Step7C",
+          "step_title": "Step 7C: Top V-Bit Breakaway Score",
           "work_type": "Cutout & Breakaway",
-          "tool_name": "1.0mm Corn Endmill",
-          "tool_dia_mm": 1.0,
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit (Score)",
+          "tool_dia_mm": 0.1,
           "board_side": "top",
           "mirrored": false,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
-          "shift_action": "Mount Top-Side Up at FRONT HALF (Y=0 datum) with 1.0mm Endmill",
-          "gcode_file": "Sheet01_Step7A_Front_Top_Snap_Cutout.gcode",
-          "svg_file": "Bed_Sheet01_Op24_Step7A_top_front_1.0mm_Corn_Endmill.svg",
+          "shift_action": "Mount 20deg 0.1mm Ultra-Fine V-Bit & return to FRONT HALF (Y=0 datum)",
+          "gcode_file": "Sheet01_Step7C_Front_Top_VBit_Score.gcode",
+          "svg_file": "Bed_Sheet01_Op24_Step7C_top_front_20deg_0.1mm_Ultra-Fine_V-Bit_Score.svg",
           "depth_mm": -0.85,
           "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "33 cut segments",
+          "stats_label": "2 cut segments (1 pass)",
           "bounds_x": [
-            18.0,
-            179.75
+            23.0,
+            23.0
           ],
           "bounds_y": [
-            8.5,
-            145.45
+            33.59,
+            63.17
           ]
         },
         {
           "op_id": "S01-OP25",
           "sheet_num": 1,
           "seq": 25,
-          "step_code": "Step7C",
-          "step_title": "Step 7C: Top V-Bit Breakaway Score",
-          "work_type": "Cutout & Breakaway",
-          "tool_name": "30\u00b0 V-Bit (Score)",
-          "tool_dia_mm": 0.2,
-          "board_side": "top",
-          "mirrored": false,
-          "bed_half": "front",
-          "y_shift_mm": 0.0,
-          "started_back_same_tool": false,
-          "shift_action": "Mount 30\u00b0 V-Bit & return to FRONT HALF (Y=0 datum)",
-          "gcode_file": "Sheet01_Step7C_Front_Top_VBit_Score.gcode",
-          "svg_file": "Bed_Sheet01_Op25_Step7C_top_front_30deg_V-Bit_Score.svg",
-          "depth_mm": -0.85,
-          "feed_mm_min": 220.0,
-          "spindle_rpm": 10000,
-          "stats_label": "6 cut segments",
-          "bounds_x": [
-            23.0,
-            171.23
-          ],
-          "bounds_y": [
-            13.5,
-            128.2
-          ]
-        },
-        {
-          "op_id": "S01-OP26",
-          "sheet_num": 1,
-          "seq": 26,
           "step_code": "Step7E",
           "step_title": "Step 7E: Bottom Endmill Cutout (Mirrored)",
           "work_type": "Cutout & Breakaway",
-          "tool_name": "1.0mm Corn Endmill",
+          "tool_name": "1.0mm Corn Endmill (Cutout & Slots)",
           "tool_dia_mm": 1.0,
           "board_side": "bottom",
           "mirrored": true,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
-          "shift_action": "FLIP board horizontally along Y-axis -> FRONT HALF (Mirrored X) with 1.0mm Endmill",
+          "shift_action": "FLIP board horizontally along Y-axis -> FRONT HALF (Mirrored X) with 1.0mm Corn Endmill (Cutout & Slots)",
           "gcode_file": "Sheet01_Step7E_Front_Bottom_Snap_Cutout.gcode",
-          "svg_file": "Bed_Sheet01_Op26_Step7E_bottom_front_1.0mm_Corn_Endmill.svg",
+          "svg_file": "Bed_Sheet01_Op25_Step7E_bottom_front_1.0mm_Corn_Endmill_Cutout_Slots.svg",
           "depth_mm": -0.85,
           "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "33 cut segments",
+          "stats_label": "8 cut segments (2 passes)",
           "bounds_x": [
-            26.25,
+            66.03,
             188.0
           ],
           "bounds_y": [
             8.5,
-            145.45
+            88.26
+          ]
+        },
+        {
+          "op_id": "S01-OP26",
+          "sheet_num": 1,
+          "seq": 26,
+          "step_code": "Step7S3",
+          "step_title": "Step 7S3: Bottom Slot Milling (Mirrored)",
+          "work_type": "Cutout & Breakaway",
+          "tool_name": "0.8mm Slot Milling Endmill",
+          "tool_dia_mm": 0.8,
+          "board_side": "bottom",
+          "mirrored": true,
+          "bed_half": "front",
+          "y_shift_mm": 0.0,
+          "started_back_same_tool": false,
+          "shift_action": "Mount 0.8mm Slot Milling Endmill at FRONT HALF (Bottom Mirrored X)",
+          "gcode_file": "Sheet01_Step7S3_Front_Bottom_Slots.gcode",
+          "svg_file": "Bed_Sheet01_Op26_Step7S3_bottom_front_0.8mm_Slot_Milling_Endmill.svg",
+          "depth_mm": -0.85,
+          "feed_mm_min": 160.0,
+          "spindle_rpm": 10000,
+          "stats_label": "3 cut segments (2 passes)",
+          "bounds_x": [
+            183.5,
+            183.5
+          ],
+          "bounds_y": [
+            8.5,
+            88.26
           ]
         },
         {
@@ -961,27 +880,27 @@
           "step_code": "Step7G",
           "step_title": "Step 7G: Bottom V-Bit Score (Mirrored)",
           "work_type": "Cutout & Breakaway",
-          "tool_name": "30\u00b0 V-Bit (Score)",
-          "tool_dia_mm": 0.2,
+          "tool_name": "20deg 0.1mm Ultra-Fine V-Bit (Score)",
+          "tool_dia_mm": 0.1,
           "board_side": "bottom",
           "mirrored": true,
           "bed_half": "front",
           "y_shift_mm": 0.0,
           "started_back_same_tool": false,
-          "shift_action": "Mount 30\u00b0 V-Bit at FRONT HALF (Bottom Side Mirrored X)",
+          "shift_action": "Mount 20deg 0.1mm Ultra-Fine V-Bit at FRONT HALF (Bottom Side Mirrored X)",
           "gcode_file": "Sheet01_Step7G_Front_Bottom_VBit_Score.gcode",
-          "svg_file": "Bed_Sheet01_Op27_Step7G_bottom_front_30deg_V-Bit_Score.svg",
+          "svg_file": "Bed_Sheet01_Op27_Step7G_bottom_front_20deg_0.1mm_Ultra-Fine_V-Bit_Score.svg",
           "depth_mm": -0.85,
-          "feed_mm_min": 220.0,
+          "feed_mm_min": 200.0,
           "spindle_rpm": 10000,
-          "stats_label": "6 cut segments",
+          "stats_label": "2 cut segments (1 pass)",
           "bounds_x": [
-            34.77,
+            183.0,
             183.0
           ],
           "bounds_y": [
-            13.5,
-            128.2
+            33.59,
+            63.17
           ]
         }
       ]

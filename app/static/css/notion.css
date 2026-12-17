@@ -164,6 +164,7 @@ html, body {
   display: flex;
   flex-direction: column;
   min-width: 0;
+  min-height: 0;
   background-color: var(--bg-canvas);
 }
 
@@ -325,6 +326,8 @@ html, body {
 /* Segmented Switcher (Notion View Tabs) */
 .segmented {
   display: inline-flex;
+  align-items: center;
+  height: 34px;
   background-color: var(--bg-sidebar);
   border: 1px solid var(--border-hairline);
   border-radius: var(--radius-md);
@@ -335,8 +338,9 @@ html, body {
 .seg-btn {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
-  height: 26px;
+  height: 28px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   border: none;
@@ -344,6 +348,7 @@ html, body {
   color: var(--text-secondary);
   font-size: 12.5px;
   font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -404,6 +409,8 @@ html, body {
   .sidebar { width: 100%; height: auto; border-right: none; border-bottom: 1px solid var(--border-hairline); }
   .grid-2, .grid-3, .grid-4, .grid-5 { grid-template-columns: 1fr; }
   .viewport { padding: var(--space-4); }
+  .viewport.viewport-job-tab { padding: 0; overflow-y: auto; }
+  .job-tab-frame { min-height: 460px; }
 }
 
 /* Status Pills */
@@ -539,7 +546,7 @@ html, body {
 
 .raceline-header-bar {
   display: grid;
-  grid-template-columns: 220px 1fr 150px 130px minmax(190px, auto);
+  grid-template-columns: minmax(250px, 1.3fr) minmax(170px, 1fr) 125px 120px minmax(195px, auto);
   gap: var(--space-3);
   padding: 8px 12px;
   background: var(--bg-sidebar);
@@ -548,6 +555,7 @@ html, body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-secondary);
+  align-items: center;
 }
 
 .raceline-row {
@@ -563,9 +571,13 @@ html, body {
 
 .raceline-track-grid {
   display: grid;
-  grid-template-columns: 200px 1fr 150px 130px minmax(190px, auto);
+  grid-template-columns: minmax(250px, 1.3fr) minmax(170px, 1fr) 125px 120px minmax(195px, auto);
   gap: var(--space-3);
   align-items: center;
+}
+
+.raceline-track-grid > * {
+  min-width: 0;
 }
 
 .race-lane {
@@ -895,6 +907,176 @@ html.dark .alert-red-strong {
   height: 100%;
   border: 0;
   display: block;
+}
+
+/* Workspace Job Tabs & Full-Bleed Job Tab Studio */
+.sidebar-open-jobs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 2px 0 4px 10px;
+  padding-left: 8px;
+  border-left: 1.5px solid var(--border-strong);
+}
+
+.nav-subitem-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  border-radius: var(--radius-sm);
+}
+
+.nav-subitem-row:hover {
+  background-color: var(--bg-hover);
+}
+
+.nav-subitem-row.active {
+  background-color: var(--bg-active);
+}
+
+.nav-subitem-btn {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 6px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+}
+
+.nav-subitem-row.active .nav-subitem-btn {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.nav-tab-close {
+  width: 20px;
+  height: 20px;
+  margin-right: 3px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  font-size: 14px;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.nav-tab-close:hover {
+  background: var(--bg-surface);
+  color: var(--danger-fg);
+}
+
+.workspace-job-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px var(--space-4) 0 var(--space-4);
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-hairline);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.ws-job-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border: 1px solid transparent;
+  border-bottom: 2px solid transparent;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ws-job-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.ws-job-tab.active {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-weight: 600;
+  border-color: var(--border-hairline);
+  border-bottom-color: var(--accent);
+}
+
+.ws-job-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1;
+  padding: 0;
+}
+
+.ws-job-tab-close:hover {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
+.viewport.viewport-job-tab {
+  padding: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.job-tab-shell {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+}
+
+.job-tab-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 8px var(--space-4);
+  background: var(--bg-elevated);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.job-tab-frame {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  background: #090b10;
 }
 
 .sheet-strip-grid {

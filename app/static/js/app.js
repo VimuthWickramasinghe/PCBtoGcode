@@ -5,6 +5,7 @@ const App = {
   state: {
     activeView: 'orders',
     activeJobId: null,
+    openJobTabs: [],
     ordersViewType: 'kanban',
     ordersSortDir: 'desc',
     ordersSearch: '',
@@ -29,7 +30,12 @@ const App = {
   async init() {
     this.hydrateIcons();
     this._initHelpPopover();
+    try {
+      const saved = JSON.parse(sessionStorage.getItem('kiblocks_open_job_tabs') || '[]');
+      if (Array.isArray(saved)) this.state.openJobTabs = saved.filter(Boolean);
+    } catch (e) {}
     await Promise.all([this.loadTheme(), this.refreshData()]);
+    this.renderJobTabs();
     this.switchView('orders');
   },
 
@@ -93,6 +99,108 @@ const App = {
     this.state.jobs = data.jobs || [];
     const el = document.getElementById('nav-jobs-count');
     if (el) el.textContent = this.state.jobs.length;
+    const validIds = new Set(this.state.jobs.map(j => j.job_id || j._id));
+    this.state.openJobTabs = (this.state.openJobTabs || []).filter(id => validIds.has(id));
+    this._saveOpenJobTabs();
+    this.renderJobTabs();
+  },
+
+  _saveOpenJobTabs() {
+    try {
+      sessionStorage.setItem('kiblocks_open_job_tabs', JSON.stringify(this.state.openJobTabs || []));
+    } catch (e) {}
+  },
+
+  openJobTab(jobId) {
+    if (!jobId) return;
+    if (!this.state.openJobTabs.includes(jobId)) {
+      this.state.openJobTabs.push(jobId);
+      this._saveOpenJobTabs();
+    }
+    this.switchView('jobs/detail', jobId);
+  },
+
+  closeJobTab(jobId, switchAway = true) {
+    const idx = this.state.openJobTabs.indexOf(jobId);
+    if (idx < 0) return;
+    this.state.openJobTabs.splice(idx, 1);
+    this._saveOpenJobTabs();
+    if (switchAway && this.state.activeView === 'jobs/detail' && this.state.activeJobId === jobId) {
+      const nextId = this.state.openJobTabs[idx] || this.state.openJobTabs[idx - 1] || null;
+      if (nextId) this.switchView('jobs/detail', nextId);
+      else {
+        this.state.activeJobId = null;
+        this.switchView('jobs');
+      }
+      return;
+    }
+    this.renderJobTabs();
+  },
+
+  renderJobTabs() {
+    const openIds = (this.state.openJobTabs || []).filter(id =>
+      (this.state.jobs || []).some(j => (j.job_id || j._id) === id)
+    );
+    const isJobTabActive = (id) => this.state.activeView === 'jobs/detail' && this.state.activeJobId === id;
+
+    // 1. Left Sidebar nested open job tabs under Jobs
+    const sb = document.getElementById('sidebar-open-jobs');
+    if (sb) {
+      if (!openIds.length) {
+        sb.classList.add('hidden');
+        sb.innerHTML = '';
+      } else {
+        sb.classList.remove('hidden');
+        sb.innerHTML = openIds.map(id => {
+          const job = (this.state.jobs || []).find(j => (j.job_id || j._id) === id);
+          const pct = job?.progress_percent ?? 0;
+          const active = isJobTabActive(id);
+          return `
+            <div class="nav-subitem-row ${active ? 'active' : ''}" id="nav-job-${this.esc(id)}">
+              <button type="button" class="nav-subitem-btn" onclick="App.switchView('jobs/detail', '${this.esc(id)}')" title="${this.esc(job?.title || id)}">
+                <span class="mono truncate" style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${this.esc(id)}</span>
+                <span class="nav-count" style="font-size:10px; padding:0 5px;">${pct}%</span>
+              </button>
+              <button type="button" class="nav-tab-close" onclick="event.stopPropagation(); App.closeJobTab('${this.esc(id)}')" title="Close ${this.esc(id)} tab" aria-label="Close ${this.esc(id)} tab">&times;</button>
+            </div>
+          `;
+        }).join('');
+      }
+    }
+
+    // 2. Top Workspace Tab Strip (All Jobs + each selected/opened Job as a distinct tab)
+    const bar = document.getElementById('workspace-job-tabs');
+    if (bar) {
+      const showStrip = openIds.length > 0 && (this.state.activeView === 'jobs' || this.state.activeView === 'jobs/detail');
+      if (!showStrip) {
+        bar.classList.add('hidden');
+        bar.innerHTML = '';
+      } else {
+        bar.classList.remove('hidden');
+        const jobsActive = this.state.activeView === 'jobs';
+        bar.innerHTML = `
+          <button type="button" role="tab" aria-selected="${jobsActive ? 'true' : 'false'}"
+                  class="ws-job-tab ${jobsActive ? 'active' : ''}" onclick="App.switchView('jobs')">
+            <span data-icon="jobs"></span>
+            <span>All Jobs</span>
+          </button>
+          ${openIds.map(id => {
+            const job = (this.state.jobs || []).find(j => (j.job_id || j._id) === id);
+            const pct = job?.progress_percent ?? 0;
+            const active = isJobTabActive(id);
+            return `
+              <div class="ws-job-tab ${active ? 'active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}"
+                   onclick="App.switchView('jobs/detail', '${this.esc(id)}')" title="${this.esc(job?.title || id)}">
+                <span class="mono" style="font-weight:700;">${this.esc(id)}</span>
+                <span class="pill pill-${this.esc(job?.status || 'waiting_list')}" style="font-size:10px; padding:0 5px;">${pct}%</span>
+                <button type="button" class="ws-job-tab-close" onclick="event.stopPropagation(); App.closeJobTab('${this.esc(id)}')" title="Close tab" aria-label="Close ${this.esc(id)} tab">&times;</button>
+              </div>
+            `;
+          }).join('')}
+        `;
+        this.hydrateIcons(bar);
+      }
+    }
   },
 
   async loadMachines(probe = false) {
@@ -130,11 +238,18 @@ const App = {
     this.state.activeView = viewName;
     if (viewName === 'jobs/detail' && param) {
       this.state.activeJobId = param;
+      if (!this.state.openJobTabs.includes(param)) {
+        this.state.openJobTabs.push(param);
+        this._saveOpenJobTabs();
+      }
     }
-    const navKey = viewName.startsWith('orders') ? 'orders' : (viewName.startsWith('jobs') ? 'jobs' : viewName);
+    const navKey = viewName.startsWith('orders') ? 'orders' : (viewName === 'jobs/detail' ? '' : viewName);
     document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
-    const activeNav = document.getElementById(`nav-${navKey}`);
-    if (activeNav) activeNav.classList.add('active');
+    if (navKey) {
+      const activeNav = document.getElementById(`nav-${navKey}`);
+      if (activeNav) activeNav.classList.add('active');
+    }
+    this.renderJobTabs();
 
     const titles = {
       dashboard: 'Dashboard',
@@ -142,7 +257,7 @@ const App = {
       'orders/new': 'Orders / Create PCB Order',
       'orders/create-job': 'Orders / Create Manufacturing Job',
       jobs: 'Jobs (Race-Line)',
-      'jobs/detail': `Jobs / ${this.state.activeJobId || 'Job Studio'}`,
+      'jobs/detail': `${this.state.activeJobId || 'Job Studio'}`,
       machines: 'CNC Machines & Controllers',
       tooling: 'Tooling, Plan Processors & Routines',
       quotation: 'Cost & Quotation Config',
@@ -154,6 +269,7 @@ const App = {
     document.getElementById('top-action-bar').innerHTML = '';
 
     const vp = document.getElementById('app-viewport');
+    vp.classList.toggle('viewport-job-tab', viewName === 'jobs/detail');
     if (viewName === 'dashboard') this.renderDashboard(vp);
     else if (viewName === 'orders') OrdersView.render(vp);
     else if (viewName === 'orders/new') OrderWizard.renderPage(vp);

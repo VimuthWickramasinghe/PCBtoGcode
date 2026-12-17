@@ -6,9 +6,11 @@ and synchronizes them with the live MachineBridgePool.
 import os
 import json
 import time
-from typing import Dict, Any, List, Optional
+import urllib.request
+from typing import Dict, Any, List, Optional, Tuple
 
 from app.config import BASE_DIR
+from app.services.machine_kinematics import DEFAULT_KINEMATICS, normalize_kinematics
 from app.services.tooling_service import (
     AUTO_TOOL_ASSIGNMENTS,
     DEFAULT_STARTER_TOOL_IDS,
@@ -122,6 +124,17 @@ class MachineService:
                 "y_mm": float(zsw.get("y_mm", 135.002)),
                 "switch_height_mm": float(uic.get("z_switch_above_bed_mm", 7.2)),
             },
+            "kinematics": dict(DEFAULT_KINEMATICS),
+            "config_import_meta": {
+                "format": "",
+                "filename": "",
+                "board": "",
+                "last_imported_at": "",
+                "latest_backup_id": "",
+                "latest_stored_name": "",
+                "latest_bucket_url": "",
+                "backup_count": 0,
+            },
             "equipped_tool_ids": list(DEFAULT_STARTER_TOOL_IDS),
             "smart_tool_select": True,
             "assigned_tools": dict(AUTO_TOOL_ASSIGNMENTS),
@@ -222,6 +235,22 @@ class MachineService:
         norm_tools["extra_tool_ids"] = list(equipped_ids)
 
         plan_id = str(raw.get("process_plan_id") if raw.get("process_plan_id") is not None else base.get("process_plan_id", "PLAN-0001")).strip() or "PLAN-0001"
+        kin_in = raw.get("kinematics") if isinstance(raw.get("kinematics"), dict) else {}
+        kin_base = base.get("kinematics") if isinstance(base.get("kinematics"), dict) else {}
+        norm_kin = normalize_kinematics(kin_in, fallback=kin_base)
+
+        meta_in = raw.get("config_import_meta") if isinstance(raw.get("config_import_meta"), dict) else {}
+        meta_base = base.get("config_import_meta") if isinstance(base.get("config_import_meta"), dict) else {}
+        merged_meta = {
+            "format": str(meta_in.get("format", meta_base.get("format", "")) or ""),
+            "filename": str(meta_in.get("filename", meta_base.get("filename", "")) or ""),
+            "board": str(meta_in.get("board", meta_base.get("board", "")) or ""),
+            "last_imported_at": str(meta_in.get("last_imported_at", meta_base.get("last_imported_at", "")) or ""),
+            "latest_backup_id": str(meta_in.get("latest_backup_id", meta_base.get("latest_backup_id", "")) or ""),
+            "latest_stored_name": str(meta_in.get("latest_stored_name", meta_base.get("latest_stored_name", "")) or ""),
+            "latest_bucket_url": str(meta_in.get("latest_bucket_url", meta_base.get("latest_bucket_url", "")) or ""),
+            "backup_count": int(meta_in.get("backup_count", meta_base.get("backup_count", 0)) or 0),
+        }
 
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
         return {
@@ -249,6 +278,8 @@ class MachineService:
                 "y_mm": _f(zp_in, zp_base, "y_mm", 135.002, 0.0),
                 "switch_height_mm": _f(zp_in, zp_base, "switch_height_mm", 7.2, 0.0),
             },
+            "kinematics": norm_kin,
+            "config_import_meta": merged_meta,
             "equipped_tool_ids": equipped_ids,
             "smart_tool_select": smart_select,
             "assigned_tools": norm_tools,
@@ -290,6 +321,22 @@ class MachineService:
             if not d.get("process_plan_id"):
                 needs_patch["process_plan_id"] = "PLAN-0001"
                 d["process_plan_id"] = "PLAN-0001"
+            if not isinstance(d.get("kinematics"), dict):
+                k_def = dict(DEFAULT_KINEMATICS)
+                needs_patch["kinematics"] = k_def
+                d["kinematics"] = k_def
+            else:
+                k_norm = normalize_kinematics(d.get("kinematics"))
+                if k_norm != d.get("kinematics"):
+                    needs_patch["kinematics"] = k_norm
+                    d["kinematics"] = k_norm
+            if not isinstance(d.get("config_import_meta"), dict):
+                m_def = {
+                    "format": "", "filename": "", "board": "", "last_imported_at": "",
+                    "latest_backup_id": "", "latest_stored_name": "", "latest_bucket_url": "", "backup_count": 0,
+                }
+                needs_patch["config_import_meta"] = m_def
+                d["config_import_meta"] = m_def
             if needs_patch:
                 machines_col.update_one({"_id": d["_id"]}, {"$set": needs_patch})
         if not any(d.get("is_default") for d in docs):
@@ -324,3 +371,60 @@ class MachineService:
             item["live"] = snap
             out.append(item)
         return out
+
+    @classmethod
+    def pull_live_controller_config(cls, profile: Dict[str, Any], mod) -> Tuple[bool, str, str, str]:
+        """
+        Fetch raw configuration text directly from a live CNC controller.
+        Returns (success, filename, raw_text, message_or_error).
+        """
+        mid = str(profile.get("machine_id") or profile.get("_id") or "")
+        fw = str(profile.get("firmware") or "fluidnc").lower().strip()
+        host = str(profile.get("host") or "").strip()
+        port = int(profile.get("net_port") or (7125 if fw == "klipper" else 80))
+
+        # 1. HTTP direct pulls for FluidNC (config.yaml) and Klipper (printer.cfg)
+        if host and fw == "fluidnc":
+            base = f"http://{host}" + (f":{port}" if port not in (80, 0) else "")
+            for url, fname in (
+                (f"{base}/config.yaml", "config.yaml"),
+                (f"{base}/config.yml", "config.yml"),
+                (f"{base}/command?plain=%24CD", "fluidnc_cd.yaml"),
+            ):
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "KiBlocksPCBFab/3.0"})
+                    with urllib.request.urlopen(req, timeout=3.5) as resp:
+                        txt = resp.read().decode("utf-8", errors="replace").strip()
+                    if txt and ("axes:" in txt or "board:" in txt or "steps_per_mm" in txt):
+                        return True, fname, txt, f"Pulled {fname} from {host}"
+                except Exception:
+                    continue
+
+        if host and fw == "klipper":
+            base = f"http://{host}:{port or 7125}"
+            try:
+                req = urllib.request.Request(f"{base}/server/files/config/printer.cfg", headers={"User-Agent": "KiBlocksPCBFab/3.0"})
+                with urllib.request.urlopen(req, timeout=3.5) as resp:
+                    txt = resp.read().decode("utf-8", errors="replace").strip()
+                if txt and ("[" in txt):
+                    return True, "printer.cfg", txt, f"Pulled printer.cfg from Klipper ({host})"
+            except Exception:
+                pass
+
+        # 2. Fallback via active CNC bridge command ($CD on FluidNC, $$ on GRBL/FluidNC, M503 on Marlin)
+        br = mod.CNC_POOL.get_bridge(mid, profile=profile) if mid else None
+        if br is not None:
+            cmds = ["$CD", "$$"] if fw == "fluidnc" else (["M503"] if fw == "marlin" else ["$$"])
+            for cmd in cmds:
+                try:
+                    ok, reply = br.send_command(host, cmd, timeout=4.0)
+                    txt = (reply or "").strip()
+                    if ok and txt and (
+                        "axes:" in txt or "$110=" in txt or "$100=" in txt or "M203 " in txt or "max_rate" in txt
+                    ):
+                        fname = "fluidnc_cd.yaml" if cmd == "$CD" else ("marlin_m503.txt" if cmd == "M503" else "grbl_settings.txt")
+                        return True, fname, txt, f"Pulled live {cmd} settings via bridge"
+                except Exception:
+                    continue
+
+        return False, "", "", f"Could not reach {profile.get('name') or mid} to download config. Upload or paste your config file instead."

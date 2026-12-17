@@ -34,15 +34,21 @@ def get_pipeline_module():
     return _MOD
 
 
-def resolve_gcode_path(filename: str, bucket_fs, job_id: Optional[str] = None) -> tuple[Optional[str], bool]:
+def resolve_gcode_path(
+    filename: str,
+    bucket_fs,
+    job_id: Optional[str] = None,
+    prefer_leveled: bool = False,
+) -> tuple[Optional[str], bool]:
     """
     Find a G-code/Job file by filename.
     Returns (file_path, is_macro).
     Search order:
       1. macros/<filename> (macros always run without board-alignment warp)
-      2. Explicit job bucket storage/buckets/gcode_packages/<job_id>/gcode/<filename>
-      3. Any job bucket storage/buckets/gcode_packages/*/gcode/<filename>
-      4. Legacy root manufacture_gcode/<filename>
+      2. When prefer_leveled=True: storage/buckets/gcode_packages/<job_id>/leveled/<filename>
+      3. Explicit job bucket storage/buckets/gcode_packages/<job_id>/gcode/<filename>
+      4. Any job bucket storage/buckets/gcode_packages/*/gcode/<filename>
+      5. Legacy root manufacture_gcode/<filename>
     """
     fname = os.path.basename((filename or "").strip())
     if not fname:
@@ -52,6 +58,11 @@ def resolve_gcode_path(filename: str, bucket_fs, job_id: Optional[str] = None) -
     if os.path.isfile(macro_p):
         return macro_p, True
 
+    if prefer_leveled and job_id:
+        lp = bucket_fs.get_job_asset_path(job_id, "leveled", fname)
+        if lp:
+            return lp, False
+
     if job_id:
         jp = bucket_fs.get_job_asset_path(job_id, "gcode", fname)
         if jp:
@@ -59,6 +70,11 @@ def resolve_gcode_path(filename: str, bucket_fs, job_id: Optional[str] = None) -
 
     pkgs_dir = bucket_fs.buckets.get("gcode_packages", "")
     if pkgs_dir and os.path.isdir(pkgs_dir):
+        if prefer_leveled:
+            for entry in sorted(os.listdir(pkgs_dir)):
+                cand_l = os.path.join(pkgs_dir, entry, "leveled", fname)
+                if os.path.isfile(cand_l):
+                    return cand_l, False
         for entry in sorted(os.listdir(pkgs_dir)):
             cand = os.path.join(pkgs_dir, entry, "gcode", fname)
             if os.path.isfile(cand):
