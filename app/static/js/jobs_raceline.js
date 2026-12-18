@@ -76,9 +76,18 @@ const JobsRaceLine = {
 
     vp.innerHTML = `
       <div class="page-container">
-        <div class="page-header">
-          <h1 class="page-h1">Production Jobs &amp; Race-Line</h1>
-          <p class="page-desc">Each Job owns generated G-code packages &amp; 1 or more A4 Copper Sheets. Finished jobs advance to Shipment Stage Jobs and Completed Jobs below, updating all orders and boards together.</p>
+        <div class="job-console-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+              <span class="mode-badge mode-badge-job">Job Processing · CNC Floor</span>
+              <span class="mono" style="font-size:11px; color:#94a3b8;">${activeJobs.length} Active &middot; ${shipmentJobs.length} Shipping &middot; ${completedJobs.length} Done</span>
+            </div>
+            <h1 class="page-h1">Production Jobs &amp; Race-Line</h1>
+            <p class="page-desc">Panelized A4 CNC milling jobs, G-code buckets &amp; sheet telemetry. Open any job tab below to run machine dispatch, bed probing, or selective area re-milling.</p>
+          </div>
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <span class="pill mono" style="background:rgba(16,185,129,0.16); color:#6ee7b7; border:1px solid rgba(16,185,129,0.35);">Controllers: ${App.state.machines.filter(m => m.live?.online).length}/${App.state.machines.length} Online</span>
+          </div>
         </div>
 
         ${jobs.length === 0 ? `
@@ -441,18 +450,23 @@ const JobsRaceLine = {
     const toolEntries = Object.entries(toolsSum).map(([role, t]) => `${role}: ${t.name || t.tool_id} (${t.tool_dia_mm}mm)`).join(' | ');
     const epLbl = this._machineEndpointLabel(activeMachine);
     return `
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
-        <span class="pill pill-${job.status}">${this.stageLabel(job.status)}</span>
-        ${job.assigned_plan_name ? `<span class="pill pill-in_production" title="${App.esc(toolEntries || 'Milling Plan Processor')}">${App.esc(job.assigned_plan_name)}${Object.keys(toolsSum).length ? ` &middot; ${Object.keys(toolsSum).length} Tools` : ''}</span>` : ''}
-        ${(job.sheets || []).map(sh => `
-          <span class="pill pill-${sh.status} mono" style="font-size:11px;" title="${App.esc((sh.packed_units || []).map(u => u.unit_id).join(', '))}">
-            ${App.esc(sh.sheet_id)}: ${sh.progress_percent || 0}% (${(sh.packed_units || []).length || 0} pcs)
-          </span>
-        `).join('')}
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap; flex:1 1 auto;">
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="pill pill-${job.status}">${this.stageLabel(job.status)}</span>
+          ${job.assigned_plan_name ? `<span class="pill pill-in_production" title="${App.esc(toolEntries || 'Milling Plan Processor')}">${App.esc(job.assigned_plan_name)}${Object.keys(toolsSum).length ? ` &middot; ${Object.keys(toolsSum).length} Tools` : ''}</span>` : ''}
+          ${(job.sheets || []).map(sh => `
+            <span class="pill pill-${sh.status} mono" style="font-size:11px;" title="${App.esc((sh.packed_units || []).map(u => u.unit_id).join(', '))}">
+              ${App.esc(sh.sheet_id)}: ${sh.progress_percent || 0}% (${(sh.packed_units || []).length || 0} pcs)
+            </span>
+          `).join('')}
+        </div>
+        <button type="button" id="btn-toggle-job-subbar" class="btn btn-secondary btn-sm job-subbar-toggle-btn" onclick="JobsRaceLine.toggleMobileSubbar()">
+          <span data-icon="sliders"></span><span>Machine (${job.progress_percent || 0}%)</span>
+        </button>
       </div>
-      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+      <div id="job-subbar-details" class="job-tab-subbar-details mobile-collapsed">
         <label for="job-detail-machine-select" class="field-hint" style="font-weight:600;">CNC:</label>
-        <select id="job-detail-machine-select" class="select" style="width:auto; min-width:210px; height:28px; font-size:12px;" onchange="JobsRaceLine.onSelectJobMachine('${App.esc(job.job_id)}', this.value)">
+        <select id="job-detail-machine-select" class="select" style="width:auto; min-width:0; max-width:100%; flex:1 1 180px; height:28px; font-size:12px;" onchange="JobsRaceLine.onSelectJobMachine('${App.esc(job.job_id)}', this.value)">
           ${machines.length === 0
             ? `<option value="${App.esc(activeMid)}">${App.esc(job.assigned_machine_name || 'Default CNC')}</option>`
             : machines.map(m => {
@@ -470,6 +484,11 @@ const JobsRaceLine = {
         </span>
       </div>
     `;
+  },
+
+  toggleMobileSubbar() {
+    const det = document.getElementById('job-subbar-details');
+    if (det) det.classList.toggle('mobile-collapsed');
   },
 
   async onSelectJobMachine(jobId, machineId) {
@@ -525,7 +544,12 @@ const JobsRaceLine = {
   refreshJobStripOnly(jobId) {
     const job = App.state.jobs.find(j => j.job_id === jobId || j._id === jobId);
     const el = document.getElementById('job-detail-strip');
-    if (job && el) el.innerHTML = this._renderJobStripHtml(job);
+    if (job && el) {
+      const wasOpen = !document.getElementById('job-subbar-details')?.classList.contains('mobile-collapsed');
+      el.innerHTML = this._renderJobStripHtml(job);
+      if (wasOpen) document.getElementById('job-subbar-details')?.classList.remove('mobile-collapsed');
+      App.hydrateIcons(el);
+    }
     if (job) {
       if (App.state.activeView === 'jobs/detail' && App.state.activeJobId === jobId) {
         const bar = document.getElementById('top-action-bar');

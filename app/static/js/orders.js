@@ -53,14 +53,17 @@ const OrdersView = {
 
     vp.innerHTML = `
       <div class="page-container">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; margin-bottom:20px;">
-          <div>
+        <div class="order-hub-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+              <span class="mode-badge mode-badge-order">Order Management · Customer Intake</span>
+            </div>
             <h1 class="page-h1">PCB Orders</h1>
-            <p class="page-desc">Each PCB design import is tracked as an Order from draft DFM verification through G-code Jobs &amp; multi-sheet production.</p>
+            <p class="page-desc">Manage customer PCB quotes, Gerber verification &amp; DFM checks before batching verified orders into CNC Production Jobs.</p>
           </div>
-          <div style="display:flex; gap:8px; align-items:center;">
-            <input type="search" class="input" style="width:220px;" placeholder="Filter by PCB ID or name..." value="${App.esc(App.state.ordersSearch)}" oninput="OrdersView.setSearch(this.value)">
-            <select class="select" style="width:160px;" onchange="OrdersView.setFilter(this.value)">
+          <div class="filter-bar-row">
+            <input type="search" class="input" placeholder="Filter by PCB ID or name..." value="${App.esc(App.state.ordersSearch)}" oninput="OrdersView.setSearch(this.value)">
+            <select class="select" onchange="OrdersView.setFilter(this.value)">
               <option value="all" ${App.state.ordersFilterStatus === 'all' ? 'selected' : ''}>All Statuses</option>
               ${this.COLUMNS.map(c => `<option value="${c.key}" ${App.state.ordersFilterStatus === c.key ? 'selected' : ''}>${c.label}</option>`).join('')}
             </select>
@@ -301,7 +304,7 @@ const OrdersView = {
     `;
 
     const footerHtml = `
-      <div style="display:flex; gap:8px;">
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
         ${o.status === 'draft' ? `<button type="button" class="btn btn-primary btn-sm" onclick="App.closeModal(); OrderWizard.openResume('${o._id}')">Continue Draft</button>` : ''}
         ${o.status === 'draft' ? `<button type="button" class="btn btn-secondary btn-sm" onclick="OrdersView.cancelOrder('${o._id}', true)">Cancel Order</button>` : ''}
         <button type="button" class="btn btn-danger btn-sm" onclick="OrdersView.deleteOrder('${o._id}')">Delete Order</button>
@@ -340,10 +343,13 @@ const OrdersView = {
 
     vp.innerHTML = `
       <div class="page-container" style="max-width:980px;">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap;">
-          <div>
+        <div class="order-hub-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+              <span class="mode-badge mode-badge-order">Order Management &middot; Batch Dispatch</span>
+            </div>
             <h1 class="page-h1">Create Manufacturing Job</h1>
-            <p class="page-desc">Select Design Verified Orders below. Our A4 Panelizer (<code>gcode_paralel_manufacture.py</code>) will pack units onto 1 or more Sheets, generate CNC G-code packages in buckets, and calculate finalized machining costs.</p>
+            <p class="page-desc">Select Design Verified Orders below. Our A4 Panelizer (<code>gcode_paralel_manufacture.py</code>) packs units onto A4 sheets, generates CNC G-code packages, and calculates finalized machining costs.</p>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" onclick="App.switchView('orders')">
             <span data-icon="arrowLeft"></span><span>Back to Orders</span>
@@ -389,20 +395,20 @@ const OrdersView = {
                 const cost = o.costing || {};
                 const qty = o.pcb_info?.batch?.quantity ?? 1;
                 return `
-                  <label class="card-subtle" style="display:flex; align-items:center; justify-content:space-between; gap:14px; cursor:pointer; padding:10px 14px;">
-                    <div style="display:flex; align-items:center; gap:12px;">
+                  <label class="card-subtle" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; cursor:pointer; padding:10px 14px;">
+                    <div style="display:flex; align-items:center; gap:12px; min-width:0; flex:1 1 240px;">
                       <input type="checkbox" ${App.state.selectedOrderIds.has(o._id) ? 'checked' : ''} onchange="OrdersView.toggleCreateJobSelect('${o._id}', this.checked)">
-                      ${imgSrc ? `<img src="${App.esc(imgSrc)}" alt="${App.esc(o.project_name)}" style="width:76px; height:50px; object-fit:cover; border-radius:6px; border:1px solid var(--border-strong); background:var(--bg-surface);">` : `<div style="width:76px; height:50px; border-radius:6px; border:1px dashed var(--border-strong); display:flex; align-items:center; justify-content:center;" class="field-hint mono">No Img</div>`}
-                      <div>
-                        <div style="font-weight:600; font-size:14px;">${App.esc(o.project_name)}</div>
-                        <div class="mono field-hint">
+                      ${imgSrc ? `<img src="${App.esc(imgSrc)}" alt="${App.esc(o.project_name)}" style="width:76px; height:50px; object-fit:cover; border-radius:6px; border:1px solid var(--border-strong); background:var(--bg-surface); flex-shrink:0;">` : `<div style="width:76px; height:50px; border-radius:6px; border:1px dashed var(--border-strong); display:flex; align-items:center; justify-content:center; flex-shrink:0;" class="field-hint mono">No Img</div>`}
+                      <div style="min-width:0;">
+                        <div style="font-weight:600; font-size:14px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${App.esc(o.project_name)}</div>
+                        <div class="mono field-hint" style="word-break:break-word;">
                           ${App.esc(o.pcb_info?.pcb_id)} &middot; ${qty} pcs &middot;
                           ${o.physical_specs?.dimensions_mm?.width || 50}&times;${o.physical_specs?.dimensions_mm?.height || 50} mm &middot;
                           Mask: ${App.esc(o.visual_specs?.solder_mask_color || 'green')}
                         </div>
                       </div>
                     </div>
-                    <div style="text-align:right;" class="mono">
+                    <div style="text-align:right; margin-left:auto;" class="mono">
                       <div style="font-weight:600; font-size:13px;">${App.esc(cost.symbol || '')}${cost.total_cost || 0}</div>
                       <div class="field-hint">${App.esc(cost.symbol || '')}${cost.unit_cost || 0}/pc rough</div>
                     </div>
@@ -413,7 +419,7 @@ const OrdersView = {
           `}
         </div>
 
-        <div style="display:flex; justify-content:space-between; align-items:center;" id="cj-footer">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;" id="cj-footer">
           ${this._renderCreateJobFooterHtml()}
         </div>
       </div>

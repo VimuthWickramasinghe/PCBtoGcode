@@ -27,9 +27,17 @@ const App = {
   _helpHideTimer: null,
   _activeHelpBtn: null,
 
+  _sidebarOpen: false,
+
   async init() {
     this.hydrateIcons();
     this._initHelpPopover();
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this._sidebarOpen) this.toggleSidebar(false);
+    });
+    window.addEventListener('resize', () => {
+      if (window.innerWidth > 960 && this._sidebarOpen) this.toggleSidebar(false);
+    });
     try {
       const saved = JSON.parse(sessionStorage.getItem('kiblocks_open_job_tabs') || '[]');
       if (Array.isArray(saved)) this.state.openJobTabs = saved.filter(Boolean);
@@ -37,6 +45,15 @@ const App = {
     await Promise.all([this.loadTheme(), this.refreshData()]);
     this.renderJobTabs();
     this.switchView('orders');
+  },
+
+  toggleSidebar(force = null) {
+    const next = (typeof force === 'boolean') ? force : !this._sidebarOpen;
+    this._sidebarOpen = next;
+    const shell = document.getElementById('app-shell');
+    const btn = document.getElementById('mobile-nav-btn');
+    if (shell) shell.classList.toggle('sidebar-open', next);
+    if (btn) btn.setAttribute('aria-expanded', next ? 'true' : 'false');
   },
 
   hydrateIcons(root = document) {
@@ -229,6 +246,7 @@ const App = {
 
   async switchView(viewName, param = null) {
     this.hideHelpPopover();
+    this.toggleSidebar(false);
     if (this.state.activeView === 'orders/new' && viewName !== 'orders/new' && typeof OrderWizard !== 'undefined') {
       await OrderWizard.autoSaveDraftBeforeLeave();
     }
@@ -243,6 +261,31 @@ const App = {
         this._saveOpenJobTabs();
       }
     }
+    const workspaceMode = (viewName === 'jobs' || viewName === 'jobs/detail' || viewName === 'machines' || viewName === 'tooling')
+      ? 'job'
+      : ((viewName === 'account' || viewName === 'backup' || viewName === 'personalization') ? 'system' : 'order');
+    const shell = document.getElementById('app-shell');
+    if (shell) shell.setAttribute('data-workspace-mode', workspaceMode);
+    const modePill = document.getElementById('app-mode-pill');
+    if (modePill) {
+      const modeCfg = {
+        order: { cls: 'mode-badge mode-badge-order', txt: 'ORDER HUB' },
+        job: { cls: 'mode-badge mode-badge-job', txt: 'JOB STUDIO · CNC' },
+        system: { cls: 'mode-badge mode-badge-system', txt: 'SYSTEM' },
+      }[workspaceMode];
+      modePill.className = modeCfg.cls;
+      modePill.textContent = modeCfg.txt;
+    }
+
+    const dock = document.getElementById('mobile-bottom-dock');
+    if (dock) {
+      dock.classList.toggle('hidden', viewName === 'jobs/detail');
+      document.getElementById('dock-orders')?.classList.toggle('active', viewName === 'orders' || viewName === 'orders/create-job');
+      document.getElementById('dock-new-order')?.classList.toggle('active', viewName === 'orders/new');
+      document.getElementById('dock-jobs')?.classList.toggle('active', viewName === 'jobs' || viewName === 'jobs/detail');
+      document.getElementById('dock-machines')?.classList.toggle('active', viewName === 'machines');
+    }
+
     const navKey = viewName.startsWith('orders') ? 'orders' : (viewName === 'jobs/detail' ? '' : viewName);
     document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
     if (navKey) {
@@ -252,11 +295,11 @@ const App = {
     this.renderJobTabs();
 
     const titles = {
-      dashboard: 'Dashboard',
-      orders: 'Orders',
-      'orders/new': 'Orders / Create PCB Order',
-      'orders/create-job': 'Orders / Create Manufacturing Job',
-      jobs: 'Jobs (Race-Line)',
+      dashboard: 'Workshop Overview',
+      orders: 'PCB Orders',
+      'orders/new': 'Create PCB Order',
+      'orders/create-job': 'Create Manufacturing Job',
+      jobs: 'Production Jobs & Race-Line',
       'jobs/detail': `${this.state.activeJobId || 'Job Studio'}`,
       machines: 'CNC Machines & Controllers',
       tooling: 'Tooling, Plan Processors & Routines',

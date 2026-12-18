@@ -139,8 +139,9 @@ const QuotationView = {
 
     container.innerHTML = `
       <div class="page-container" style="max-width:1360px;">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; margin-bottom:20px;">
-          <div>
+        <div class="order-hub-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <span class="mode-badge mode-badge-order" style="margin-bottom:4px;">Order Management · Quoting &amp; Catalog</span>
             <h1 class="page-h1">Cost &amp; Quotation Rules</h1>
             <p class="page-desc">Configure logical per-board &amp; order pricing, enable/disable PCB options &amp; solder mask colors, add custom colors, and switch Service Charge between Percentage (%) and Static Charge.</p>
           </div>

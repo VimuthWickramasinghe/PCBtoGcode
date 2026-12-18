@@ -27,7 +27,7 @@ const AccountBackupView = {
             </div>
             <div class="field-group"><label class="field-label" for="acc-ecad">Default ECAD Tool</label><input id="acc-ecad" class="input" value="${App.esc(acc.default_ecad_tool || 'KiCad')}"></div>
             <div class="field-group"><label class="field-label" for="acc-fab">Default Fabrication Method</label><input id="acc-fab" class="input" value="${App.esc(acc.default_fabrication_method || 'CNC Milling')}"></div>
-            <div class="field-group" style="grid-column:span 2;"><label class="field-label" for="acc-mongo">MongoDB URI (or LocalDocDB)</label><input id="acc-mongo" class="input mono" value="${App.esc(acc.mongo_uri || 'local://storage/data')}"></div>
+            <div class="field-group span-2-desktop"><label class="field-label" for="acc-mongo">MongoDB URI (or LocalDocDB)</label><input id="acc-mongo" class="input mono" value="${App.esc(acc.mongo_uri || 'local://storage/data')}"></div>
           </div>
           <div class="card-subtle mt-4 mono field-hint">
             Active Database Engine: <strong>${App.esc(acc.active_db_backend || 'LocalDocDB')}</strong> &middot; Bucket Store: <strong>${App.esc(acc.bucket_backend || 'local://storage/buckets')}</strong>

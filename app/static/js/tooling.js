@@ -147,15 +147,16 @@ window.ToolingView = {
 
     vp.innerHTML = `
       <div class="page-container">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:14px; flex-wrap:wrap;">
-          <div>
+        <div class="job-console-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <span class="mode-badge mode-badge-job" style="margin-bottom:4px;">Job Processing · CAM Tooling &amp; Plans</span>
             <h1 class="page-h1">Tooling, Plan Processors &amp; Routines</h1>
             <p class="page-desc">Configure CNC cutting tools per machine, customize stage execution order (Plan Processors), and build custom Dispatch routines.</p>
           </div>
-          <div class="segmented" role="tablist" aria-label="Tooling and Process Tabs">
-            <button type="button" class="seg-btn ${this.activeTab === 'tools' ? 'active' : ''}" onclick="ToolingView.switchTab('tools')">Tools &amp; Machine Assign (${tools.length})</button>
-            <button type="button" class="seg-btn ${this.activeTab === 'plans' ? 'active' : ''}" onclick="ToolingView.switchTab('plans')">Plan Processors (${plans.length})</button>
-            <button type="button" class="seg-btn ${this.activeTab === 'routines' ? 'active' : ''}" onclick="ToolingView.switchTab('routines')">Dispatch Routines (${routines.length})</button>
+          <div class="segmented" style="background:rgba(7,11,20,0.75); border-color:rgba(34,211,238,0.32);" role="tablist" aria-label="Tooling and Process Tabs">
+            <button type="button" class="seg-btn ${this.activeTab === 'tools' ? 'active' : ''}" onclick="ToolingView.switchTab('tools')">Tools (${tools.length})</button>
+            <button type="button" class="seg-btn ${this.activeTab === 'plans' ? 'active' : ''}" onclick="ToolingView.switchTab('plans')">Plans (${plans.length})</button>
+            <button type="button" class="seg-btn ${this.activeTab === 'routines' ? 'active' : ''}" onclick="ToolingView.switchTab('routines')">Routines (${routines.length})</button>
           </div>
         </div>
 
@@ -491,7 +492,7 @@ window.ToolingView = {
     const stages = p.stages || [];
 
     return `
-      <div class="grid-2" style="grid-template-columns: 300px 1fr; gap:16px; align-items:start;">
+      <div class="split-sidebar-main">
         <div class="card" style="display:flex; flex-direction:column; gap:10px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:14px;">Saved Plan Processors</span>
@@ -548,7 +549,7 @@ window.ToolingView = {
             <div style="display:flex; flex-direction:column; gap:8px;">
               ${stages.map((st, idx) => `
                 <div class="card-subtle" style="padding:10px 12px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; ${st.enabled === false ? 'opacity:0.55;' : ''}">
-                  <div style="display:flex; align-items:center; gap:10px; min-width:240px; flex:1;">
+                  <div style="display:flex; align-items:center; gap:10px; min-width:0; flex:1 1 200px;">
                     <span class="pill ${st.enabled === false ? 'pill-draft' : 'pill-in_production'} mono">#${idx + 1}</span>
                     <input type="checkbox" ${st.enabled !== false ? 'checked' : ''} title="Enable or Skip stage" onchange="ToolingView.togglePlanStage(${idx}, this.checked)">
                     <div>
@@ -677,7 +678,7 @@ window.ToolingView = {
     const previewGcode = r.use_raw_gcode ? (r.gcode || '') : this._compileStepsPreview(r.steps || [], r.name || 'Custom Routine');
 
     return `
-      <div class="grid-2" style="grid-template-columns: 300px 1fr; gap:16px; align-items:start;">
+      <div class="split-sidebar-main">
         <div class="card" style="display:flex; flex-direction:column; gap:10px;">
           <div style="display:flex; justify-content:space-between; align-items:center;">
             <span style="font-weight:700; font-size:14px;">Saved Routines</span>
@@ -791,9 +792,9 @@ window.ToolingView = {
     } else if (st.type === 'dwell') {
       inputsHtml = `<label class="field-hint">Seconds</label><input type="number" step="0.5" class="input mono" style="width:76px; height:28px;" value="${p.seconds ?? 1}" onchange="ToolingView.updateStepParam(${idx}, 'seconds', Number(this.value))">`;
     } else if (st.type === 'pause_m0') {
-      inputsHtml = `<input class="input" style="height:28px; min-width:220px;" value="${App.esc(p.message || '')}" placeholder="Prompt message" onchange="ToolingView.updateStepParam(${idx}, 'message', this.value)">`;
+      inputsHtml = `<input class="input" style="height:28px; min-width:0; width:100%; max-width:340px; flex:1 1 180px;" value="${App.esc(p.message || '')}" placeholder="Prompt message" onchange="ToolingView.updateStepParam(${idx}, 'message', this.value)">`;
     } else if (st.type === 'raw_gcode') {
-      inputsHtml = `<input class="input mono" style="height:28px; min-width:220px;" value="${App.esc(p.code || '')}" placeholder="G-code line" onchange="ToolingView.updateStepParam(${idx}, 'code', this.value)">`;
+      inputsHtml = `<input class="input mono" style="height:28px; min-width:0; width:100%; max-width:340px; flex:1 1 180px;" value="${App.esc(p.code || '')}" placeholder="G-code line" onchange="ToolingView.updateStepParam(${idx}, 'code', this.value)">`;
     }
 
     return `

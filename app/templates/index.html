@@ -2,53 +2,62 @@
 <html lang="en" class="light">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>KiBlocks PCBFab — Gerber to G-Code CAM Studio</title>
   <link rel="icon" type="image/svg+xml" href="/static/img/logo-mark.svg">
   <link rel="stylesheet" href="/static/css/tokens.css">
   <link rel="stylesheet" href="/static/css/notion.css">
 </head>
 <body>
-  <div class="app-shell">
-    <!-- Left Sidebar -->
-    <aside class="sidebar" aria-label="Primary Navigation">
+  <div id="app-shell" class="app-shell" data-workspace-mode="order">
+    <div id="sidebar-backdrop" class="sidebar-backdrop" onclick="App.toggleSidebar(false)" aria-hidden="true"></div>
+
+    <!-- Left Sidebar (Desktop Rail / Mobile Slide-Over Drawer) -->
+    <aside id="app-sidebar" class="sidebar" aria-label="Primary Navigation">
       <div>
         <div class="brand-header">
-          <div class="brand-mark">
-            <img src="/static/img/logo-mark.svg" alt="KiBlocks PCBFab logo" class="brand-logo-img">
+          <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+            <div class="brand-mark">
+              <img src="/static/img/logo-mark.svg" alt="KiBlocks PCBFab logo" class="brand-logo-img">
+            </div>
+            <div style="min-width:0;">
+              <div class="brand-title">KiBlocks PCBFab</div>
+              <div class="brand-sub">Orders &amp; CNC Studio</div>
+            </div>
           </div>
-          <div>
-            <div class="brand-title">KiBlocks PCBFab</div>
-            <div class="brand-sub">Gerber &amp; CNC Studio</div>
-          </div>
+          <button type="button" id="mobile-sidebar-close" class="btn btn-ghost btn-sm mobile-only-btn" onclick="App.toggleSidebar(false)" aria-label="Close navigation menu">
+            <span data-icon="close"></span>
+          </button>
         </div>
 
         <nav id="sidebar-nav">
-          <div class="nav-section-label">Workspace</div>
+          <div class="nav-section-label nav-section-order">Order Management</div>
           <button type="button" class="nav-item" id="nav-dashboard" onclick="App.switchView('dashboard')">
-            <span class="nav-item-left"><span data-icon="dashboard"></span><span>Dashboard</span></span>
+            <span class="nav-item-left"><span data-icon="dashboard"></span><span>Overview</span></span>
           </button>
           <button type="button" class="nav-item active" id="nav-orders" onclick="App.switchView('orders')">
-            <span class="nav-item-left"><span data-icon="orders"></span><span>Orders</span></span>
+            <span class="nav-item-left"><span data-icon="orders"></span><span>Orders Hub</span></span>
             <span class="nav-count" id="nav-orders-count">0</span>
-          </button>
-          <button type="button" class="nav-item" id="nav-jobs" onclick="App.switchView('jobs')">
-            <span class="nav-item-left"><span data-icon="jobs"></span><span>Jobs</span></span>
-            <span class="nav-count" id="nav-jobs-count">0</span>
-          </button>
-          <div id="sidebar-open-jobs" class="sidebar-open-jobs hidden"></div>
-
-          <div class="nav-section-label">Configuration</div>
-          <button type="button" class="nav-item" id="nav-machines" onclick="App.switchView('machines')">
-            <span class="nav-item-left"><span data-icon="machines"></span><span>Machines</span></span>
-            <span class="nav-count" id="nav-machines-count">1</span>
-          </button>
-          <button type="button" class="nav-item" id="nav-tooling" onclick="App.switchView('tooling')">
-            <span class="nav-item-left"><span data-icon="tooling"></span><span>Tooling &amp; Process</span></span>
           </button>
           <button type="button" class="nav-item" id="nav-quotation" onclick="App.switchView('quotation')">
             <span class="nav-item-left"><span data-icon="cost"></span><span>Cost &amp; Quotation</span></span>
           </button>
+
+          <div class="nav-section-label nav-section-job">Job Processing · CNC</div>
+          <button type="button" class="nav-item" id="nav-jobs" onclick="App.switchView('jobs')">
+            <span class="nav-item-left"><span data-icon="jobs"></span><span>Production Jobs</span></span>
+            <span class="nav-count" id="nav-jobs-count">0</span>
+          </button>
+          <div id="sidebar-open-jobs" class="sidebar-open-jobs hidden"></div>
+          <button type="button" class="nav-item" id="nav-machines" onclick="App.switchView('machines')">
+            <span class="nav-item-left"><span data-icon="machines"></span><span>CNC Machines</span></span>
+            <span class="nav-count" id="nav-machines-count">1</span>
+          </button>
+          <button type="button" class="nav-item" id="nav-tooling" onclick="App.switchView('tooling')">
+            <span class="nav-item-left"><span data-icon="tooling"></span><span>Tooling &amp; Plans</span></span>
+          </button>
+
+          <div class="nav-section-label">System</div>
           <button type="button" class="nav-item" id="nav-account" onclick="App.switchView('account')">
             <span class="nav-item-left"><span data-icon="account"></span><span>Account Config</span></span>
           </button>
@@ -71,6 +80,10 @@
     <main class="main-pane">
       <header class="topbar">
         <div class="topbar-title-group">
+          <button type="button" id="mobile-nav-btn" class="btn btn-ghost btn-sm mobile-menu-btn" onclick="App.toggleSidebar()" aria-label="Open navigation menu" aria-expanded="false" aria-controls="app-sidebar">
+            <span data-icon="menu"></span>
+          </button>
+          <span id="app-mode-pill" class="mode-badge mode-badge-order">ORDER HUB</span>
           <h2 class="topbar-title" id="top-title">Orders</h2>
         </div>
         <div class="topbar-actions" id="top-action-bar"></div>
@@ -78,6 +91,22 @@
       <div id="workspace-job-tabs" class="workspace-job-tabs hidden" role="tablist" aria-label="Selected Job Tabs"></div>
 
       <div class="viewport" id="app-viewport"></div>
+
+      <!-- Mobile Quick Mode Switcher Dock -->
+      <nav id="mobile-bottom-dock" class="mobile-bottom-dock" aria-label="Mobile Quick Navigation">
+        <button type="button" class="dock-btn active" id="dock-orders" onclick="App.switchView('orders')">
+          <span data-icon="orders"></span><span>Orders</span>
+        </button>
+        <button type="button" class="dock-btn" id="dock-new-order" onclick="OrderWizard.startNew()">
+          <span data-icon="plus"></span><span>New PCB</span>
+        </button>
+        <button type="button" class="dock-btn" id="dock-jobs" onclick="App.switchView('jobs')">
+          <span data-icon="jobs"></span><span>Job Studio</span>
+        </button>
+        <button type="button" class="dock-btn" id="dock-machines" onclick="App.switchView('machines')">
+          <span data-icon="machines"></span><span>Machines</span>
+        </button>
+      </nav>
     </main>
   </div>
 

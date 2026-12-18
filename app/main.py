@@ -3150,7 +3150,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
         cnc_paths = {
             "/api/macros_save", "/api/macros_run", "/api/heightmap_scan", "/api/heightmap_scan/abort",
             "/api/heightmap/select", "/api/heightmap/save", "/api/heightmap/delete",
-            "/api/heightmap/probe_test", "/api/gcode/apply_heightmap", "/api/gcode/relevel_all", "/api/gcode/inspect",
+            "/api/heightmap/probe_test", "/api/gcode/apply_heightmap", "/api/gcode/relevel_all", "/api/gcode/inspect", "/api/gcode/extract_region",
             "/api/fluidnc_cmd", "/api/fluidnc_error_clear", "/api/ui_config", "/api/board_alignment_save", "/api/board_alignment_probe",
             "/api/cnc_connect", "/api/fluidnc_stream_start", "/api/fluidnc_stream_action",
             "/api/fluidnc_stream", "/api/printer_config", "/api/printer_test",
@@ -3349,6 +3349,66 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     "leveled_bucket_url": lev_res.get("bucket_url", ""),
                     "leveled_meta": lev_res.get("meta") or {},
                     "heightmap": {k: v for k, v in hm.items() if k not in ("points", "z_matrix", "dz_matrix")},
+                })
+                return True
+
+            if path == "/api/gcode/extract_region":
+                br, rm_mdoc = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                fname = os.path.basename(req_data.get("filename", ""))
+                inline_src = req_data.get("gcode", "")
+                flat_txt = inline_src if (isinstance(inline_src, str) and inline_src.strip()) else ""
+                if not flat_txt and fname:
+                    flat_p, _ = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id or None, prefer_leveled=False)
+                    if not flat_p or not os.path.isfile(flat_p):
+                        self._send_json(404, {"success": False, "error": f"Flat G-code file '{fname}' not found."})
+                        return True
+                    with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
+                        flat_txt = gf.read()
+                if not flat_txt:
+                    self._send_json(400, {"success": False, "error": "Source filename or G-code text is required."})
+                    return True
+
+                reg = mod.extract_region_gcode(
+                    flat_txt,
+                    x_min=float(req_data.get("x_min", 0.0)),
+                    x_max=float(req_data.get("x_max", 50.0)),
+                    y_min=float(req_data.get("y_min", 0.0)),
+                    y_max=float(req_data.get("y_max", 50.0)),
+                    margin=float(req_data.get("margin", 0.5)),
+                    mode=str(req_data.get("mode", "clip")),
+                    z_offset_mm=float(req_data.get("z_offset_mm", 0.0)),
+                    feed_override=(float(req_data["feed_override"]) if req_data.get("feed_override") not in (None, "", 0, "0") else None),
+                    passes=int(req_data.get("passes", 1)),
+                    skip_m0=bool(req_data.get("skip_m0", False)),
+                    source_filename=fname,
+                    park_x=float((((rm_mdoc or getattr(br, "profile", None) or {}).get("work_area") or {}).get("bed_travel_x_mm", 275.0))),
+                )
+                out_gcode = reg["gcode"]
+                hm_applied = False
+                hm_id_used = ""
+                if bool(req_data.get("apply_heightmap", False)) and not reg["stats"]["empty"]:
+                    hm = _resolve_active_heightmap(
+                        mod,
+                        bucket_fs,
+                        hm_id=str(req_data.get("heightmap_id") or "").strip() or None,
+                        machine_id=br.machine_id,
+                        job_id=job_id or None,
+                    )
+                    if _has_valid_heightmap_points(hm):
+                        al = mod.load_board_alignment() if hasattr(mod, "load_board_alignment") else None
+                        res_hm = mod.transform_gcode_with_heightmap(out_gcode, hm, alignment_data=al, source_filename=fname)
+                        out_gcode = res_hm["gcode"]
+                        hm_applied = bool(res_hm.get("applied"))
+                        hm_id_used = (res_hm.get("stats") or {}).get("heightmap_id", "")
+
+                self._send_json(200, {
+                    "success": True,
+                    "filename": fname,
+                    "gcode": out_gcode,
+                    "flat_gcode": reg["gcode"],
+                    "leveled_applied": hm_applied,
+                    "heightmap_id": hm_id_used,
+                    "stats": reg["stats"],
                 })
                 return True
 

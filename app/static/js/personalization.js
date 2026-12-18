@@ -92,7 +92,7 @@ const PersonalizationView = {
         <div class="card">
           <h3 style="margin:0 0 12px 0; font-size:15px; font-weight:600;">Theme Presets (Save, Export &amp; Import JSON)</h3>
           <div style="display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px;">
-            <input id="preset-name-input" type="text" class="input" style="width:220px;" placeholder="New preset name...">
+            <input id="preset-name-input" type="text" class="input" style="flex:1 1 180px; max-width:260px;" placeholder="New preset name...">
             <button type="button" class="btn btn-primary" onclick="PersonalizationView.saveAsPreset()">Save Current as Preset</button>
             <button type="button" class="btn btn-secondary" onclick="PersonalizationView.exportPreset()">
               <span data-icon="download"></span><span>Export JSON</span>
@@ -105,7 +105,7 @@ const PersonalizationView = {
           ${presets.length === 0 ? `<p class="field-hint">No saved presets yet.</p>` : `
             <div style="display:flex; flex-direction:column; gap:6px;">
               ${presets.map((p, idx) => `
-                <div class="card-subtle" style="display:flex; justify-content:space-between; align-items:center; padding:8px 12px;">
+                <div class="card-subtle" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 12px;">
                   <div><strong>${App.esc(p.name)}</strong> <span class="mono field-hint">(${App.esc(p.theme_mode)})</span></div>
                   <div style="display:flex; gap:6px;">
                     <button type="button" class="btn btn-secondary btn-sm" onclick="PersonalizationView.applyPreset(${idx})">Apply</button>

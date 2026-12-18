@@ -5366,20 +5366,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <span class="text-xs font-mono bg-slate-800/90 text-slate-300 border border-slate-700/70 px-2.5 py-0.5 rounded-md">Front Half: {front_cnt} | Back Half: {back_cnt}</span>
               {pin_pill}{edge_pill}
             </div>
-            <div class="inline-flex rounded-lg bg-[#0a0e17] p-1 border border-slate-800" role="group" aria-label="Sheet Side View">
+            <div class="inline-flex flex-wrap max-w-full gap-1 rounded-lg bg-[#0a0e17] p-1 border border-slate-800" role="group" aria-label="Sheet Side View">
               <button type="button" onclick="setSheetSide({s_num}, 'top')" id="sheet-side-{s_num}-top" aria-pressed="true"
-                      class="sheet-side-btn-{s_num} px-3 py-1 text-xs font-semibold rounded-md bg-blue-600 text-white transition cursor-pointer">
+                      class="sheet-side-btn-{s_num} px-2.5 sm:px-3 py-1 text-xs font-semibold rounded-md bg-blue-600 text-white transition cursor-pointer">
                 Front Side (Top Copper)
               </button>
               <button type="button" onclick="setSheetSide({s_num}, 'back')" id="sheet-side-{s_num}-back" aria-pressed="false"
-                      class="sheet-side-btn-{s_num} px-3 py-1 text-xs font-semibold rounded-md text-slate-400 hover:text-white transition cursor-pointer">
-                Back Side (Mirrored Y-Flip &bull; Upright Text)
+                      class="sheet-side-btn-{s_num} px-2.5 sm:px-3 py-1 text-xs font-semibold rounded-md text-slate-400 hover:text-white transition cursor-pointer">
+                Back Side (Mirrored Y-Flip)
               </button>
             </div>
           </div>
 
-          <div class="blueprint-stage p-4 rounded-xl border border-slate-800 flex justify-center items-center overflow-auto min-h-[420px]">
-            <img id="sheet-img-{s_num}" src="{img_prefix}Sheet{s_num:02d}_Overview_Panel_Blueprint.svg?v={svg_v}" alt="Sheet {s_num} Manufacturing Blueprint" class="sheet-preview-img max-h-[760px] w-auto object-contain rounded transition-all">
+          <div class="blueprint-stage p-2.5 sm:p-4 rounded-xl border border-slate-800 flex justify-center items-center overflow-auto min-h-[250px] sm:min-h-[420px]">
+            <img id="sheet-img-{s_num}" src="{img_prefix}Sheet{s_num:02d}_Overview_Panel_Blueprint.svg?v={svg_v}" alt="Sheet {s_num} Manufacturing Blueprint" class="sheet-preview-img max-h-[380px] sm:max-h-[760px] max-w-full w-auto object-contain rounded transition-all">
           </div>
 
           <div class="mt-5 overflow-x-auto rounded-xl border border-slate-800/90 bg-[#0b0f19]">
@@ -5481,7 +5481,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 <html lang="en" class="dark scroll-smooth">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <title>PCB CAM &amp; Dual-Sided CNC Inspection Studio</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -5515,7 +5515,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       color: var(--text-primary);
       font-family: 'IBM Plex Sans', system-ui, -apple-system, sans-serif;
       -webkit-font-smoothing: antialiased;
+      overflow-x: hidden;
     }}
+    .no-scrollbar::-webkit-scrollbar {{ display: none; }}
+    .no-scrollbar {{ -ms-overflow-style: none; scrollbar-width: none; }}
     .font-mono, code {{
       font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
     }}
@@ -5547,9 +5550,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       color: #f8fafc;
     }}
     .nav-tab.active {{
-      background: rgba(59, 130, 246, 0.16);
-      color: #93c5fd;
-      border-color: rgba(59, 130, 246, 0.45);
+      background: rgba(6, 182, 212, 0.16);
+      color: #67e8f9;
+      border-color: rgba(34, 211, 238, 0.45);
+    }}
+    @media (max-width: 768px) {{
+      .nav-tab {{ min-height: 36px; padding-left: 0.65rem; padding-right: 0.65rem; }}
+      .svg-container svg, .svg-container img {{ max-height: 340px; }}
+      .jog-step-btn {{ min-height: 34px; }}
     }}
     #ui-tooltip {{
       position: fixed;
@@ -8059,19 +8067,45 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         zoomLivePreview(2.2, e.clientX - rect.left, e.clientY - rect.top);
       }});
 
+      const livePts = new Map();
+      let livePinch = null;
+
       canvas.addEventListener('pointerdown', (e) => {{
         try {{ canvas.setPointerCapture(e.pointerId); }} catch (_) {{}}
-        liveStreamState.view.dragging = true;
-        liveStreamState.view.lastX = e.clientX;
-        liveStreamState.view.lastY = e.clientY;
-        canvas.classList.add('cursor-grabbing');
+        livePts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (livePts.size >= 2) {{
+          const arr = Array.from(livePts.values());
+          livePinch = {{
+            dist: Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y)),
+          }};
+          liveStreamState.view.dragging = false;
+        }} else {{
+          livePinch = null;
+          liveStreamState.view.dragging = true;
+          liveStreamState.view.lastX = e.clientX;
+          liveStreamState.view.lastY = e.clientY;
+          canvas.classList.add('cursor-grabbing');
+        }}
       }});
 
       canvas.addEventListener('pointermove', (e) => {{
         const rect = canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
+        if (livePts.has(e.pointerId)) livePts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
         const v = liveStreamState.view;
+        if (livePts.size >= 2 && livePinch) {{
+          const arr = Array.from(livePts.values());
+          const newDist = Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y));
+          const ratio = newDist / livePinch.dist;
+          const midX = (arr[0].x + arr[1].x) * 0.5 - rect.left;
+          const midY = (arr[0].y + arr[1].y) * 0.5 - rect.top;
+          if (Math.abs(ratio - 1.0) > 0.01) {{
+            zoomLivePreview(ratio, midX, midY);
+            livePinch.dist = newDist;
+          }}
+          return;
+        }}
         if (v.scale > 0) {{
           const mmX = (mx - v.ox) / v.scale;
           const mmY = (v.oy - my) / v.scale;
@@ -8093,7 +8127,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         drawLiveStreamCanvas();
       }});
 
-      const endDrag = () => {{
+      const endDrag = (e) => {{
+        if (e && livePts.has(e.pointerId)) livePts.delete(e.pointerId);
+        if (livePts.size < 2) livePinch = null;
         liveStreamState.view.dragging = false;
         canvas.classList.remove('cursor-grabbing');
       }};
@@ -8412,6 +8448,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       syncLiveDoneButton();
+      if (typeof syncRegionMillStreamStatus === 'function') syncRegionMillStreamStatus();
 
       // Toggle Dispatch Stop Stream button
       const stopBtn = document.getElementById('btn-dispatch-stop-stream');
@@ -10546,45 +10583,78 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         zoomGCodeView(2.2, e.clientX - rect.left, e.clientY - rect.top);
       }});
 
-      canvas.addEventListener('mousedown', (e) => {{
-        gcodeViewerState.dragging = true;
-        gcodeViewerState.dragMode = (gcodeViewerState.viewMode === '3d' && e.button === 0 && !e.shiftKey) ? 'orbit' : 'pan';
-        gcodeViewerState.lastMouse = {{ x: e.clientX, y: e.clientY }};
+      canvas.style.touchAction = 'none';
+      const gvPts = new Map();
+      let gvPinch = null;
+
+      canvas.addEventListener('pointerdown', (e) => {{
+        try {{ canvas.setPointerCapture(e.pointerId); }} catch (_) {{}}
+        gvPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (gvPts.size >= 2) {{
+          const arr = Array.from(gvPts.values());
+          gvPinch = {{ dist: Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y)) }};
+          gcodeViewerState.dragging = false;
+        }} else {{
+          gvPinch = null;
+          gcodeViewerState.dragging = true;
+          gcodeViewerState.dragMode = (gcodeViewerState.viewMode === '3d' && e.button === 0 && !e.shiftKey) ? 'orbit' : 'pan';
+          gcodeViewerState.lastMouse = {{ x: e.clientX, y: e.clientY }};
+        }}
       }});
-      canvas.addEventListener('mousemove', (e) => {{
+      canvas.addEventListener('pointermove', (e) => {{
+        const rect = canvas.getBoundingClientRect();
+        if (gvPts.has(e.pointerId)) gvPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (gvPts.size >= 2 && gvPinch) {{
+          const arr = Array.from(gvPts.values());
+          const newDist = Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y));
+          const ratio = newDist / gvPinch.dist;
+          const midX = (arr[0].x + arr[1].x) * 0.5 - rect.left;
+          const midY = (arr[0].y + arr[1].y) * 0.5 - rect.top;
+          if (Math.abs(ratio - 1.0) > 0.01) {{
+            zoomGCodeView(ratio, midX, midY);
+            gvPinch.dist = newDist;
+          }}
+          return;
+        }}
+        if (gcodeViewerState.dragging) {{
+          const dx = e.clientX - gcodeViewerState.lastMouse.x;
+          const dy = e.clientY - gcodeViewerState.lastMouse.y;
+          gcodeViewerState.lastMouse = {{ x: e.clientX, y: e.clientY }};
+          if (gcodeViewerState.viewMode === '3d' && gcodeViewerState.dragMode === 'orbit') {{
+            gcodeViewerState.cam3d.yaw += dx * 0.008;
+            gcodeViewerState.cam3d.pitch = Math.max(0.05, Math.min(Math.PI / 2 - 0.02, gcodeViewerState.cam3d.pitch + dy * 0.008));
+          }} else if (gcodeViewerState.viewMode === '3d') {{
+            gcodeViewerState.cam3d.panX += dx;
+            gcodeViewerState.cam3d.panY += dy;
+          }} else {{
+            gcodeViewerState.view.ox += dx;
+            gcodeViewerState.view.oy += dy;
+          }}
+          renderGCodeCanvas();
+          return;
+        }}
         const xyLbl = document.getElementById('gv-cursor-mm');
         if (!xyLbl) return;
         if (gcodeViewerState.viewMode === '2d' && gcodeViewerState.view.scale > 0) {{
-          const rect = canvas.getBoundingClientRect();
           const mx = (e.clientX - rect.left - gcodeViewerState.view.ox) / gcodeViewerState.view.scale;
           const my = (gcodeViewerState.view.oy - (e.clientY - rect.top)) / gcodeViewerState.view.scale;
           xyLbl.textContent = `X:${{mx.toFixed(2)}} Y:${{my.toFixed(2)}} mm`;
         }} else {{
-          xyLbl.textContent = 'Drag: Orbit · Shift+Drag: Pan · Wheel: Zoom';
+          xyLbl.textContent = 'Drag/Touch: Orbit · Pinch/Wheel: Zoom';
         }}
       }});
-      canvas.addEventListener('mouseleave', () => {{
+      const endGvPointer = (e) => {{
+        if (e && gvPts.has(e.pointerId)) gvPts.delete(e.pointerId);
+        if (gvPts.size < 2) gvPinch = null;
+        gcodeViewerState.dragging = false;
+      }};
+      canvas.addEventListener('pointerup', endGvPointer);
+      canvas.addEventListener('pointercancel', endGvPointer);
+      canvas.addEventListener('pointerleave', () => {{
+        endGvPointer(null);
         const xyLbl = document.getElementById('gv-cursor-mm');
-        if (xyLbl) xyLbl.textContent = 'Wheel: Zoom · Drag: Pan · DblClick: 2.2x';
+        if (xyLbl) xyLbl.textContent = 'Wheel/Pinch: Zoom · Drag: Pan';
       }});
-      window.addEventListener('mousemove', (e) => {{
-        if (!gcodeViewerState.dragging) return;
-        const dx = e.clientX - gcodeViewerState.lastMouse.x;
-        const dy = e.clientY - gcodeViewerState.lastMouse.y;
-        gcodeViewerState.lastMouse = {{ x: e.clientX, y: e.clientY }};
-        if (gcodeViewerState.viewMode === '3d' && gcodeViewerState.dragMode === 'orbit') {{
-          gcodeViewerState.cam3d.yaw += dx * 0.008;
-          gcodeViewerState.cam3d.pitch = Math.max(0.05, Math.min(Math.PI / 2 - 0.02, gcodeViewerState.cam3d.pitch + dy * 0.008));
-        }} else if (gcodeViewerState.viewMode === '3d') {{
-          gcodeViewerState.cam3d.panX += dx;
-          gcodeViewerState.cam3d.panY += dy;
-        }} else {{
-          gcodeViewerState.view.ox += dx;
-          gcodeViewerState.view.oy += dy;
-        }}
-        renderGCodeCanvas();
-      }});
-      window.addEventListener('mouseup', () => {{ gcodeViewerState.dragging = false; }});
     }}
 
     // Shared Zoom & Drag-Pan Controller for SVG Preview Stages (Gerber / Units / CNC Bed)
@@ -10596,7 +10666,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       st.img.style.transformOrigin = 'center center';
       st.img.style.transform = `translate(${{st.tx.toFixed(1)}}px, ${{st.ty.toFixed(1)}}px) scale(${{st.scale.toFixed(3)}})`;
       if (st.badge) st.badge.textContent = `${{st.scale >= 10 ? st.scale.toFixed(0) : st.scale.toFixed(1)}}x`;
-      if (st.stage) st.stage.style.cursor = st.scale > 1.02 ? 'grab' : 'default';
+      if (st.stage) {{
+        st.stage.style.cursor = st.scale > 1.02 ? 'grab' : 'default';
+        st.stage.style.touchAction = st.scale > 1.02 ? 'none' : 'pan-y';
+      }}
     }}
 
     function svgStageZoom(key, factor) {{
@@ -10651,16 +10724,40 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           else svgStageZoom(key, 2.5);
         }});
 
-        stage.addEventListener('mousedown', (e) => {{
-          if (e.target.closest('button') || st.scale <= 1.02) return;
-          e.preventDefault();
-          st.dragging = true;
-          st.lx = e.clientX;
-          st.ly = e.clientY;
-          stage.style.cursor = 'grabbing';
+        const stagePts = new Map();
+        let stagePinch = null;
+        stage.style.touchAction = 'pan-y';
+
+        stage.addEventListener('pointerdown', (e) => {{
+          if (e.target.closest('button')) return;
+          stagePts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+          if (stagePts.size >= 2) {{
+            try {{ stage.setPointerCapture(e.pointerId); }} catch (_) {{}}
+            const arr = Array.from(stagePts.values());
+            stagePinch = {{ dist: Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y)) }};
+            st.dragging = false;
+          }} else if (st.scale > 1.02) {{
+            try {{ stage.setPointerCapture(e.pointerId); }} catch (_) {{}}
+            e.preventDefault();
+            st.dragging = true;
+            st.lx = e.clientX;
+            st.ly = e.clientY;
+            stage.style.cursor = 'grabbing';
+          }}
         }});
 
-        window.addEventListener('mousemove', (e) => {{
+        stage.addEventListener('pointermove', (e) => {{
+          if (stagePts.has(e.pointerId)) stagePts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+          if (stagePts.size >= 2 && stagePinch) {{
+            const arr = Array.from(stagePts.values());
+            const newDist = Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y));
+            const ratio = newDist / stagePinch.dist;
+            if (Math.abs(ratio - 1.0) > 0.015) {{
+              svgStageZoom(key, ratio);
+              stagePinch.dist = newDist;
+            }}
+            return;
+          }}
           if (!st.dragging) return;
           st.tx += e.clientX - st.lx;
           st.ty += e.clientY - st.ly;
@@ -10669,11 +10766,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           _applySvgStageTransform(key);
         }});
 
-        window.addEventListener('mouseup', () => {{
+        const endStagePointer = (e) => {{
+          if (e && stagePts.has(e.pointerId)) stagePts.delete(e.pointerId);
+          if (stagePts.size < 2) stagePinch = null;
           if (!st.dragging) return;
           st.dragging = false;
           _applySvgStageTransform(key);
-        }});
+        }};
+        stage.addEventListener('pointerup', endStagePointer);
+        stage.addEventListener('pointercancel', endStagePointer);
       }});
     }}
 
@@ -10970,6 +11071,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
       }});
       _saveCamInspectPrefs();
+      if (resolvedId === 'section-region-mill' && typeof onRegionMillTabShown === 'function') {{
+        onRegionMillTabShown();
+      }}
     }}
 
     // -------------------------------------------------------------------
@@ -13602,34 +13706,47 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ? (typeof liveHmModalState !== 'undefined' && liveHmModalState.viewMode === '3d')
         : (hmViewMode === '3d');
 
-      canvas.addEventListener('mousedown', (e) => {{
+      const hmPts = new Map();
+      let hmPinch = null;
+
+      canvas.addEventListener('pointerdown', (e) => {{
         if (!is3dActive()) return;
-        dragging = true;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        canvas.style.cursor = 'grabbing';
-      }});
-
-      window.addEventListener('mousemove', (e) => {{
-        if (!dragging) return;
-        const dx = e.clientX - lastX;
-        const dy = e.clientY - lastY;
-        lastX = e.clientX;
-        lastY = e.clientY;
-        hm3dCamera.yaw += dx * 0.01;
-        hm3dCamera.pitch = Math.max(0.12, Math.min(1.48, hm3dCamera.pitch + dy * 0.01));
-        redrawActive();
-      }});
-
-      window.addEventListener('mouseup', () => {{
-        if (dragging) {{
+        try {{ canvas.setPointerCapture(e.pointerId); }} catch (_) {{}}
+        hmPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (hmPts.size >= 2) {{
+          const arr = Array.from(hmPts.values());
+          hmPinch = {{ dist: Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y)) }};
           dragging = false;
-          canvas.style.cursor = is3dActive() ? 'grab' : '';
+        }} else {{
+          hmPinch = null;
+          dragging = true;
+          lastX = e.clientX;
+          lastY = e.clientY;
+          canvas.style.cursor = 'grabbing';
         }}
       }});
 
-      canvas.addEventListener('mousemove', (e) => {{
-        if (dragging || !is3dActive()) return;
+      canvas.addEventListener('pointermove', (e) => {{
+        if (!is3dActive()) return;
+        if (hmPts.has(e.pointerId)) hmPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (hmPts.size >= 2 && hmPinch) {{
+          const arr = Array.from(hmPts.values());
+          const newDist = Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y));
+          hm3dCamera.zoom = Math.max(0.55, Math.min(2.6, hm3dCamera.zoom * (newDist / hmPinch.dist)));
+          hmPinch.dist = newDist;
+          redrawActive();
+          return;
+        }}
+        if (dragging) {{
+          const dx = e.clientX - lastX;
+          const dy = e.clientY - lastY;
+          lastX = e.clientX;
+          lastY = e.clientY;
+          hm3dCamera.yaw += dx * 0.01;
+          hm3dCamera.pitch = Math.max(0.12, Math.min(1.48, hm3dCamera.pitch + dy * 0.01));
+          redrawActive();
+          return;
+        }}
         const rect = canvas.getBoundingClientRect();
         canvas._hmHoverPt = {{
           x: (e.clientX - rect.left) * (canvas.width / Math.max(1, rect.width)),
@@ -13639,7 +13756,18 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         redrawActive();
       }});
 
-      canvas.addEventListener('mouseleave', () => {{
+      const endHmPointer = (e) => {{
+        if (e && hmPts.has(e.pointerId)) hmPts.delete(e.pointerId);
+        if (hmPts.size < 2) hmPinch = null;
+        if (dragging) {{
+          dragging = false;
+          canvas.style.cursor = is3dActive() ? 'grab' : '';
+        }}
+      }};
+      canvas.addEventListener('pointerup', endHmPointer);
+      canvas.addEventListener('pointercancel', endHmPointer);
+      canvas.addEventListener('pointerleave', () => {{
+        endHmPointer(null);
         if (canvas._hmHoverPt) {{
           canvas._hmHoverPt = null;
           if (is3dActive()) redrawActive();
@@ -13697,6 +13825,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const W = canvas.width = Math.max(280, canvas.clientWidth || 640);
       const H = canvas.height = Math.max(180, canvasH || canvas.clientHeight || 360);
       canvas.style.cursor = (mode === '3d') ? 'grab' : 'default';
+      canvas.style.touchAction = (mode === '3d') ? 'none' : 'pan-y';
       ctx.fillStyle = '#070a10';
       ctx.fillRect(0, 0, W, H);
 
@@ -14042,6 +14171,886 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
     }}
 
+    // -------------------------------------------------------------------
+    // Tab 8: Sheet Region / Area Re-Mill Selector
+    // -------------------------------------------------------------------
+    const regionMillState = {{
+      initialized: false,
+      sheetNum: 1,
+      filename: '',
+      rawText: '',
+      parsed: null,
+      box: null, // {{ xMin, yMin, xMax, yMax }}
+      margin: 0.5,
+      mode: 'clip',
+      zOffset: 0.0,
+      feedOverride: '',
+      passes: 1,
+      applyHm: true,
+      skipM0: false,
+      extractedGcode: '',
+      extractedStats: null,
+      extractedHmId: '',
+      view: {{ ox: 20, oy: 450, scale: 1.8, baseScale: 1.8 }},
+      drag: null, // {{ kind, startPx, startPy, startBox, startOx, startOy, handle }}
+      cursorMm: null,
+      generating: false,
+      touchMode: 'draw',
+    }};
+
+    function setRegionTouchMode(mode) {{
+      regionMillState.touchMode = (mode === 'pan') ? 'pan' : 'draw';
+      const bDraw = document.getElementById('rm-touch-draw');
+      const bPan = document.getElementById('rm-touch-pan');
+      if (bDraw) bDraw.className = regionMillState.touchMode === 'draw'
+        ? 'px-2 py-1 rounded bg-cyan-600 text-white font-semibold text-[11px] cursor-pointer'
+        : 'px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] cursor-pointer';
+      if (bPan) bPan.className = regionMillState.touchMode === 'pan'
+        ? 'px-2 py-1 rounded bg-cyan-600 text-white font-semibold text-[11px] cursor-pointer'
+        : 'px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] cursor-pointer';
+    }}
+
+    function _getRegionOpsForSheet(sheetNum) {{
+      const ops = (typeof bedOperationsBySheet === 'object' && bedOperationsBySheet[String(sheetNum)]) || [];
+      return ops.filter(op => op && op.gcode_file && !/Step0V|Verify/i.test(op.gcode_file));
+    }}
+
+    function _getSelectedRegionOpMeta() {{
+      const ops = _getRegionOpsForSheet(regionMillState.sheetNum);
+      return ops.find(o => o.gcode_file === regionMillState.filename) || null;
+    }}
+
+    function _clipSegLiangBarsky(x1, y1, x2, y2, bx0, by0, bx1, by1) {{
+      const dx = x2 - x1, dy = y2 - y1;
+      let t0 = 0.0, t1 = 1.0;
+      const checks = [[-dx, x1 - bx0], [dx, bx1 - x1], [-dy, y1 - by0], [dy, by1 - y1]];
+      for (const [p, q] of checks) {{
+        if (Math.abs(p) < 1e-12) {{
+          if (q < -1e-9) return null;
+        }} else {{
+          const r = q / p;
+          if (p < 0) {{
+            if (r > t1 + 1e-9) return null;
+            if (r > t0) t0 = r;
+          }} else {{
+            if (r < t0 - 1e-9) return null;
+            if (r < t1) t1 = r;
+          }}
+        }}
+      }}
+      if (t0 > t1 + 1e-9) return null;
+      t0 = Math.max(0, Math.min(1, t0));
+      t1 = Math.max(t0, Math.min(1, t1));
+      return [x1 + dx * t0, y1 + dy * t0, x1 + dx * t1, y1 + dy * t1];
+    }}
+
+    function _syncRegionBoxInputs() {{
+      const b = regionMillState.box;
+      const setV = (id, val) => {{
+        const el = document.getElementById(id);
+        if (el) el.value = (val === null || val === undefined || !isFinite(val)) ? '' : Number(val).toFixed(2);
+      }};
+      if (b) {{
+        setV('rm-xmin', b.xMin);
+        setV('rm-xmax', b.xMax);
+        setV('rm-ymin', b.yMin);
+        setV('rm-ymax', b.yMax);
+      }} else {{
+        setV('rm-xmin', null); setV('rm-xmax', null); setV('rm-ymin', null); setV('rm-ymax', null);
+      }}
+    }}
+
+    function onRegionNumericChange() {{
+      const g = (id, fb) => {{
+        const el = document.getElementById(id);
+        const v = el ? parseFloat(el.value) : NaN;
+        return Number.isFinite(v) ? v : fb;
+      }};
+      const x0 = g('rm-xmin', NaN), x1 = g('rm-xmax', NaN), y0 = g('rm-ymin', NaN), y1 = g('rm-ymax', NaN);
+      if ([x0, x1, y0, y1].every(Number.isFinite)) {{
+        regionMillState.box = {{
+          xMin: Math.max(0, Math.min(x0, x1)),
+          xMax: Math.min(BED_TOTAL_W, Math.max(x0, x1)),
+          yMin: Math.max(0, Math.min(y0, y1)),
+          yMax: Math.min(BED_TOTAL_H, Math.max(y0, y1)),
+        }};
+      }}
+      regionMillState.margin = Math.max(0, Math.min(10, g('rm-margin', 0.5)));
+      regionMillState.mode = document.getElementById('rm-mode')?.value || 'clip';
+      regionMillState.zOffset = Math.max(-0.5, Math.min(0.2, g('rm-zoffset', 0.0)));
+      regionMillState.feedOverride = (document.getElementById('rm-feed-ovr')?.value || '').trim();
+      regionMillState.passes = Math.max(1, Math.min(5, Math.round(g('rm-passes', 1))));
+      regionMillState.applyHm = !!document.getElementById('rm-apply-hm')?.checked;
+      regionMillState.skipM0 = !!document.getElementById('rm-skip-m0')?.checked;
+      regionMillState.extractedGcode = '';
+      regionMillState.extractedStats = null;
+      renderRegionMillCanvas();
+      _scheduleAutoRegionRefresh();
+    }}
+
+    let _rmRefreshTimer = null;
+    function _scheduleAutoRegionRefresh() {{
+      if (_rmRefreshTimer) clearTimeout(_rmRefreshTimer);
+      _rmRefreshTimer = setTimeout(() => {{
+        if (regionMillState.box && regionMillState.rawText) extractRegionPatchGcode(false);
+      }}, 260);
+    }}
+
+    function setRegionZOffsetPreset(val) {{
+      const el = document.getElementById('rm-zoffset');
+      if (el) el.value = Number(val).toFixed(2);
+      onRegionNumericChange();
+    }}
+
+    function populateRegionMillSelectors(sheetNum) {{
+      regionMillState.sheetNum = Number(sheetNum) || 1;
+      const shSel = document.getElementById('rm-sheet-select');
+      if (shSel) {{
+        const sKeys = Object.keys(bedOperationsBySheet || {{}}).sort((a, b) => Number(a) - Number(b));
+        shSel.innerHTML = sKeys.map(k => `<option value="${{k}}" ${{Number(k) === regionMillState.sheetNum ? 'selected' : ''}}>Sheet ${{String(k).padStart(2, '0')}}</option>`).join('');
+      }}
+      const ops = _getRegionOpsForSheet(regionMillState.sheetNum);
+      const opSel = document.getElementById('rm-op-select');
+      if (opSel) {{
+        if (!ops.some(o => o.gcode_file === regionMillState.filename)) {{
+          const pref = ops.find(o => /Step3A|Step4A|Step5|Step1_01|Step7/i.test(o.gcode_file)) || ops[0];
+          regionMillState.filename = pref ? pref.gcode_file : '';
+        }}
+        opSel.innerHTML = ops.map(o => `<option value="${{o.gcode_file}}" ${{o.gcode_file === regionMillState.filename ? 'selected' : ''}}>${{o.step_title || o.step_code}} — ${{o.gcode_file}}</option>`).join('');
+      }}
+      const unitSel = document.getElementById('rm-unit-snap');
+      if (unitSel) {{
+        const units = (allUnitRecords || []).filter(u => Number(u.sheet_num) === regionMillState.sheetNum);
+        unitSel.innerHTML = `<option value="">Snap to PCB Unit...</option>` + units.map(u => `<option value="${{u.unit_id}}">${{u.unit_id}} (${{u.project_name}} · ${{u.half_label}})</option>`).join('');
+      }}
+    }}
+
+    async function loadRegionMillSource(filename) {{
+      const fn = (filename || document.getElementById('rm-op-select')?.value || '').trim();
+      if (!fn) return;
+      regionMillState.filename = fn;
+      regionMillState.extractedGcode = '';
+      regionMillState.extractedStats = null;
+      const stEl = document.getElementById('rm-status-msg');
+      if (stEl) stEl.innerText = `Loading ${{fn}}...`;
+      try {{
+        const txt = await fetchGCodeText(fn);
+        regionMillState.rawText = txt;
+        regionMillState.parsed = parseGCodeToolpath(txt);
+        const cb = regionMillState.parsed.cutBounds || regionMillState.parsed.bounds;
+        if (!regionMillState.box && cb && isFinite(cb.minX) && cb.maxX > cb.minX) {{
+          const mx = 0.5 * (cb.minX + cb.maxX);
+          const my = 0.5 * (cb.minY + cb.maxY);
+          const hw = Math.max(8, Math.min(25, (cb.maxX - cb.minX) * 0.3));
+          const hh = Math.max(8, Math.min(25, (cb.maxY - cb.minY) * 0.3));
+          regionMillState.box = {{
+            xMin: Math.max(0, mx - hw),
+            xMax: Math.min(BED_TOTAL_W, mx + hw),
+            yMin: Math.max(0, my - hh),
+            yMax: Math.min(BED_TOTAL_H, my + hh),
+          }};
+          _syncRegionBoxInputs();
+        }}
+        fitRegionMillView();
+        if (stEl) stEl.innerText = `Loaded ${{fn}} (${{regionMillState.parsed.segments.length}} toolpath segments). Drag box over missed spot.`;
+        if (regionMillState.box) extractRegionPatchGcode(false);
+      }} catch (e) {{
+        if (stEl) stEl.innerText = 'Unable to load G-code via HTTP: ' + (e.message || e);
+      }}
+    }}
+
+    function snapRegionToUnit(unitId) {{
+      if (!unitId) return;
+      const u = (allUnitRecords || []).find(r => r.unit_id === unitId);
+      if (!u) return;
+      const opMeta = _getSelectedRegionOpMeta();
+      const opHalf = (opMeta && opMeta.bed_half) ? opMeta.bed_half : (u.half || 'front');
+      const isMir = Boolean(opMeta && opMeta.mirrored);
+      const yShift = (opHalf === 'back') ? (Number(copperSheetYSplitMm) || 165.0) : 0.0;
+      const sw = Number(copperSheetWidthMm) || 210.0;
+      const x0 = isMir ? Math.max(0, sw - (u.x + u.w)) : u.x;
+      const x1 = isMir ? Math.min(BED_TOTAL_W, sw - u.x) : (u.x + u.w);
+      const y0 = Math.max(0, u.y - yShift);
+      const y1 = Math.min(BED_TOTAL_H, (u.y + u.h) - yShift);
+      if (y1 > y0 + 0.5) {{
+        regionMillState.box = {{ xMin: x0, xMax: x1, yMin: y0, yMax: y1 }};
+        _syncRegionBoxInputs();
+        renderRegionMillCanvas();
+        extractRegionPatchGcode(false);
+      }}
+    }}
+
+    function fitRegionBoxToToolpath() {{
+      const p = regionMillState.parsed;
+      if (!p) return;
+      const cb = p.cutBounds || p.bounds;
+      if (!cb || !isFinite(cb.minX)) return;
+      regionMillState.box = {{ xMin: Math.max(0, cb.minX), xMax: Math.min(BED_TOTAL_W, cb.maxX), yMin: Math.max(0, cb.minY), yMax: Math.min(BED_TOTAL_H, cb.maxY) }};
+      _syncRegionBoxInputs();
+      renderRegionMillCanvas();
+      extractRegionPatchGcode(false);
+    }}
+
+    function clearRegionBox() {{
+      regionMillState.box = null;
+      regionMillState.extractedGcode = '';
+      regionMillState.extractedStats = null;
+      _syncRegionBoxInputs();
+      renderRegionMillCanvas();
+      renderRegionStatsSummary();
+    }}
+
+    function fitRegionMillView() {{
+      const c = document.getElementById('rm-canvas');
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      const cssW = Math.max(320, rect.width || c.clientWidth || 720);
+      const cssH = Math.max(280, rect.height || c.clientHeight || 470);
+      const pad = 26;
+      const bedW = Math.max(BED_TOTAL_W, Number(cncBedTravelX) || BED_TOTAL_W);
+      const bedH = Math.max(BED_TOTAL_H, Number(cncBedTravelY) || BED_TOTAL_H);
+      const sc = Math.min((cssW - pad * 2) / bedW, (cssH - pad * 2) / bedH);
+      regionMillState.view = {{
+        scale: sc,
+        baseScale: sc,
+        ox: (cssW - bedW * sc) / 2,
+        oy: cssH - (cssH - bedH * sc) / 2,
+      }};
+      renderRegionMillCanvas();
+    }}
+
+    function zoomRegionMillView(factor) {{
+      const c = document.getElementById('rm-canvas');
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      const cx = (rect.width || 720) / 2;
+      const cy = (rect.height || 470) / 2;
+      const v = regionMillState.view;
+      const next = Math.max(v.baseScale * 0.6, Math.min(v.baseScale * 18.0, v.scale * factor));
+      const ratio = next / v.scale;
+      v.ox = cx - (cx - v.ox) * ratio;
+      v.oy = cy - (cy - v.oy) * ratio;
+      v.scale = next;
+      renderRegionMillCanvas();
+    }}
+
+    function _rmBoxExpandBounds() {{
+      const b = regionMillState.box;
+      if (!b) return null;
+      const m = Math.max(0, Number(regionMillState.margin || 0));
+      return {{
+        bx0: Math.min(b.xMin, b.xMax) - m,
+        bx1: Math.max(b.xMin, b.xMax) + m,
+        by0: Math.min(b.yMin, b.yMax) - m,
+        by1: Math.max(b.yMin, b.yMax) + m,
+      }};
+    }}
+
+    function renderRegionStatsSummary() {{
+      const el = document.getElementById('rm-stats-summary');
+      if (!el) return;
+      const st = regionMillState.extractedStats;
+      if (!st) {{
+        el.innerHTML = '<div class="text-slate-400">Draw or snap a region box on the sheet to preview filtered moves &amp; time.</div>';
+        return;
+      }}
+      const fullParsed = regionMillState.parsed;
+      const kin = getActiveMachineKinematics();
+      const patchParsed = regionMillState.extractedGcode ? parseGCodeToolpath(regionMillState.extractedGcode) : null;
+      const patchEst = patchParsed ? estimateSegmentsTimeForMachine(patchParsed.segments, 1.5, regionMillState.skipM0 ? 0 : 1, kin) : null;
+      const fullEst = fullParsed ? estimateSegmentsTimeForMachine(fullParsed.segments, fullParsed.stats?.dwellSec || 1.5, fullParsed.stats?.m0Count || 1, kin) : null;
+      const emptyWarn = st.empty ? '<div class="mt-1.5 text-amber-300 font-semibold">No cutting moves or holes found inside this box. Expand or move the rectangle.</div>' : '';
+      const hmBadge = regionMillState.extractedHmId
+        ? `<span class="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">HM: ${{regionMillState.extractedHmId}}</span>`
+        : `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">${{regionMillState.applyHm ? 'Auto Height-Map on Stream' : 'Flat Z'}}</span>`;
+      el.innerHTML =
+        `<div class="grid grid-cols-2 gap-1.5 text-[11px] font-mono">` +
+        `<div class="bg-slate-950/90 p-1.5 rounded border border-slate-800"><span class="block text-[9px] text-slate-400">PATCH MOVES</span><strong class="text-cyan-300">${{st.kept_cuts}} cuts · ${{st.kept_plunges}} plunges</strong></div>` +
+        `<div class="bg-slate-950/90 p-1.5 rounded border border-slate-800"><span class="block text-[9px] text-slate-400">EST. PATCH TIME</span><strong class="text-emerald-300">${{patchEst ? patchEst.formatted : '-'}}</strong> <span class="text-slate-500 text-[9px]">/ ${{fullEst ? fullEst.formatted : '-'}}</span></div>` +
+        `<div class="bg-slate-950/90 p-1.5 rounded border border-slate-800"><span class="block text-[9px] text-slate-400">CUT DIST</span><strong class="text-slate-200">${{Number(st.kept_cut_dist_mm || 0).toFixed(1)}} mm (${{st.passes}}x)</strong></div>` +
+        `<div class="bg-slate-950/90 p-1.5 rounded border border-slate-800"><span class="block text-[9px] text-slate-400">MIN Z / LEVEL</span><strong class="text-amber-300">${{Number(st.min_cut_z_mm || 0).toFixed(3)}} mm</strong></div>` +
+        `</div>` +
+        `<div class="mt-2 flex items-center justify-between gap-2 text-[10px] font-mono">${{hmBadge}}<span class="text-slate-400">${{st.line_count}} G-code lines</span></div>` +
+        emptyWarn;
+    }}
+
+    function renderRegionMillCanvas() {{
+      const c = document.getElementById('rm-canvas');
+      if (!c) return;
+      const rect = c.getBoundingClientRect();
+      const cssW = rect.width || c.clientWidth;
+      const cssH = rect.height || c.clientHeight;
+      if (!cssW || !cssH) return;
+      const dpr = Math.min(2, window.devicePixelRatio || 1);
+      if (c.width !== Math.round(cssW * dpr) || c.height !== Math.round(cssH * dpr)) {{
+        c.width = Math.round(cssW * dpr);
+        c.height = Math.round(cssH * dpr);
+      }}
+      const ctx = c.getContext('2d');
+      ctx.save();
+      ctx.scale(dpr, dpr);
+
+      const {{ ox, oy, scale, baseScale }} = regionMillState.view;
+      const zoomMult = scale / Math.max(0.1, baseScale || 1.0);
+      const lblZoom = document.getElementById('rm-zoom-lbl');
+      if (lblZoom) lblZoom.innerText = `${{zoomMult.toFixed(1)}}x`;
+
+      const toX = x => ox + x * scale;
+      const toY = y => oy - y * scale;
+      const bedW = Math.max(BED_TOTAL_W, Number(cncBedTravelX) || BED_TOTAL_W);
+      const bedH = Math.max(BED_TOTAL_H, Number(cncBedTravelY) || BED_TOTAL_H);
+      const millW = Math.min(bedW, Number(cncBedMillingX) || BED_MILL_W);
+
+      ctx.fillStyle = '#070a10';
+      ctx.fillRect(0, 0, cssW, cssH);
+
+      // Bed fill & safe mill zone
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+      ctx.fillRect(toX(0), toY(bedH), bedW * scale, bedH * scale);
+      ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+      ctx.fillRect(toX(millW), toY(bedH), (bedW - millW) * scale, bedH * scale);
+
+      const gridStep = zoomMult >= 8 ? 2 : (zoomMult >= 2.8 ? 5 : 10);
+      ctx.lineWidth = 1;
+      for (let gx = 0; gx <= bedW; gx += gridStep) {{
+        const sx = toX(gx);
+        if (sx < -2 || sx > cssW + 2) continue;
+        ctx.strokeStyle = (gx % 50 === 0) ? 'rgba(56,189,248,0.22)' : (gx % 10 === 0 ? 'rgba(148,163,184,0.10)' : 'rgba(148,163,184,0.04)');
+        ctx.beginPath(); ctx.moveTo(sx, toY(0)); ctx.lineTo(sx, toY(bedH)); ctx.stroke();
+      }}
+      for (let gy = 0; gy <= bedH; gy += gridStep) {{
+        const sy = toY(gy);
+        if (sy < -2 || sy > cssH + 2) continue;
+        ctx.strokeStyle = (gy % 50 === 0) ? 'rgba(56,189,248,0.22)' : (gy % 10 === 0 ? 'rgba(148,163,184,0.10)' : 'rgba(148,163,184,0.04)');
+        ctx.beginPath(); ctx.moveTo(toX(0), sy); ctx.lineTo(toX(bedW), sy); ctx.stroke();
+      }}
+
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 1.6;
+      ctx.strokeRect(toX(0), toY(bedH), millW * scale, bedH * scale);
+      ctx.setLineDash([5, 4]);
+      ctx.strokeStyle = '#64748b';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(toX(0), toY(bedH), bedW * scale, bedH * scale);
+      ctx.setLineDash([]);
+
+      // Draw packed PCB unit footprints aligned to selected op half & mirror
+      const opMeta = _getSelectedRegionOpMeta();
+      const opHalf = (opMeta && opMeta.bed_half) ? opMeta.bed_half : 'front';
+      const isMir = Boolean(opMeta && opMeta.mirrored);
+      const yShift = (opHalf === 'back') ? (Number(copperSheetYSplitMm) || 165.0) : 0.0;
+      const sw = Number(copperSheetWidthMm) || 210.0;
+      const shUnits = (allUnitRecords || []).filter(u => Number(u.sheet_num) === regionMillState.sheetNum);
+      shUnits.forEach(u => {{
+        const ux0 = isMir ? (sw - (u.x + u.w)) : u.x;
+        const uy0 = u.y - yShift;
+        const ux1 = ux0 + u.w;
+        const uy1 = uy0 + u.h;
+        if (uy1 < -1 || uy0 > bedH + 1) return;
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+        ctx.lineWidth = 1.1;
+        ctx.strokeRect(toX(ux0), toY(uy1), u.w * scale, u.h * scale);
+        ctx.fillStyle = 'rgba(16, 185, 129, 0.65)';
+        ctx.font = '10px monospace';
+        ctx.fillText(u.unit_id, toX(ux0) + 4, toY(uy1) + 12);
+        ctx.restore();
+      }});
+
+      // Draw toolpath segments: muted outside, bright highlighted inside region
+      const exp = _rmBoxExpandBounds();
+      const parsed = regionMillState.parsed;
+      let matchSegCount = 0;
+      if (parsed && parsed.segments) {{
+        const theme = getOperationVisualMeta(regionMillState.filename);
+        ctx.lineCap = 'round';
+        // Pass 1: all non-rapid cuts outside / background
+        ctx.beginPath();
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.28)';
+        ctx.lineWidth = Math.max(0.9, Math.min(2.0, scale * 0.25));
+        for (const s of parsed.segments) {{
+          if (s.rapid) continue;
+          ctx.moveTo(toX(s.x1), toY(s.y1));
+          ctx.lineTo(toX(s.x2), toY(s.y2));
+        }}
+        ctx.stroke();
+
+        // Pass 2: matched segments inside box highlighted sharply
+        if (exp) {{
+          ctx.beginPath();
+          ctx.strokeStyle = theme.stroke || '#22d3ee';
+          ctx.lineWidth = Math.max(1.6, Math.min(3.4, scale * 0.42));
+          for (const s of parsed.segments) {{
+            if (s.rapid) continue;
+            const cl = _clipSegLiangBarsky(s.x1, s.y1, s.x2, s.y2, exp.bx0, exp.by0, exp.bx1, exp.by1);
+            if (cl) {{
+              matchSegCount++;
+              ctx.moveTo(toX(cl[0]), toY(cl[1]));
+              ctx.lineTo(toX(cl[2]), toY(cl[3]));
+            }}
+          }}
+          ctx.stroke();
+        }}
+
+        // Plunge / Drill holes
+        for (const d of (parsed.drills || [])) {{
+          const inReg = exp && d.x >= exp.bx0 && d.x <= exp.bx1 && d.y >= exp.by0 && d.y <= exp.by1;
+          ctx.beginPath();
+          ctx.arc(toX(d.x), toY(d.y), inReg ? Math.max(3.2, scale * 0.7) : Math.max(1.6, scale * 0.38), 0, Math.PI * 2);
+          ctx.fillStyle = inReg ? '#fbbf24' : 'rgba(148, 163, 184, 0.30)';
+          ctx.fill();
+          if (inReg) {{
+            matchSegCount++;
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }}
+        }}
+      }}
+
+      // Draw selection rectangle + expanded margin + resize handles
+      const box = regionMillState.box;
+      if (box && exp) {{
+        // Expanded margin rectangle (dashed)
+        if (regionMillState.margin > 0.01) {{
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(toX(exp.bx0), toY(exp.by1), (exp.bx1 - exp.bx0) * scale, (exp.by1 - exp.by0) * scale);
+          ctx.restore();
+        }}
+        const px0 = toX(box.xMin), px1 = toX(box.xMax);
+        const py0 = toY(box.yMax), py1 = toY(box.yMin);
+        const rw = px1 - px0, rh = py1 - py0;
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.12)';
+        ctx.fillRect(px0, py0, rw, rh);
+        ctx.strokeStyle = '#22d3ee';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px0, py0, rw, rh);
+
+        // 8 resize handles
+        const pts = [
+          [px0, py0], [0.5 * (px0 + px1), py0], [px1, py0],
+          [px1, 0.5 * (py0 + py1)], [px1, py1], [0.5 * (px0 + px1), py1],
+          [px0, py1], [px0, 0.5 * (py0 + py1)],
+        ];
+        pts.forEach(([hx, hy]) => {{
+          ctx.fillStyle = '#0f172a';
+          ctx.fillRect(hx - 4, hy - 4, 8, 8);
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(hx - 4, hy - 4, 8, 8);
+        }});
+
+        // Dimension label pill
+        const bw = Math.abs(box.xMax - box.xMin).toFixed(1);
+        const bh = Math.abs(box.yMax - box.yMin).toFixed(1);
+        const tag = `${{bw}} × ${{bh}} mm (${{matchSegCount}} inside)`;
+        ctx.font = 'bold 11px monospace';
+        const tw = ctx.measureText(tag).width + 12;
+        const lx = Math.max(4, Math.min(cssW - tw - 4, px0));
+        const ly = Math.max(20, py0 - 6);
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+        ctx.fillRect(lx, ly - 15, tw, 18);
+        ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(lx, ly - 15, tw, 18);
+        ctx.fillStyle = '#67e8f9';
+        ctx.fillText(tag, lx + 6, ly - 2);
+      }}
+
+      const hudEl = document.getElementById('rm-cursor-hud');
+      if (hudEl) {{
+        const cm = regionMillState.cursorMm;
+        const cTxt = cm ? `Cursor: X${{cm.x.toFixed(1)}} Y${{cm.y.toFixed(1)}}mm` : 'Drag on canvas to select region';
+        const bTxt = box ? `Box: [${{box.xMin.toFixed(1)}}..${{box.xMax.toFixed(1)}}] × [${{box.yMin.toFixed(1)}}..${{box.yMax.toFixed(1)}}]` : 'Box: None';
+        hudEl.innerText = `${{cTxt}}  |  ${{bTxt}}`;
+      }}
+
+      ctx.restore();
+    }}
+
+    function _rmHitHandle(px, py, pad = 8) {{
+      const box = regionMillState.box;
+      if (!box) return null;
+      const {{ ox, oy, scale }} = regionMillState.view;
+      const toX = x => ox + x * scale;
+      const toY = y => oy - y * scale;
+      const x0 = toX(box.xMin), x1 = toX(box.xMax);
+      const y0 = toY(box.yMax), y1 = toY(box.yMin);
+      const handles = [
+        ['nw', x0, y0], ['n', 0.5 * (x0 + x1), y0], ['ne', x1, y0],
+        ['e', x1, 0.5 * (y0 + y1)], ['se', x1, y1], ['s', 0.5 * (x0 + x1), y1],
+        ['sw', x0, y1], ['w', x0, 0.5 * (y0 + y1)],
+      ];
+      for (const [name, hx, hy] of handles) {{
+        if (Math.abs(px - hx) <= pad && Math.abs(py - hy) <= pad) return name;
+      }}
+      if (px >= x0 && px <= x1 && py >= y0 && py <= y1) return 'move';
+      return null;
+    }}
+
+    function _bindRegionCanvasEvents() {{
+      const c = document.getElementById('rm-canvas');
+      if (!c || c.dataset.rmBound) return;
+      c.dataset.rmBound = '1';
+      c.addEventListener('contextmenu', e => e.preventDefault());
+
+      const toBed = (px, py) => {{
+        const {{ ox, oy, scale }} = regionMillState.view;
+        return {{
+          x: Math.max(0, Math.min(BED_TOTAL_W, (px - ox) / scale)),
+          y: Math.max(0, Math.min(BED_TOTAL_H, (oy - py) / scale)),
+        }};
+      }};
+
+      c.addEventListener('wheel', e => {{
+        e.preventDefault();
+        const r = c.getBoundingClientRect();
+        const px = e.clientX - r.left, py = e.clientY - r.top;
+        const v = regionMillState.view;
+        const factor = e.deltaY < 0 ? 1.18 : 0.85;
+        const next = Math.max(v.baseScale * 0.6, Math.min(v.baseScale * 18.0, v.scale * factor));
+        const ratio = next / v.scale;
+        v.ox = px - (px - v.ox) * ratio;
+        v.oy = py - (py - v.oy) * ratio;
+        v.scale = next;
+        renderRegionMillCanvas();
+      }}, {{ passive: false }});
+
+      c.style.touchAction = 'none';
+      const rmPts = new Map();
+      let rmPinch = null;
+
+      c.addEventListener('pointerdown', e => {{
+        try {{ c.setPointerCapture(e.pointerId); }} catch (_) {{}}
+        rmPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        const r = c.getBoundingClientRect();
+        const px = e.clientX - r.left, py = e.clientY - r.top;
+        if (rmPts.size >= 2) {{
+          const arr = Array.from(rmPts.values());
+          rmPinch = {{ dist: Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y)) }};
+          regionMillState.drag = null;
+          return;
+        }}
+        rmPinch = null;
+        if (e.button === 2 || e.button === 1 || e.shiftKey || regionMillState.touchMode === 'pan') {{
+          regionMillState.drag = {{ kind: 'pan', startPx: px, startPy: py, startOx: regionMillState.view.ox, startOy: regionMillState.view.oy }};
+          c.style.cursor = 'grabbing';
+          return;
+        }}
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        const hitPad = (e.pointerType === 'touch') ? 20 : 8;
+        const hit = _rmHitHandle(px, py, hitPad);
+        const mm = toBed(px, py);
+        if (hit && regionMillState.box) {{
+          regionMillState.drag = {{
+            kind: hit === 'move' ? 'move' : 'resize',
+            handle: hit,
+            startMm: mm,
+            startBox: {{ ...regionMillState.box }},
+          }};
+        }} else {{
+          regionMillState.box = {{ xMin: mm.x, yMin: mm.y, xMax: mm.x, yMax: mm.y }};
+          regionMillState.drag = {{ kind: 'draw', startMm: mm }};
+        }}
+      }});
+
+      c.addEventListener('pointermove', e => {{
+        const r = c.getBoundingClientRect();
+        if (rmPts.has(e.pointerId)) rmPts.set(e.pointerId, {{ x: e.clientX, y: e.clientY }});
+        if (rmPts.size >= 2 && rmPinch) {{
+          const arr = Array.from(rmPts.values());
+          const newDist = Math.max(10, Math.hypot(arr[1].x - arr[0].x, arr[1].y - arr[0].y));
+          const ratio = newDist / rmPinch.dist;
+          const midX = (arr[0].x + arr[1].x) * 0.5 - r.left;
+          const midY = (arr[0].y + arr[1].y) * 0.5 - r.top;
+          if (Math.abs(ratio - 1.0) > 0.01) {{
+            const v = regionMillState.view;
+            const next = Math.max(v.baseScale * 0.6, Math.min(v.baseScale * 18.0, v.scale * ratio));
+            const rr = next / v.scale;
+            v.ox = midX - (midX - v.ox) * rr;
+            v.oy = midY - (midY - v.oy) * rr;
+            v.scale = next;
+            rmPinch.dist = newDist;
+            renderRegionMillCanvas();
+          }}
+          return;
+        }}
+        const px = e.clientX - r.left, py = e.clientY - r.top;
+        if (px >= 0 && py >= 0 && px <= r.width && py <= r.height) {{
+          regionMillState.cursorMm = toBed(px, py);
+        }}
+        const dg = regionMillState.drag;
+        if (!dg) {{
+          if (e.pointerType !== 'touch' && px >= 0 && py >= 0 && px <= r.width && py <= r.height) {{
+            const h = _rmHitHandle(px, py, 8);
+            const curMap = {{ move: 'move', nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize' }};
+            c.style.cursor = regionMillState.touchMode === 'pan' ? 'grab' : (curMap[h] || 'crosshair');
+            renderRegionMillCanvas();
+          }}
+          return;
+        }}
+        if (dg.kind === 'pan') {{
+          regionMillState.view.ox = dg.startOx + (px - dg.startPx);
+          regionMillState.view.oy = dg.startOy + (py - dg.startPy);
+          renderRegionMillCanvas();
+          return;
+        }}
+        const mm = toBed(px, py);
+        if (dg.kind === 'draw') {{
+          regionMillState.box = {{
+            xMin: Math.min(dg.startMm.x, mm.x),
+            xMax: Math.max(dg.startMm.x, mm.x),
+            yMin: Math.min(dg.startMm.y, mm.y),
+            yMax: Math.max(dg.startMm.y, mm.y),
+          }};
+        }} else if (dg.kind === 'move') {{
+          const dx = mm.x - dg.startMm.x, dy = mm.y - dg.startMm.y;
+          const bw = dg.startBox.xMax - dg.startBox.xMin, bh = dg.startBox.yMax - dg.startBox.yMin;
+          const nx0 = Math.max(0, Math.min(BED_TOTAL_W - bw, dg.startBox.xMin + dx));
+          const ny0 = Math.max(0, Math.min(BED_TOTAL_H - bh, dg.startBox.yMin + dy));
+          regionMillState.box = {{ xMin: nx0, xMax: nx0 + bw, yMin: ny0, yMax: ny0 + bh }};
+        }} else if (dg.kind === 'resize') {{
+          let {{ xMin, xMax, yMin, yMax }} = dg.startBox;
+          const h = dg.handle;
+          if (h.includes('w')) xMin = mm.x;
+          if (h.includes('e')) xMax = mm.x;
+          if (h.includes('s')) yMin = mm.y;
+          if (h.includes('n')) yMax = mm.y;
+          regionMillState.box = {{
+            xMin: Math.min(xMin, xMax), xMax: Math.max(xMin, xMax),
+            yMin: Math.min(yMin, yMax), yMax: Math.max(yMin, yMax),
+          }};
+        }}
+        _syncRegionBoxInputs();
+        renderRegionMillCanvas();
+      }});
+
+      const endRmPointer = (e) => {{
+        if (e && rmPts.has(e.pointerId)) rmPts.delete(e.pointerId);
+        if (rmPts.size < 2) rmPinch = null;
+        if (!regionMillState.drag) return;
+        const wasDraw = regionMillState.drag.kind === 'draw';
+        regionMillState.drag = null;
+        if (wasDraw && regionMillState.box && (Math.abs(regionMillState.box.xMax - regionMillState.box.xMin) < 0.5 || Math.abs(regionMillState.box.yMax - regionMillState.box.yMin) < 0.5)) {{
+          regionMillState.box = null;
+        }}
+        _syncRegionBoxInputs();
+        renderRegionMillCanvas();
+        if (regionMillState.box) extractRegionPatchGcode(false);
+      }};
+      c.addEventListener('pointerup', endRmPointer);
+      c.addEventListener('pointercancel', endRmPointer);
+      window.addEventListener('resize', () => {{
+        if (activeDashboardTab === 'section-region-mill') fitRegionMillView();
+      }});
+    }}
+
+    function _extractRegionClientFallback() {{
+      const box = regionMillState.box;
+      if (!box || !regionMillState.rawText || !regionMillState.parsed) return null;
+      const exp = _rmBoxExpandBounds();
+      const dz = Number(regionMillState.zOffset || 0);
+      const safeZ = 5.0;
+      const lines = [
+        '; === KiBlocks Selected Sheet Region Patch G-Code (Local Preview) ===',
+        `; Source G-Code : ${{regionMillState.filename}}`,
+        `; Selected Area : X[${{box.xMin.toFixed(2)}}..${{box.xMax.toFixed(2)}}] Y[${{box.yMin.toFixed(2)}}..${{box.yMax.toFixed(2)}}]`,
+        'G21', 'G90', 'G53 G0 Z10.000',
+        `M3 S10000`, 'G4 P1.5', `G0 Z${{safeZ.toFixed(3)}}`,
+      ];
+      let cuts = 0, plunges = 0, cutDist = 0, minZ = 0;
+      let ox = 0, oy = 0, down = false;
+      const passes = Math.max(1, Number(regionMillState.passes || 1));
+      const fOvr = Number(regionMillState.feedOverride) > 0 ? Number(regionMillState.feedOverride) : null;
+      for (let p = 0; p < passes; p++) {{
+        for (const s of (regionMillState.parsed.segments || [])) {{
+          if (s.rapid) continue;
+          const cl = _clipSegLiangBarsky(s.x1, s.y1, s.x2, s.y2, exp.bx0, exp.by0, exp.bx1, exp.by1);
+          if (!cl) {{
+            if (down) {{ lines.push(`G0 Z${{safeZ.toFixed(3)}}`); down = false; }}
+            continue;
+          }}
+          const [cx1, cy1, cx2, cy2] = cl;
+          const z1 = Number(((s.z1 <= 0.05 ? s.z1 + dz : s.z1)).toFixed(4));
+          const z2 = Number(((s.z2 <= 0.05 ? s.z2 + dz : s.z2)).toFixed(4));
+          const ef = fOvr || s.feed || 300;
+          if (!down || Math.hypot(cx1 - ox, cy1 - oy) > 0.02) {{
+            if (down) lines.push(`G0 Z${{safeZ.toFixed(3)}}`);
+            lines.push(`G0 X${{cx1.toFixed(3)}} Y${{cy1.toFixed(3)}}`);
+            lines.push(`G1 Z${{z1.toFixed(4)}} F80.0`);
+            plunges++;
+            down = true;
+          }}
+          lines.push(`G1 X${{cx2.toFixed(3)}} Y${{cy2.toFixed(3)}} Z${{z2.toFixed(4)}} F${{ef.toFixed(1)}}`);
+          cutDist += Math.hypot(cx2 - cx1, cy2 - cy1);
+          minZ = Math.min(minZ, z1, z2);
+          ox = cx2; oy = cy2;
+          cuts++;
+        }}
+        if (down) {{ lines.push(`G0 Z${{safeZ.toFixed(3)}}`); down = false; }}
+      }}
+      lines.push(`G0 Z${{safeZ.toFixed(3)}}`, 'G53 G0 Z10.000', 'M5', 'S0', `G53 G0 X${{(Number(cncBedTravelX) || 275).toFixed(3)}} Y0.000`, 'M2');
+      return {{
+        gcode: lines.join('\\n') + '\\n',
+        hmId: '',
+        stats: {{
+          kept_cuts: cuts, kept_plunges: plunges, kept_cut_dist_mm: cutDist,
+          min_cut_z_mm: minZ, passes, line_count: lines.length, empty: (cuts === 0 && plunges === 0),
+        }},
+      }};
+    }}
+
+    async function extractRegionPatchGcode(showAlerts = true) {{
+      const box = regionMillState.box;
+      const stEl = document.getElementById('rm-status-msg');
+      if (!box || !regionMillState.filename) {{
+        if (showAlerts) alert('Draw or select a rectangular region on the sheet first.');
+        return null;
+      }}
+      regionMillState.generating = true;
+      if (stEl) stEl.innerText = 'Extracting region toolpaths...';
+      try {{
+        if (window.location.protocol.startsWith('http')) {{
+          const payload = getSelectedMachinePayload({{
+            filename: regionMillState.filename,
+            gcode: regionMillState.rawText || '',
+            x_min: box.xMin,
+            x_max: box.xMax,
+            y_min: box.yMin,
+            y_max: box.yMax,
+            margin: regionMillState.margin,
+            mode: regionMillState.mode,
+            z_offset_mm: regionMillState.zOffset,
+            feed_override: regionMillState.feedOverride ? Number(regionMillState.feedOverride) : null,
+            passes: regionMillState.passes,
+            apply_heightmap: regionMillState.applyHm,
+            skip_m0: regionMillState.skipM0,
+          }});
+          const res = await fetch(`${{getApiBase()}}/api/gcode/extract_region`, {{
+            method: 'POST',
+            headers: {{ 'Content-Type': 'application/json' }},
+            body: JSON.stringify(payload),
+          }});
+          const d = await res.json();
+          if (!res.ok || !d.success) throw new Error(d.error || 'Region extraction failed');
+          regionMillState.extractedGcode = d.gcode || '';
+          regionMillState.extractedStats = d.stats || null;
+          regionMillState.extractedHmId = d.heightmap_id || '';
+          renderRegionStatsSummary();
+          if (stEl) stEl.innerText = d.stats?.empty
+            ? 'No cuts inside selected region.'
+            : `Ready: ${{d.stats.kept_cuts}} cuts, ${{d.stats.kept_plunges}} plunges${{d.heightmap_id ? ' (Leveled ' + d.heightmap_id + ')' : ''}}.`;
+          return d;
+        }}
+      }} catch (err) {{
+        if (showAlerts) alert('Region extraction failed: ' + (err.message || err));
+        if (stEl) stEl.innerText = 'Extraction error: ' + (err.message || err);
+        return null;
+      }} finally {{
+        regionMillState.generating = false;
+      }}
+      const fb = _extractRegionClientFallback();
+      if (fb) {{
+        regionMillState.extractedGcode = fb.gcode;
+        regionMillState.extractedStats = fb.stats;
+        regionMillState.extractedHmId = '';
+        renderRegionStatsSummary();
+        if (stEl) stEl.innerText = `Ready (Local Preview): ${{fb.stats.kept_cuts}} cuts.`;
+        return fb;
+      }}
+      return null;
+    }}
+
+    function _getRegionPatchFilename() {{
+      const base = (regionMillState.filename || 'sheet_patch.gcode').replace(/\\.gcode$/i, '');
+      const b = regionMillState.box;
+      if (!b) return `${{base}}_Region.gcode`;
+      return `Region_${{base}}_X${{Math.round(b.xMin)}}-${{Math.round(b.xMax)}}_Y${{Math.round(b.yMin)}}-${{Math.round(b.yMax)}}.gcode`;
+    }}
+
+    async function previewRegionMillGcode() {{
+      const res = regionMillState.extractedGcode ? {{ gcode: regionMillState.extractedGcode, stats: regionMillState.extractedStats }} : await extractRegionPatchGcode(true);
+      if (!res || !res.gcode) return;
+      if (res.stats?.empty) {{ alert('Selected region contains no cutting moves or drill holes.'); return; }}
+      openGCodeViewerWithContent(res.gcode, _getRegionPatchFilename(), {{
+        variant: regionMillState.extractedHmId ? 'leveled' : 'flat',
+        isMacro: false,
+      }});
+    }}
+
+    async function downloadRegionMillGcode() {{
+      const res = regionMillState.extractedGcode ? {{ gcode: regionMillState.extractedGcode, stats: regionMillState.extractedStats }} : await extractRegionPatchGcode(true);
+      if (!res || !res.gcode) return;
+      if (res.stats?.empty) {{ alert('Selected region contains no cutting moves or drill holes.'); return; }}
+      const blob = new Blob([res.gcode], {{ type: 'text/plain;charset=utf-8' }});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = _getRegionPatchFilename();
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }}
+
+    async function streamRegionMillGcode(btnEl) {{
+      const res = await extractRegionPatchGcode(true);
+      if (!res || !res.gcode) return;
+      if (res.stats?.empty) {{ alert('Selected region contains no cutting moves or drill holes.'); return; }}
+      const box = regionMillState.box;
+      const patchFname = _getRegionPatchFilename();
+      const msgHm = regionMillState.applyHm ? (regionMillState.extractedHmId ? `Leveled (${{regionMillState.extractedHmId}})` : 'Auto Height-Map') : 'Flat Z';
+      const ok = confirm(
+        `Stream Region Re-Mill Patch to CNC?\n\n` +
+        `Source: ${{regionMillState.filename}}\n` +
+        `Area: X[${{box.xMin.toFixed(1)}}..${{box.xMax.toFixed(1)}}] Y[${{box.yMin.toFixed(1)}}..${{box.yMax.toFixed(1)}}] (+${{regionMillState.margin}}mm)\n` +
+        `Moves: ${{res.stats.kept_cuts}} cuts, ${{res.stats.kept_plunges}} plunges | ${{msgHm}}\n` +
+        `Extra Cut Z: ${{Number(regionMillState.zOffset || 0).toFixed(3)}} mm | ${{regionMillState.passes}} pass(es)`
+      );
+      if (!ok) return;
+      // Note: regionMillState.extractedGcode is already leveled if extractedHmId is set; if not, _executeStreamStart applies active heightmap when gcode_mode='leveled'
+      const gMode = regionMillState.extractedHmId ? 'inline' : (regionMillState.applyHm ? 'leveled' : 'flat');
+      await _executeStreamStart(patchFname, btnEl, res.gcode, '', false, gMode, regionMillState.extractedHmId || '');
+      syncRegionMillStreamStatus();
+    }}
+
+    function syncRegionMillStreamStatus() {{
+      const boxEl = document.getElementById('rm-stream-status');
+      if (!boxEl) return;
+      const s = liveStreamState || {{}};
+      if (!s.active && (!s.filename || !String(s.filename).startsWith('Region_'))) {{
+        boxEl.classList.add('hidden');
+        return;
+      }}
+      boxEl.classList.remove('hidden');
+      const lbl = document.getElementById('rm-stream-text');
+      const bar = document.getElementById('rm-stream-bar');
+      const total = Math.max(1, Number(s.total || 0));
+      const sent = Number(s.sent || 0);
+      const pct = s.total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 0;
+      if (lbl) lbl.innerText = `${{s.filename || 'Patch'}} · ${{(s.state || 'idle').toUpperCase()}} (${{sent}}/${{s.total || 0}} · ${{pct}}%)`;
+      if (bar) bar.style.width = `${{pct}}%`;
+    }}
+
+    function onRegionMillTabShown() {{
+      initRegionMillTab();
+      fitRegionMillView();
+      if (!regionMillState.rawText && regionMillState.filename) loadRegionMillSource(regionMillState.filename);
+      syncRegionMillStreamStatus();
+    }}
+
+    function initRegionMillTab() {{
+      _bindRegionCanvasEvents();
+      if (regionMillState.initialized) return;
+      regionMillState.initialized = true;
+      populateRegionMillSelectors(1);
+      onRegionNumericChange();
+    }}
+
     window.addEventListener('DOMContentLoaded', function() {{
       initFloatingTooltips();
       const restoredPrefs = _loadCamInspectPrefs();
@@ -14100,11 +15109,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </script>
 </head>
 <body class="min-h-screen antialiased selection:bg-blue-500/30 selection:text-white">
-  <!-- Minimalist Sticky Workspace Header -->
-  <header class="sticky top-0 z-30 border-b border-slate-800/80 bg-[#090b10]/95 backdrop-blur-md">
-    <div class="max-w-[1440px] mx-auto px-3 lg:px-4 py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
-      <div class="flex items-center gap-2 min-w-0 shrink-0">
-        <div class="w-8 h-8 rounded-full bg-black border border-slate-600/80 flex items-center justify-center shadow-sm overflow-hidden shrink-0" aria-hidden="true">
+  <!-- Minimalist Sticky Workspace Header (Responsive Desktop + Horizontal Mobile Tab Rail) -->
+  <header class="sticky top-0 z-30 border-b border-cyan-500/25 bg-[#070b14]/95 backdrop-blur-md">
+    <div class="max-w-[1440px] mx-auto px-2.5 sm:px-3 lg:px-4 py-2 flex flex-wrap lg:flex-nowrap items-center justify-between gap-2">
+      <div class="flex items-center gap-2 min-w-0">
+        <div class="w-8 h-8 rounded-full bg-black border border-cyan-500/50 flex items-center justify-center shadow-sm overflow-hidden shrink-0" aria-hidden="true">
           <svg width="28" height="28" viewBox="0 0 124 124" fill="none" xmlns="http://www.w3.org/2000/svg">
             <path d="M62 124C96.2417 124 124 96.2417 124 62C124 27.7583 96.2417 0 62 0C27.7583 0 0 27.7583 0 62C0 96.2417 27.7583 124 62 124Z" fill="black"/>
             <path d="M69.6709 24.0399C69.6709 29.5848 65.1759 34.0798 59.631 34.0798C54.0861 34.0798 49.5911 29.5848 49.5911 24.0399C49.5911 18.495 54.0861 14 59.631 14C65.1759 14 69.6709 18.495 69.6709 24.0399Z" fill="white"/>
@@ -14114,13 +15123,40 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           </svg>
         </div>
         <div class="min-w-0">
-          <h1 class="text-[13px] xl:text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap">KiBlocks <span class="hidden xl:inline">PCBFab &middot; </span>CAM Studio</h1>
-          <div id="cam-hdr-machine-meta" class="text-[11px] font-mono text-slate-400 truncate max-w-[175px] xl:max-w-[260px]">{svg_escape(hdr_meta_text)}</div>
+          <div class="flex items-center gap-1.5">
+            <h1 class="text-[13px] xl:text-sm font-bold tracking-tight text-slate-100 whitespace-nowrap">KiBlocks CAM</h1>
+            <span class="hidden sm:inline-flex px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/35 text-cyan-300 font-mono text-[9.5px] font-bold uppercase tracking-wider">Job Studio</span>
+          </div>
+          <div id="cam-hdr-machine-meta" class="text-[11px] font-mono text-slate-400 truncate max-w-[145px] sm:max-w-[195px] xl:max-w-[260px]">{svg_escape(hdr_meta_text)}</div>
         </div>
       </div>
 
-      <!-- Minimalist Tab Switcher -->
-      <nav class="flex flex-wrap lg:flex-nowrap items-center gap-0.5 xl:gap-1 text-[11px] xl:text-xs shrink-0" role="tablist" aria-label="Workspace Tabs">
+      <!-- Compact Status & Safety Indicators (Always visible on top row on mobile alongside brand) -->
+      <div class="flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap lg:order-3">
+        <button type="button" id="btn-virtual-estop" onclick="triggerVirtualEStop()"
+                class="h-8 inline-flex items-center gap-1 px-2 xl:px-2.5 rounded-lg bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold border border-red-400/60 shadow-lg shadow-red-950/60 transition cursor-pointer shrink-0"
+                data-tip="VIRTUAL E-STOP: Immediate Feed Hold (!) + Soft Reset (0x18) + Spindle OFF (M5)" aria-label="Virtual Emergency Stop">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <span>E-STOP</span>
+        </button>
+        <span id="cam-hdr-zswitch" class="hidden sm:inline-flex w-8 h-8 items-center justify-center rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 cursor-help shrink-0"
+              data-tip="Z-Switch Keep-Out: X{z_switch_x:.1f} Y{z_switch_y:.1f}mm">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </span>
+        <span class="hidden md:inline-flex h-8 items-center px-2 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] text-amber-300 shrink-0"
+              data-tip="{len(holders_mgr.holders)} bed clamps &bull; Y-Split {y_split:.0f}mm &bull; {svg_escape(breakaway_cfg.label)}">
+          {len(holders_mgr.holders)} Clamps
+        </span>
+        <a id="cam-hdr-controller-link" href="http://{svg_escape(eff_endpoint)}" target="_blank" rel="noopener noreferrer"
+           class="h-8 inline-flex items-center gap-1.5 px-2 xl:px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition shrink-0"
+           data-tip="Open Active CNC Controller WebUI in new tab">
+          <span id="cam-hdr-controller-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse shrink-0" aria-hidden="true"></span>
+          <span id="cam-hdr-ip-label" class="font-mono text-[11px] truncate max-w-[95px] sm:max-w-[145px] xl:max-w-[230px]">{svg_escape(eff_hdr_label)}</span>
+        </a>
+      </div>
+
+      <!-- Minimalist Tab Switcher (Horizontal Thumb Rail on Mobile, Centered on Desktop) -->
+      <nav class="w-full lg:w-auto lg:order-2 flex flex-nowrap xl:flex-nowrap items-center gap-1 text-xs overflow-x-auto no-scrollbar pb-0.5 lg:pb-0" role="tablist" aria-label="Workspace Tabs">
         <button type="button" data-tab="section-fluidnc-upload" onclick="switchDashboardTab('section-fluidnc-upload')" role="tab" aria-selected="true"
                 class="nav-tab active h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
@@ -14146,6 +15182,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M2 10h20"/></svg>
           <span>CNC Bed</span>
         </button>
+        <button type="button" data-tab="section-region-mill" onclick="switchDashboardTab('section-region-mill')" role="tab" aria-selected="false"
+                class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer" data-tip="Select rectangular sheet area to re-mill missed spots">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 2v14a2 2 0 0 0 2 2h14"/><path d="M18 22V8a2 2 0 0 0-2-2H2"/></svg>
+          <span>Area Mill</span>
+        </button>
         <button type="button" data-tab="section-checklist" onclick="switchDashboardTab('section-checklist')" role="tab" aria-selected="false"
                 class="nav-tab h-8 px-1.5 xl:px-2.5 rounded-lg border border-transparent text-slate-400 hover:text-slate-100 hover:bg-slate-800/60 transition font-medium inline-flex items-center gap-1 whitespace-nowrap cursor-pointer">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
@@ -14157,34 +15198,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           <span>Macros</span>
         </button>
       </nav>
-
-      <!-- Compact Status & Safety Indicators -->
-      <div class="flex items-center gap-1.5 text-xs shrink-0 whitespace-nowrap">
-        <button type="button" id="btn-virtual-estop" onclick="triggerVirtualEStop()"
-                class="h-8 inline-flex items-center gap-1 px-2 xl:px-2.5 rounded-lg bg-red-600 hover:bg-red-500 active:scale-95 text-white font-bold border border-red-400/60 shadow-lg shadow-red-950/60 transition cursor-pointer shrink-0"
-                data-tip="VIRTUAL E-STOP: Immediate Feed Hold (!) + Soft Reset (0x18) + Spindle OFF (M5)" aria-label="Virtual Emergency Stop">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-          <span>E-STOP</span>
-        </button>
-        <span id="cam-hdr-zswitch" class="w-8 h-8 inline-flex items-center justify-center rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 cursor-help shrink-0"
-              data-tip="Z-Switch Keep-Out: X{z_switch_x:.1f} Y{z_switch_y:.1f}mm">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-        </span>
-        <span class="h-8 inline-flex items-center px-2 rounded-lg bg-slate-900 border border-slate-800 font-mono text-[11px] text-amber-300 shrink-0"
-              data-tip="{len(holders_mgr.holders)} bed clamps &bull; Y-Split {y_split:.0f}mm &bull; {svg_escape(breakaway_cfg.label)}">
-          {len(holders_mgr.holders)} Clamps
-        </span>
-        <a id="cam-hdr-controller-link" href="http://{svg_escape(eff_endpoint)}" target="_blank" rel="noopener noreferrer"
-           class="h-8 inline-flex items-center gap-1.5 px-2 xl:px-2.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium transition shrink-0"
-           data-tip="Open Active CNC Controller WebUI in new tab">
-          <span id="cam-hdr-controller-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse shrink-0" aria-hidden="true"></span>
-          <span id="cam-hdr-ip-label" class="font-mono text-[11px] truncate max-w-[140px] xl:max-w-[230px]">{svg_escape(eff_hdr_label)}</span>
-        </a>
-      </div>
     </div>
   </header>
 
-  <main class="max-w-[1440px] mx-auto px-4 sm:px-5 py-4">
+  <main class="max-w-[1440px] mx-auto px-2.5 sm:px-5 py-3 sm:py-4">
     <!-- Global FluidNC Error & Alarm Banner (visible across all tabs) -->
     <div id="fluidnc-error-banner" role="alert" aria-live="assertive"
          class="hidden mb-3.5 px-3.5 py-2.5 rounded-xl bg-red-950/90 border border-red-500/75 shadow-lg shadow-red-950/40 text-red-100 flex flex-wrap items-center justify-between gap-3">
@@ -14366,7 +15383,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               <input type="text" id="fluidnc-ip-input" value="{svg_escape(eff_ip)}" onchange="updateFluidNCIp(this.value)"
                      class="w-28 bg-transparent text-slate-100 font-mono text-xs focus:outline-none">
             </div>
-            <div id="cnc-usb-controls" class="h-8 inline-flex items-center gap-1.5 bg-slate-900/90 border border-cyan-500/30 rounded-lg px-2">
+            <div id="cnc-usb-controls" class="min-h-[32px] inline-flex flex-wrap items-center gap-1.5 bg-slate-900/90 border border-cyan-500/30 rounded-lg px-2 py-0.5 max-w-full">
               <select id="cnc-usb-port-select" onchange="saveUIConfigPartial({{ cnc_serial_port: this.value }})" data-tip="CNC USB Serial Port (/dev/ttyUSB* or /dev/ttyACM*)"
                       class="bg-transparent text-slate-100 font-mono text-xs focus:outline-none max-w-[140px] cursor-pointer">
                 <option value="auto" class="bg-slate-950">Auto CNC USB</option>
@@ -14383,13 +15400,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             </div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+          <div class="flex flex-wrap items-center gap-1.5 w-full sm:w-auto shrink-0">
             <select id="fluidnc-target-select" data-tip="Target Storage" class="h-8 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 text-slate-200 font-mono text-xs focus:outline-none">
               <option value="sd" selected>SD (/upload)</option>
               <option value="flash">Flash (/files)</option>
             </select>
             <input type="text" id="fluidnc-search-input" placeholder="Filter files..." oninput="filterFluidNCSearch(this.value)"
-                   class="h-8 w-36 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-blue-500">
+                   class="h-8 flex-1 sm:flex-none w-28 sm:w-36 bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 text-slate-100 font-mono text-xs focus:outline-none focus:border-blue-500">
             <button type="button" onclick="uploadAllSheetGCodeToFluidNC()" id="btn-batch-upload"
                     class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs inline-flex items-center gap-1.5 shadow-sm transition cursor-pointer shrink-0 whitespace-nowrap"
                     data-tip="Upload all visible G-code files in sequence">
@@ -14514,8 +15531,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               </div>
             </div>
             <div class="relative">
-              <canvas id="dispatch-live-canvas" class="w-full h-[280px] sm:h-[310px] rounded-lg bg-[#04060b] cursor-grab"></canvas>
-              <span id="live-preview-cursor-mm" class="pointer-events-none absolute bottom-1.5 right-2 px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800/80 font-mono text-[10px] text-slate-400">Wheel: Zoom · Drag: Pan</span>
+              <canvas id="dispatch-live-canvas" class="w-full h-[230px] sm:h-[310px] rounded-lg bg-[#04060b] cursor-grab" style="touch-action:none;"></canvas>
+              <span id="live-preview-cursor-mm" class="pointer-events-none absolute bottom-1.5 right-2 px-1.5 py-0.5 rounded bg-slate-950/80 border border-slate-800/80 font-mono text-[10px] text-slate-400">Pinch/Wheel: Zoom · Drag: Pan</span>
             </div>
           </div>
 
@@ -14638,7 +15655,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div id="circuit-svg-stage" class="lg:col-span-8 blueprint-stage relative overflow-hidden p-4 rounded-xl border border-slate-800/90 flex justify-center items-center svg-container min-h-[380px] select-none">
+        <div id="circuit-svg-stage" class="lg:col-span-8 blueprint-stage relative overflow-hidden p-3 sm:p-4 rounded-xl border border-slate-800/90 flex justify-center items-center svg-container min-h-[250px] sm:min-h-[380px] select-none">
           {svg_zoom_bar_circuit}
           <div id="circuit-svg-wrap" class="relative inline-block leading-none max-w-full" style="transform-origin: center center;">
             <img id="circuit-svg-img" src="{img_prefix}Circuit_{first_proj_id}_Composite_Stackup.svg" alt="Circuit Gerber Step Preview" class="block max-h-[520px] max-w-full w-auto h-auto pointer-events-none select-none">
@@ -14698,15 +15715,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <aside class="lg:col-span-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 flex flex-col">
+        <aside class="order-2 lg:order-1 lg:col-span-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 flex flex-col">
           <div class="flex items-center justify-between px-1 pb-2 mb-2 border-b border-slate-800/80">
             <span class="text-xs font-semibold text-slate-300">Instances</span>
             <span id="unit-submenu-count" class="text-[11px] font-mono text-slate-400"></span>
           </div>
-          <div id="unit-submenu-list" class="space-y-1.5"></div>
+          <div id="unit-submenu-list" class="space-y-1.5 max-h-[240px] lg:max-h-[540px] overflow-y-auto pr-0.5"></div>
         </aside>
 
-        <div class="lg:col-span-8 lg:sticky lg:top-4 bg-[#0b101b] rounded-xl border border-slate-800 p-4 flex flex-col justify-between">
+        <div class="order-1 lg:order-2 lg:col-span-8 lg:sticky lg:top-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 sm:p-4 flex flex-col justify-between">
           <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-3 border-b border-slate-800/80">
             <div class="flex flex-wrap items-center gap-2">
               <span id="unit-stage-pcb" class="px-2 py-0.5 text-xs font-mono font-bold rounded bg-amber-500/20 text-amber-300">-</span>
@@ -14731,7 +15748,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             </div>
           </div>
 
-          <div id="unit-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-4 flex justify-center items-center min-h-[340px] select-none">
+          <div id="unit-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-3 sm:p-4 flex justify-center items-center min-h-[250px] sm:min-h-[340px] select-none">
             {svg_zoom_bar_unit}
             <img id="unit-stage-img" src="{img_prefix}Unit_{all_units[0].unit_id if all_units else ''}_FrontSide.svg" alt="Single Manufactured Unit Preview" class="max-h-[420px] w-auto object-contain rounded pointer-events-none">
           </div>
@@ -14821,15 +15838,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       </div>
 
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <aside class="lg:col-span-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 flex flex-col">
+        <aside class="order-2 lg:order-1 lg:col-span-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 flex flex-col">
           <div class="flex items-center justify-between px-1 pb-2 mb-2 border-b border-slate-800/80">
             <span class="text-xs font-semibold text-slate-300">Timeline</span>
             <span id="bed-ops-count" class="text-[11px] font-mono text-slate-400"></span>
           </div>
-          <div id="bed-ops-submenu" class="space-y-1.5"></div>
+          <div id="bed-ops-submenu" class="space-y-1.5 max-h-[240px] lg:max-h-[560px] overflow-y-auto pr-0.5"></div>
         </aside>
 
-        <div class="lg:col-span-8 lg:sticky lg:top-4 bg-[#0b101b] rounded-xl border border-slate-800 p-4 flex flex-col justify-between gap-4">
+        <div class="order-1 lg:order-2 lg:col-span-8 lg:sticky lg:top-4 bg-[#0b101b] rounded-xl border border-slate-800 p-3 sm:p-4 flex flex-col justify-between gap-4">
           <div class="flex flex-wrap items-center justify-between gap-2 pb-2.5 border-b border-slate-800/80">
             <div>
               <h3 id="bed-op-title" class="text-sm font-bold text-slate-100">-</h3>
@@ -14838,7 +15855,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             <span id="bed-mirror-pill" class="px-2 py-0.5 text-[11px] font-mono rounded">-</span>
           </div>
 
-          <div id="bed-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-3 flex justify-center items-center min-h-[360px] select-none">
+          <div id="bed-svg-stage" class="blueprint-stage relative overflow-hidden rounded-xl border border-slate-800/90 p-3 flex justify-center items-center min-h-[250px] sm:min-h-[360px] select-none">
             {svg_zoom_bar_bed}
             <img id="bed-op-img" src="" alt="CNC Bed Operation Toolpath View" class="max-h-[500px] w-full object-contain rounded pointer-events-none">
           </div>
@@ -14926,9 +15943,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               </div>
               <span class="text-[10px] font-mono text-slate-400">Mainsail Homing Corners (X / Y / Z / ALL)</span>
             </div>
-            <div class="relative flex items-center justify-center gap-2.5 py-0.5">
-              <svg id="fig-jog-rose" viewBox="-108 -108 216 216" style="touch-action:none;" class="w-full max-w-[248px] select-none"></svg>
-              <svg id="fig-jog-z-bar" viewBox="0 0 44 220" style="touch-action:none;" class="w-[46px] h-[230px] select-none shrink-0"></svg>
+            <div class="relative flex items-center justify-center gap-2 sm:gap-2.5 py-0.5">
+              <svg id="fig-jog-rose" viewBox="-108 -108 216 216" style="touch-action:none;" class="w-full max-w-[215px] sm:max-w-[248px] select-none"></svg>
+              <svg id="fig-jog-z-bar" viewBox="0 0 44 220" style="touch-action:none;" class="w-[42px] sm:w-[46px] h-[200px] sm:h-[230px] select-none shrink-0"></svg>
             </div>
             <div id="fig-jog-mode-hint" class="text-[10px] text-center font-mono text-slate-400">Step mode · Click concentric ring sector to jog</div>
           </div>
@@ -15194,7 +16211,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/></svg>
               </button>
             </div>
-            <div class="grid grid-cols-4 gap-1.5 text-[11px]">
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-[11px]">
               <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hm-xmin" type="number" value="25" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               <div><label class="block text-[9px] text-slate-400">X Max</label><input id="hm-xmax" type="number" value="185" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               <div><label class="block text-[9px] text-slate-400">Y Min</label><input id="hm-ymin" type="number" value="25" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
@@ -15210,16 +16227,147 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         </div>
       </div>
     </section>
+
+    <!-- TAB 8: SHEET REGION / AREA RE-MILL -->
+    <section id="section-region-mill" class="dash-section glass-panel p-4 sm:p-5 rounded-2xl border border-slate-800/90" style="display:none;">
+      <div class="flex flex-wrap items-center justify-between gap-3 pb-3 mb-4 border-b border-slate-800/80">
+        <div>
+          <div class="flex items-center gap-2 flex-wrap">
+            <h2 class="text-base font-semibold text-slate-100">Sheet Region / Area Re-Mill</h2>
+            <span class="px-2 py-0.5 rounded-md text-[10px] font-mono font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/35">Selective Patch Extraction</span>
+          </div>
+          <p class="text-xs text-slate-400 mt-0.5">Select any un-milled rectangular zone on the sheet &amp; re-cut or re-drill only that area with optional extra Z depth and bed height-map leveling.</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 text-xs w-full lg:w-auto">
+          <select id="rm-sheet-select" onchange="populateRegionMillSelectors(this.value); loadRegionMillSource()" class="w-full sm:w-auto bg-[#0b101b] border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-200"></select>
+          <select id="rm-op-select" onchange="loadRegionMillSource(this.value)" class="w-full sm:w-auto bg-[#0b101b] border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-slate-200 sm:max-w-[300px]"></select>
+          <select id="rm-unit-snap" onchange="snapRegionToUnit(this.value)" class="w-full sm:w-auto bg-[#0b101b] border border-slate-700 rounded-lg px-2.5 py-1.5 font-mono text-emerald-300 sm:max-w-[220px]"></select>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+        <div class="lg:col-span-8 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div id="rm-cursor-hud" class="font-mono text-[11px] text-slate-300 bg-[#0b101b] border border-slate-800 rounded-lg px-2.5 py-1 truncate max-w-full">Drag on canvas to draw selection box</div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <div class="inline-flex items-center rounded-lg border border-slate-700 bg-slate-900 overflow-hidden" role="group" aria-label="Touch Canvas Interaction Mode">
+                <button type="button" id="rm-touch-draw" onclick="setRegionTouchMode('draw')" class="px-2 py-1 rounded bg-cyan-600 text-white font-semibold text-[11px] cursor-pointer">Draw Box</button>
+                <button type="button" id="rm-touch-pan" onclick="setRegionTouchMode('pan')" class="px-2 py-1 rounded bg-slate-800 text-slate-300 text-[11px] cursor-pointer">Pan / Zoom</button>
+              </div>
+              <button type="button" onclick="fitRegionBoxToToolpath()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-medium cursor-pointer">Fit Paths</button>
+              <button type="button" onclick="clearRegionBox()" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-900/60 text-slate-300 hover:text-rose-200 border border-slate-700 text-[11px] font-medium cursor-pointer">Clear Box</button>
+              <div class="inline-flex items-center rounded-lg bg-[#0a0e17] border border-slate-800">
+                <button type="button" onclick="zoomRegionMillView(0.82)" class="px-2 py-1 text-slate-300 hover:text-white cursor-pointer" title="Zoom Out">-</button>
+                <span id="rm-zoom-lbl" class="px-1.5 font-mono text-[11px] text-cyan-300">1.0x</span>
+                <button type="button" onclick="zoomRegionMillView(1.22)" class="px-2 py-1 text-slate-300 hover:text-white cursor-pointer" title="Zoom In">+</button>
+                <button type="button" onclick="fitRegionMillView()" class="px-2 py-1 text-[11px] text-slate-400 hover:text-white border-l border-slate-800 cursor-pointer">Fit</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="rm-canvas-wrap" class="relative rounded-xl border border-slate-800 bg-[#070a10] overflow-hidden select-none">
+            <canvas id="rm-canvas" class="w-full h-[300px] sm:h-[470px] block cursor-crosshair" style="touch-action:none;"></canvas>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 px-1">
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-cyan-400 inline-block"></span>Active Inside Box</span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-3 h-0.5 bg-slate-500/60 inline-block"></span>Ignored Outside Box</span>
+              <span class="inline-flex items-center gap-1.5"><span class="w-2.5 h-2.5 border border-dashed border-emerald-400/70 inline-block"></span>PCB Units</span>
+            </div>
+            <span class="font-mono text-[10px] text-slate-500">Drag: Draw/Move/Resize &middot; Wheel: Zoom &middot; Right/Shift+Drag: Pan</span>
+          </div>
+        </div>
+
+        <aside class="lg:col-span-4 bg-[#0b101b] rounded-xl border border-slate-800 p-4 space-y-3.5 text-xs">
+          <div>
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-2">Region Coordinates (Bed mm)</div>
+            <div class="grid grid-cols-2 gap-2 font-mono">
+              <div><label class="block text-[10px] text-slate-400 mb-0.5">X Min (mm)</label><input id="rm-xmin" type="number" step="0.5" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-100"></div>
+              <div><label class="block text-[10px] text-slate-400 mb-0.5">X Max (mm)</label><input id="rm-xmax" type="number" step="0.5" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-100"></div>
+              <div><label class="block text-[10px] text-slate-400 mb-0.5">Y Min (mm)</label><input id="rm-ymin" type="number" step="0.5" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-100"></div>
+              <div><label class="block text-[10px] text-slate-400 mb-0.5">Y Max (mm)</label><input id="rm-ymax" type="number" step="0.5" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-100"></div>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-0.5">Margin (+mm)</label>
+              <input id="rm-margin" type="number" step="0.2" min="0" max="10" value="0.5" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-slate-100">
+            </div>
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-0.5">Boundary Mode</label>
+              <select id="rm-mode" onchange="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-slate-100">
+                <option value="clip" selected>Clip at Box Edge</option>
+                <option value="loops">Keep Full Loops Touching</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="pt-2 border-t border-slate-800/80 space-y-2">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-300/90">Re-Mill Compensation (Optional)</div>
+            <div class="grid grid-cols-3 gap-2">
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-0.5" data-tip="Negative deepens cut Z cleanly on un-milled spots (e.g. -0.03)">Extra Z (mm)</label>
+                <input id="rm-zoffset" type="number" step="0.01" min="-0.5" max="0.2" value="0.00" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-amber-300">
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-0.5">Passes</label>
+                <input id="rm-passes" type="number" min="1" max="5" value="1" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-slate-100">
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-0.5">Feed Ovr</label>
+                <input id="rm-feed-ovr" type="number" min="20" max="3000" placeholder="Auto" oninput="onRegionNumericChange()" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-slate-100">
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-1.5 text-[10px] font-mono">
+              <button type="button" onclick="setRegionZOffsetPreset(0)" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer">0.00</button>
+              <button type="button" onclick="setRegionZOffsetPreset(-0.02)" class="px-2 py-0.5 rounded bg-amber-950/60 hover:bg-amber-800/70 text-amber-300 border border-amber-500/35 cursor-pointer">-0.02mm</button>
+              <button type="button" onclick="setRegionZOffsetPreset(-0.04)" class="px-2 py-0.5 rounded bg-amber-950/60 hover:bg-amber-800/70 text-amber-300 border border-amber-500/35 cursor-pointer">-0.04mm</button>
+              <button type="button" onclick="setRegionZOffsetPreset(-0.06)" class="px-2 py-0.5 rounded bg-amber-950/60 hover:bg-amber-800/70 text-amber-300 border border-amber-500/35 cursor-pointer">-0.06mm</button>
+            </div>
+            <label class="flex items-center gap-2 text-xs text-slate-200 cursor-pointer pt-1">
+              <input type="checkbox" id="rm-apply-hm" checked onchange="onRegionNumericChange()" class="accent-emerald-500">
+              <span>Apply Active Bed Height-Map Leveling</span>
+            </label>
+            <label class="flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
+              <input type="checkbox" id="rm-skip-m0" onchange="onRegionNumericChange()" class="accent-sky-500">
+              <span>Skip Startup Verify Pause (M0)</span>
+            </label>
+          </div>
+
+          <div id="rm-stats-summary" class="p-2.5 rounded-lg bg-[#0f1523] border border-slate-800/80 text-xs">
+            Select a region to preview moves.
+          </div>
+          <div id="rm-status-msg" class="text-[11px] font-mono text-slate-400">Ready</div>
+
+          <div id="rm-stream-status" class="hidden p-2.5 rounded-lg bg-cyan-950/35 border border-cyan-500/40 space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-[11px] font-mono text-cyan-200">
+              <span id="rm-stream-text" class="truncate">Streaming...</span>
+              <button type="button" onclick="stopOngoingStream()" class="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-bold cursor-pointer">Stop</button>
+            </div>
+            <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden"><div id="rm-stream-bar" class="h-full bg-cyan-400 transition-all" style="width:0%"></div></div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2 pt-1">
+            <button type="button" onclick="extractRegionPatchGcode(true)" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold cursor-pointer">Refresh Patch</button>
+            <button type="button" onclick="previewRegionMillGcode()" class="px-3 py-2 rounded-lg bg-cyan-950/70 hover:bg-cyan-800/70 text-cyan-200 border border-cyan-500/40 font-semibold cursor-pointer">Preview 2D/3D</button>
+            <button type="button" onclick="downloadRegionMillGcode()" class="px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-semibold cursor-pointer">Download .gcode</button>
+            <button type="button" onclick="streamRegionMillGcode(this)" class="px-3 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold shadow-sm cursor-pointer">Stream to CNC</button>
+          </div>
+        </aside>
+      </div>
+    </section>
   </main>
 
   <!-- Quick Custom Dispatch Routine Modal -->
-  <div id="dispatch-quick-routine-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-3">
+  <div id="dispatch-quick-routine-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg max-h-[94dvh] overflow-y-auto p-3.5 sm:p-5 space-y-3">
       <div class="flex items-center justify-between border-b border-slate-800 pb-2">
         <h3 class="text-sm font-bold text-slate-100">New Custom Dispatch Routine</h3>
         <button type="button" onclick="closeQuickRoutineModal()" class="text-slate-400 hover:text-white text-xs cursor-pointer">Close</button>
       </div>
-      <div class="grid grid-cols-2 gap-2.5 text-xs">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
         <div>
           <label class="block text-[10px] uppercase text-slate-400 mb-1" for="qr-name">Routine Name</label>
           <input id="qr-name" type="text" placeholder="e.g. Probe Corner Z0" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100">
@@ -15229,7 +16377,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           <select id="qr-scope" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-slate-100"></select>
         </div>
       </div>
-      <div class="grid grid-cols-2 gap-2.5 text-xs items-center">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs items-center">
         <div>
           <label class="block text-[10px] uppercase text-slate-400 mb-1" for="qr-desc">Description</label>
           <input id="qr-desc" type="text" placeholder="Shown on hover in Dispatch" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-slate-100">
@@ -15260,8 +16408,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Live Machine Bed-Mesh Scan Preview Modal -->
-  <div id="hm-live-scan-modal" class="hidden fixed inset-0 z-[77] bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-5">
-    <div class="bg-[#0d111a] border border-emerald-500/50 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[93vh] flex flex-col overflow-hidden">
+  <div id="hm-live-scan-modal" class="hidden fixed inset-0 z-[77] bg-black/85 backdrop-blur-sm flex items-center justify-center p-2 sm:p-5">
+    <div class="bg-[#0d111a] border border-emerald-500/50 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[95dvh] flex flex-col overflow-hidden">
       <div class="px-4 py-3 bg-slate-900/95 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-2.5 flex-wrap">
           <h3 class="text-sm font-bold text-slate-100">Live Machine &amp; Bed-Mesh Scan Preview</h3>
@@ -15287,7 +16435,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             </div>
           </div>
 
-          <canvas id="hm-live-machine-canvas" class="w-full h-[380px] sm:h-[420px] rounded-xl bg-[#070a10] border border-slate-800"></canvas>
+          <canvas id="hm-live-machine-canvas" class="w-full h-[250px] sm:h-[420px] rounded-xl bg-[#070a10] border border-slate-800"></canvas>
 
           <div class="flex flex-wrap items-center justify-between gap-2 px-1 text-[11px] font-mono text-slate-400">
             <div class="flex flex-wrap items-center gap-3">
@@ -15345,7 +16493,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 <option value="switch">Mechanical Z-Switch</option>
               </select>
             </div>
-            <div class="grid grid-cols-4 gap-1 text-[11px]">
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-1 text-[11px]">
               <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hml-xmin" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               <div><label class="block text-[9px] text-slate-400">X Max</label><input id="hml-xmax" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               <div><label class="block text-[9px] text-slate-400">Y Min</label><input id="hml-ymin" type="number" oninput="syncLiveHmGridInputs(true)" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
@@ -15386,7 +16534,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               </div>
               <details class="rounded-lg bg-violet-950/25 border border-violet-500/35 px-2 py-1 text-[10px]">
                 <summary class="cursor-pointer font-semibold text-violet-200 select-none">Custom Preset Limits (Auto-expands on Save)</summary>
-                <div class="grid grid-cols-5 gap-1 pt-1.5">
+                <div class="grid grid-cols-2 sm:grid-cols-5 gap-1 pt-1.5">
                   <div><label class="block text-[8.5px] text-violet-300/90">Max Nx</label><input id="hml-lim-nx" type="number" min="2" max="60" value="20" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
                   <div><label class="block text-[8.5px] text-violet-300/90">Max Ny</label><input id="hml-lim-ny" type="number" min="2" max="60" value="20" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
                   <div><label class="block text-[8.5px] text-violet-300/90">Max Pt1 Z</label><input id="hml-lim-searchz" type="number" min="3" max="120" value="45" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
@@ -15422,8 +16570,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Height-Map vs Flat Bed Dispatch Selection Modal -->
-  <div id="dispatch-heightmap-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-4">
+  <div id="dispatch-heightmap-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg max-h-[94dvh] overflow-y-auto p-3.5 sm:p-5 space-y-4">
       <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
         <div class="min-w-0">
           <div class="flex items-center gap-2 flex-wrap">
@@ -15482,8 +16630,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Conductive Probing Ground & Trigger Confirmation Modal -->
-  <div id="conductive-probe-confirm-modal" class="hidden fixed inset-0 z-[82] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-[#0d111a] border border-amber-500/60 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">
+  <div id="conductive-probe-confirm-modal" class="hidden fixed inset-0 z-[82] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-amber-500/60 rounded-2xl shadow-2xl w-full max-w-md max-h-[94dvh] overflow-y-auto p-4 sm:p-5 space-y-4">
       <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
         <div class="flex items-center gap-3">
           <span class="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300 shrink-0">
@@ -15538,8 +16686,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Pre-Flight Confirmation Modal (Asked BEFORE streaming any Macro or G-code) -->
-  <div id="preflight-confirm-modal" class="hidden fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-[#0d111a] border border-blue-500/50 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">
+  <div id="preflight-confirm-modal" class="hidden fixed inset-0 z-[75] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-blue-500/50 rounded-2xl shadow-2xl w-full max-w-md max-h-[94dvh] overflow-y-auto p-4 sm:p-5 space-y-4">
       <div class="flex items-center gap-3">
         <span class="p-2 rounded-xl bg-blue-500/15 border border-blue-500/40 text-blue-300">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="5 3 19 12 5 21 5 3"/></svg>
@@ -15559,8 +16707,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- M0 Operator Verification / Continue or Abort Modal -->
-  <div id="m0-confirm-modal" class="hidden fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-    <div class="bg-[#0d111a] border border-amber-500/50 rounded-2xl shadow-2xl w-full max-w-md p-5 space-y-4">
+  <div id="m0-confirm-modal" class="hidden fixed inset-0 z-[70] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+    <div class="bg-[#0d111a] border border-amber-500/50 rounded-2xl shadow-2xl w-full max-w-md max-h-[94dvh] overflow-y-auto p-4 sm:p-5 space-y-4">
       <div class="flex items-center gap-3">
         <span class="p-2 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-300">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
@@ -15583,8 +16731,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </div>
 
   <!-- Interactive G-Code Toolpath Viewer Modal -->
-  <div id="gcode-viewer-modal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
-    <div class="bg-[#0d111a] border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[94vh] flex flex-col overflow-hidden">
+  <div id="gcode-viewer-modal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-1.5 sm:p-4">
+    <div class="bg-[#0d111a] border border-slate-700/80 rounded-2xl shadow-2xl w-full max-w-6xl max-h-[96dvh] flex flex-col overflow-hidden">
       <div class="px-4 py-2.5 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
         <div class="min-w-0">
           <div class="flex items-center gap-2 min-w-0">
@@ -15661,14 +16809,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         <div class="lg:col-span-2 relative bg-[#070a10] flex flex-col min-h-0">
           <div id="gv-sim-hud" class="px-3 py-1 bg-slate-900/90 border-b border-slate-800/80 flex flex-wrap items-center gap-3 font-mono text-[11px] text-slate-300 shrink-0"></div>
           <div class="relative flex-1 min-h-[220px]">
-            <canvas id="gv-canvas" class="w-full h-full min-h-[220px] block cursor-grab active:cursor-grabbing"></canvas>
-            <span id="gv-cursor-mm" class="pointer-events-none absolute bottom-2 right-2.5 px-2 py-0.5 rounded bg-slate-950/85 border border-slate-800 font-mono text-[10px] text-slate-400">Wheel: Zoom · Drag: Pan · DblClick: 2.2x</span>
+            <canvas id="gv-canvas" class="w-full h-full min-h-[220px] block cursor-grab active:cursor-grabbing" style="touch-action:none;"></canvas>
+            <span id="gv-cursor-mm" class="pointer-events-none absolute bottom-2 right-2.5 px-2 py-0.5 rounded bg-slate-950/85 border border-slate-800 font-mono text-[10px] text-slate-400">Wheel/Pinch: Zoom · Drag: Pan</span>
           </div>
           <div class="px-4 py-2 bg-slate-900/80 border-t border-slate-800 flex items-center gap-3 shrink-0">
             <input type="range" id="gv-progress-slider" min="0" max="100" value="100" oninput="scrubGCodeProgress(this.value)" class="w-full accent-cyan-400 cursor-pointer">
           </div>
         </div>
-        <div id="gv-source-code" class="bg-slate-950 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto font-mono text-[11px] min-h-0 max-h-full p-1"></div>
+        <div id="gv-source-code" class="bg-slate-950 border-t lg:border-t-0 lg:border-l border-slate-800 overflow-y-auto font-mono text-[11px] min-h-0 max-h-[145px] lg:max-h-full p-1"></div>
       </div>
 
       <div id="gv-dispatch-footer" class="px-4 py-2.5 bg-slate-900/95 border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
@@ -20034,6 +21182,459 @@ def relevel_gcode_directory(
     return count
 
 
+def _clip_segment_to_box(
+    x1: float, y1: float, z1: float,
+    x2: float, y2: float, z2: float,
+    bx0: float, by0: float, bx1: float, by1: float,
+) -> Optional[Tuple[float, float, float, float, float, float]]:
+    """Liang-Barsky 2D segment clip against [bx0, bx1] x [by0, by1] with linear Z interpolation."""
+    dx = x2 - x1
+    dy = y2 - y1
+    dz = z2 - z1
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, x1 - bx0), (dx, bx1 - x1), (-dy, y1 - by0), (dy, by1 - y1)):
+        if abs(p) < 1e-12:
+            if q < -1e-9:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1 + 1e-9:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0 - 1e-9:
+                    return None
+                if r < t1:
+                    t1 = r
+    if t0 > t1 + 1e-9:
+        return None
+    t0 = max(0.0, min(1.0, t0))
+    t1 = max(t0, min(1.0, t1))
+    return (
+        x1 + dx * t0, y1 + dy * t0, z1 + dz * t0,
+        x1 + dx * t1, y1 + dy * t1, z1 + dz * t1,
+    )
+
+
+def extract_region_gcode(
+    gcode_text: str,
+    x_min: float,
+    x_max: float,
+    y_min: float,
+    y_max: float,
+    margin: float = 0.5,
+    mode: str = "clip",
+    z_offset_mm: float = 0.0,
+    feed_override: Optional[float] = None,
+    passes: int = 1,
+    skip_m0: bool = False,
+    source_filename: str = "",
+    park_x: float = 275.0,
+    park_y: float = 0.0,
+) -> Dict[str, Any]:
+    """
+    Extract a rectangular region [x_min..x_max, y_min..y_max] (+ margin) from a flat G-code file.
+    Supports:
+      - 'clip': Liang-Barsky clips linear & subdivided arc moves strictly inside the box
+      - 'loops': retains complete tool-down loops/peck cycles whose path touches the box
+    Preserves safety retracts (G53 G0 Z10 / Safe Z), spindle speed, peck cycles, and machine park.
+    """
+    bx0 = min(float(x_min), float(x_max)) - max(0.0, float(margin or 0.0))
+    bx1 = max(float(x_min), float(x_max)) + max(0.0, float(margin or 0.0))
+    by0 = min(float(y_min), float(y_max)) - max(0.0, float(margin or 0.0))
+    by1 = max(float(y_min), float(y_max)) + max(0.0, float(margin or 0.0))
+    sel_mode = "loops" if str(mode or "clip").lower().strip() == "loops" else "clip"
+    dz_extra = float(z_offset_mm or 0.0)
+    eff_passes = max(1, min(5, int(passes or 1)))
+    f_ovr = float(feed_override) if (feed_override is not None and float(feed_override) > 0) else None
+
+    raw_lines = (gcode_text or "").splitlines()
+    safe_z = 5.0
+    machine_safe_z = 10.0
+    spindle_rpm = 10000
+    dwell_sec = 1.5
+    plunge_feed = 80.0
+    verify_pt: Optional[Tuple[float, float, float]] = None
+    src_park_x = float(park_x)
+    src_park_y = float(park_y)
+
+    # Scan preamble/footer hints and decompose into cutting loops
+    cur_x, cur_y, cur_z = 0.0, 0.0, 5.0
+    motion_mode = 0
+    cur_feed = 300.0
+    abs_mode = True
+    saw_spindle = False
+    pending_verify = False
+
+    # Atomic cutting groups: list of {"events": [("plunge"|"cut", ...), ...]}
+    cut_groups: List[Dict[str, Any]] = []
+    cur_group: Optional[Dict[str, Any]] = None
+
+    def _in_box(px: float, py: float) -> bool:
+        return (bx0 - 1e-6) <= px <= (bx1 + 1e-6) and (by0 - 1e-6) <= py <= (by1 + 1e-6)
+
+    def _flush_group():
+        nonlocal cur_group
+        if cur_group and cur_group["events"]:
+            cut_groups.append(cur_group)
+        cur_group = None
+
+    def _ensure_group() -> Dict[str, Any]:
+        nonlocal cur_group
+        if cur_group is None:
+            cur_group = {"events": [], "touches": False}
+        return cur_group
+
+    for raw in raw_lines:
+        code_no_semi = raw.split(";")[0].strip()
+        code_clean = re.sub(r"\([^()]*\)", "", code_no_semi).strip()
+        up = code_clean.upper()
+        if not up:
+            continue
+
+        if re.search(r"\bG91\b", up):
+            abs_mode = False
+            continue
+        if re.search(r"\bG90\b", up):
+            abs_mode = True
+            continue
+        if re.search(r"\bG20\b|\bG21\b", up):
+            continue
+
+        is_g53 = bool(re.search(r"\bG53\b", up))
+        if is_g53:
+            if not saw_spindle:
+                mz53 = re.search(r"Z([-+]?\d+(?:\.\d+)?)", up)
+                if mz53:
+                    machine_safe_z = max(5.0, float(mz53.group(1)))
+            else:
+                mx53 = re.search(r"X([-+]?\d+(?:\.\d+)?)", up)
+                my53 = re.search(r"Y([-+]?\d+(?:\.\d+)?)", up)
+                if mx53:
+                    src_park_x = float(mx53.group(1))
+                if my53:
+                    src_park_y = float(my53.group(1))
+            continue
+
+        m_sp = re.search(r"\bS(\d+)\b", up)
+        if re.search(r"\bM0*[34]\b", up):
+            saw_spindle = True
+            if m_sp:
+                spindle_rpm = int(m_sp.group(1))
+            continue
+        if re.search(r"\bM0*5\b", up):
+            if "verify point" in raw.lower():
+                pending_verify = True
+            else:
+                _flush_group()
+            continue
+        if re.search(r"\bM0*2\b|\bM30\b", up):
+            _flush_group()
+            break
+        if re.search(r"\bM0*[01]\b", up):
+            pending_verify = False
+            continue
+
+        g_match = re.search(r"\bG0*([0-4])(?=\s|$|[XYZIJFP])", up)
+        if g_match:
+            motion_mode = int(g_match.group(1))
+            if motion_mode == 4:
+                mp = re.search(r"\bP([-+]?\d+(?:\.\d+)?)", up)
+                if mp:
+                    dwell_sec = max(0.2, float(mp.group(1)))
+                motion_mode = 0
+                continue
+
+        mx = re.search(r"X([-+]?\d+(?:\.\d+)?)", up)
+        my = re.search(r"Y([-+]?\d+(?:\.\d+)?)", up)
+        mz = re.search(r"Z([-+]?\d+(?:\.\d+)?)", up)
+        mi = re.search(r"I([-+]?\d+(?:\.\d+)?)", up)
+        mj = re.search(r"J([-+]?\d+(?:\.\d+)?)", up)
+        mf = re.search(r"F([-+]?\d+(?:\.\d+)?)", up)
+        if mf:
+            cur_feed = max(10.0, float(mf.group(1)))
+        if not (mx or my or mz):
+            continue
+
+        nx = (float(mx.group(1)) if abs_mode else cur_x + float(mx.group(1))) if mx else cur_x
+        ny = (float(my.group(1)) if abs_mode else cur_y + float(my.group(1))) if my else cur_y
+        nz = (float(mz.group(1)) if abs_mode else cur_z + float(mz.group(1))) if mz else cur_z
+
+        if not saw_spindle:
+            if not pending_verify and (
+                (motion_mode in (1, 2, 3) and mz and nz <= 0.05)
+                or (motion_mode in (1, 2, 3) and (mx or my) and cur_z <= 0.05)
+            ):
+                saw_spindle = True
+            else:
+                if pending_verify and (mx or my):
+                    verify_pt = (nx, ny, verify_pt[2] if verify_pt else 2.0)
+                elif pending_verify and mz:
+                    vp = verify_pt or (20.0, 20.0, 2.0)
+                    verify_pt = (vp[0], vp[1], nz)
+                elif mz and nz > 1.0:
+                    safe_z = max(2.0, nz)
+                cur_x, cur_y, cur_z = nx, ny, nz
+                continue
+
+        dist2d = math.hypot(nx - cur_x, ny - cur_y)
+        if dist2d < 1e-5:
+            # Pure Z move: plunge (z < cur_z and z <= 0.05) vs hop / safe retract
+            if nz < cur_z - 1e-5 and nz <= 0.05:
+                plunge_feed = cur_feed
+                grp = _ensure_group()
+                grp["events"].append(("plunge", cur_x, cur_y, cur_z, nz, cur_feed))
+                if _in_box(cur_x, cur_y):
+                    grp["touches"] = True
+            elif nz >= safe_z - 0.5 and nz > 1.0:
+                safe_z = max(safe_z, nz)
+                _flush_group()
+            elif nz > cur_z + 1e-5 and cur_group is not None:
+                # Intermediate peck retract hop (e.g. G0 Z0.500 inside peck_drill)
+                cur_group["events"].append(("hop", cur_x, cur_y, nz))
+            cur_x, cur_y, cur_z = nx, ny, nz
+            continue
+
+        # Rapid XY move -> reposition; if tool is above work, close previous group
+        if motion_mode == 0 or (cur_z > 0.1 and nz > 0.1):
+            if cur_z > 1.0:
+                _flush_group()
+            cur_x, cur_y, cur_z = nx, ny, nz
+            continue
+
+        # XY Cutting move (G1 / G2 / G3) at cutting height
+        if motion_mode in (2, 3) and (mi or mj):
+            cx = cur_x + (float(mi.group(1)) if mi else 0.0)
+            cy = cur_y + (float(mj.group(1)) if mj else 0.0)
+            r = math.hypot(cur_x - cx, cur_y - cy)
+            if r > 1e-4:
+                a0 = math.atan2(cur_y - cy, cur_x - cx)
+                a1 = math.atan2(ny - cy, nx - cx)
+                da = a1 - a0
+                if motion_mode == 2:
+                    if da >= -1e-6:
+                        da -= 2.0 * math.pi
+                else:
+                    if da <= 1e-6:
+                        da += 2.0 * math.pi
+                arc_len = abs(da) * r
+                n_steps = max(2, int(math.ceil(arc_len / 0.5)))
+                grp = _ensure_group()
+                px, py, pz = cur_x, cur_y, cur_z
+                for s_idx in range(1, n_steps + 1):
+                    t = s_idx / float(n_steps)
+                    ang = a0 + da * t
+                    sx = nx if s_idx == n_steps else (cx + r * math.cos(ang))
+                    sy = ny if s_idx == n_steps else (cy + r * math.sin(ang))
+                    sz = nz if s_idx == n_steps else (cur_z + (nz - cur_z) * t)
+                    grp["events"].append(("cut", px, py, pz, sx, sy, sz, cur_feed))
+                    if _clip_segment_to_box(px, py, pz, sx, sy, sz, bx0, by0, bx1, by1) is not None:
+                        grp["touches"] = True
+                    px, py, pz = sx, sy, sz
+                cur_x, cur_y, cur_z = nx, ny, nz
+                continue
+
+        grp = _ensure_group()
+        grp["events"].append(("cut", cur_x, cur_y, cur_z, nx, ny, nz, cur_feed))
+        if _clip_segment_to_box(cur_x, cur_y, cur_z, nx, ny, nz, bx0, by0, bx1, by1) is not None:
+            grp["touches"] = True
+        cur_x, cur_y, cur_z = nx, ny, nz
+
+    _flush_group()
+
+    # Emit filtered G-code passes
+    def _adj_z(zv: float, pass_idx: int) -> float:
+        if zv <= 0.05:
+            return round(zv + dz_extra * (pass_idx + 1) / float(eff_passes) if dz_extra != 0.0 and eff_passes > 1 else zv + dz_extra, 4)
+        return round(zv, 4)
+
+    body_lines: List[str] = []
+    kept_cuts = 0
+    kept_plunges = 0
+    kept_cut_dist = 0.0
+    kept_rapid_dist = 0.0
+    min_cut_z = 0.0
+
+    for p_idx in range(eff_passes):
+        if eff_passes > 1:
+            body_lines.append(f"; --- Region Patch Pass {p_idx + 1}/{eff_passes} ---")
+        out_x, out_y, out_z = (verify_pt[0], verify_pt[1], machine_safe_z) if (verify_pt and not skip_m0) else (0.0, 0.0, machine_safe_z)
+        tool_down = False
+        active_feed: Optional[float] = None
+
+        def _retract_safe():
+            nonlocal out_z, tool_down
+            if tool_down or out_z < safe_z - 1e-3:
+                body_lines.append(f"G0 Z{safe_z:.3f}")
+                out_z = safe_z
+            tool_down = False
+
+        for grp in cut_groups:
+            if sel_mode == "loops":
+                if not grp["touches"]:
+                    continue
+                for ev in grp["events"]:
+                    kind = ev[0]
+                    if kind == "plunge":
+                        _, px, py, _, pz, pf = ev
+                        if not tool_down or math.hypot(px - out_x, py - out_y) > 0.02:
+                            _retract_safe()
+                            kept_rapid_dist += math.hypot(px - out_x, py - out_y)
+                            body_lines.append(f"G0 X{px:.3f} Y{py:.3f}")
+                            out_x, out_y = px, py
+                        tz = _adj_z(pz, p_idx)
+                        pf_eff = min(f_ovr, pf) if f_ovr else pf
+                        body_lines.append(f"G1 Z{tz:.4f} F{pf_eff:.1f}")
+                        out_z = tz
+                        min_cut_z = min(min_cut_z, tz)
+                        tool_down = True
+                        kept_plunges += 1
+                    elif kind == "hop":
+                        _, px, py, hz = ev
+                        body_lines.append(f"G0 Z{hz:.3f}")
+                        out_z = hz
+                    elif kind == "cut":
+                        _, sx1, sy1, sz1, sx2, sy2, sz2, sf = ev
+                        if not tool_down or math.hypot(sx1 - out_x, sy1 - out_y) > 0.02:
+                            _retract_safe()
+                            kept_rapid_dist += math.hypot(sx1 - out_x, sy1 - out_y)
+                            body_lines.append(f"G0 X{sx1:.3f} Y{sy1:.3f}")
+                            tz1 = _adj_z(sz1, p_idx)
+                            pf_eff = min(f_ovr, plunge_feed) if f_ovr else plunge_feed
+                            body_lines.append(f"G1 Z{tz1:.4f} F{pf_eff:.1f}")
+                            out_x, out_y, out_z = sx1, sy1, tz1
+                            min_cut_z = min(min_cut_z, tz1)
+                            tool_down = True
+                        tz2 = _adj_z(sz2, p_idx)
+                        ef = f_ovr if f_ovr else sf
+                        z_str = f" Z{tz2:.4f}" if abs(tz2 - out_z) > 1e-4 else ""
+                        f_str = f" F{ef:.1f}" if active_feed != ef else ""
+                        body_lines.append(f"G1 X{sx2:.3f} Y{sy2:.3f}{z_str}{f_str}")
+                        kept_cut_dist += math.hypot(sx2 - sx1, sy2 - sy1)
+                        out_x, out_y, out_z = sx2, sy2, tz2
+                        min_cut_z = min(min_cut_z, tz2)
+                        active_feed = ef
+                        kept_cuts += 1
+                _retract_safe()
+            else:
+                # Clip mode
+                has_xy_cut = any(ev[0] == "cut" for ev in grp["events"])
+                if not has_xy_cut:
+                    # Drill / pure-plunge cycle
+                    for ev in grp["events"]:
+                        if ev[0] == "plunge":
+                            _, px, py, _, pz, pf = ev
+                            if not _in_box(px, py):
+                                continue
+                            if not tool_down or math.hypot(px - out_x, py - out_y) > 0.02:
+                                _retract_safe()
+                                kept_rapid_dist += math.hypot(px - out_x, py - out_y)
+                                body_lines.append(f"G0 X{px:.3f} Y{py:.3f}")
+                                out_x, out_y = px, py
+                            tz = _adj_z(pz, p_idx)
+                            pf_eff = min(f_ovr, pf) if f_ovr else pf
+                            body_lines.append(f"G1 Z{tz:.4f} F{pf_eff:.1f}")
+                            out_z = tz
+                            min_cut_z = min(min_cut_z, tz)
+                            tool_down = True
+                            kept_plunges += 1
+                        elif ev[0] == "hop" and tool_down:
+                            _, px, py, hz = ev
+                            if _in_box(px, py):
+                                body_lines.append(f"G0 Z{hz:.3f}")
+                                out_z = hz
+                    _retract_safe()
+                    continue
+
+                for ev in grp["events"]:
+                    if ev[0] != "cut":
+                        continue
+                    _, sx1, sy1, sz1, sx2, sy2, sz2, sf = ev
+                    clipped = _clip_segment_to_box(sx1, sy1, sz1, sx2, sy2, sz2, bx0, by0, bx1, by1)
+                    if clipped is None:
+                        _retract_safe()
+                        continue
+                    cx1, cy1, cz1, cx2, cy2, cz2 = clipped
+                    if math.hypot(cx2 - cx1, cy2 - cy1) < 1e-4:
+                        continue
+                    if not tool_down or math.hypot(cx1 - out_x, cy1 - out_y) > 0.02:
+                        _retract_safe()
+                        kept_rapid_dist += math.hypot(cx1 - out_x, cy1 - out_y)
+                        body_lines.append(f"G0 X{cx1:.3f} Y{cy1:.3f}")
+                        tz1 = _adj_z(cz1, p_idx)
+                        pf_eff = min(f_ovr, plunge_feed) if f_ovr else plunge_feed
+                        body_lines.append(f"G1 Z{tz1:.4f} F{pf_eff:.1f}")
+                        out_x, out_y, out_z = cx1, cy1, tz1
+                        min_cut_z = min(min_cut_z, tz1)
+                        tool_down = True
+                        kept_plunges += 1
+                    tz2 = _adj_z(cz2, p_idx)
+                    ef = f_ovr if f_ovr else sf
+                    z_str = f" Z{tz2:.4f}" if abs(tz2 - out_z) > 1e-4 else ""
+                    f_str = f" F{ef:.1f}" if active_feed != ef else ""
+                    body_lines.append(f"G1 X{cx2:.3f} Y{cy2:.3f}{z_str}{f_str}")
+                    kept_cut_dist += math.hypot(cx2 - cx1, cy2 - cy1)
+                    out_x, out_y, out_z = cx2, cy2, tz2
+                    min_cut_z = min(min_cut_z, tz2)
+                    active_feed = ef
+                    kept_cuts += 1
+                _retract_safe()
+
+    hdr_lines = [
+        "; === KiBlocks Selected Sheet Region Patch G-Code ===",
+        f"; Source G-Code  : {source_filename or 'sheet_step.gcode'}",
+        f"; Selected Area  : X[{x_min:.2f}..{x_max:.2f}] Y[{y_min:.2f}..{y_max:.2f}] (+margin {margin:.2f}mm -> [{bx0:.2f}..{bx1:.2f}] x [{by0:.2f}..{by1:.2f}])",
+        f"; Mode / Passes  : {sel_mode} | {eff_passes}x | Extra Z Offset {dz_extra:+.3f}mm | Cuts={kept_cuts}, Plunges={kept_plunges}",
+        "G21 ; Millimeter units",
+        "G90 ; Absolute coordinates",
+        f"G53 G0 Z{machine_safe_z:.3f} ; Safe top Z retract",
+    ]
+    if verify_pt and not skip_m0:
+        vx, vy, vz = verify_pt
+        hdr_lines.extend([
+            "M5 ; Ensure spindle is off during verification",
+            f"G53 G0 Z{machine_safe_z:.3f}",
+            f"G0 X{vx:.3f} Y{vy:.3f}",
+            f"G0 Z{vz:.3f}",
+            f"(MSG, Region Patch Verify X{vx:.2f} Y{vy:.2f} Z{vz:.2f} - Continue or Abort)",
+            f"M0 (Region Patch Verify X{vx:.2f} Y{vy:.2f} Z{vz:.2f})",
+            f"G53 G0 Z{machine_safe_z:.3f}",
+        ])
+    hdr_lines.extend([
+        f"M3 S{spindle_rpm} ; Start spindle",
+        f"G4 P{dwell_sec:.1f} ; Spindle spinup dwell",
+        f"G0 Z{safe_z:.3f}",
+    ])
+    ftr_lines = [
+        f"G0 Z{safe_z:.3f}",
+        f"G53 G0 Z{machine_safe_z:.3f} ; Retract Z before park",
+        "M5 ; Stop spindle",
+        "S0",
+        f"G53 G0 X{src_park_x:.3f} Y{src_park_y:.3f} ; Park toolhead",
+        "M2 ; End region patch",
+    ]
+
+    full_lines = hdr_lines + body_lines + ftr_lines
+    return {
+        "gcode": "\n".join(full_lines) + "\n",
+        "stats": {
+            "source_filename": source_filename,
+            "mode": sel_mode,
+            "passes": eff_passes,
+            "box": {"x_min": round(bx0, 3), "x_max": round(bx1, 3), "y_min": round(by0, 3), "y_max": round(by1, 3)},
+            "kept_cuts": kept_cuts,
+            "kept_plunges": kept_plunges,
+            "kept_cut_dist_mm": round(kept_cut_dist, 2),
+            "kept_rapid_dist_mm": round(kept_rapid_dist, 2),
+            "min_cut_z_mm": round(min_cut_z, 4),
+            "line_count": len(full_lines),
+            "empty": (kept_cuts == 0 and kept_plunges == 0),
+        },
+    }
+
+
 def upload_gcode_to_fluidnc(ip: str, filename: str, content: bytes, target: str = "sd", timeout: float = 15.0) -> Tuple[bool, str]:
     """Upload a G-code or config file to FluidNC via HTTP POST multipart/form-data matching FigUI."""
     endpoint = f"http://{ip}/upload" if target == "sd" else f"http://{ip}/files"
@@ -20584,7 +22185,76 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
                 return
 
-        if parsed.path == "/api/heightmap/probe_test":
+        if parsed.path == "/api/gcode/extract_region":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                req_data = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length else {}
+                fname = os.path.basename(req_data.get("filename", ""))
+                inline_src = req_data.get("gcode", "")
+                flat_txt = inline_src if (isinstance(inline_src, str) and inline_src.strip()) else ""
+                if not flat_txt and fname:
+                    fpath = next((os.path.join(d, fname) for d in ("manufacture_gcode", "macros") if os.path.isfile(os.path.join(d, fname))), None)
+                    if not fpath:
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(json.dumps({"success": False, "error": f"File {fname} not found"}).encode("utf-8"))
+                        return
+                    with open(fpath, "r", encoding="utf-8", errors="replace") as gf:
+                        flat_txt = gf.read()
+                if not flat_txt:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": False, "error": "Source G-code or filename required."}).encode("utf-8"))
+                    return
+
+                reg = extract_region_gcode(
+                    flat_txt,
+                    x_min=float(req_data.get("x_min", 0.0)),
+                    x_max=float(req_data.get("x_max", 50.0)),
+                    y_min=float(req_data.get("y_min", 0.0)),
+                    y_max=float(req_data.get("y_max", 50.0)),
+                    margin=float(req_data.get("margin", 0.5)),
+                    mode=str(req_data.get("mode", "clip")),
+                    z_offset_mm=float(req_data.get("z_offset_mm", 0.0)),
+                    feed_override=(float(req_data["feed_override"]) if req_data.get("feed_override") not in (None, "", 0, "0") else None),
+                    passes=int(req_data.get("passes", 1)),
+                    skip_m0=bool(req_data.get("skip_m0", False)),
+                    source_filename=fname,
+                )
+                out_gcode = reg["gcode"]
+                hm_applied = False
+                hm_id = ""
+                if bool(req_data.get("apply_heightmap", False)) and not reg["stats"]["empty"]:
+                    hm = load_saved_heightmap()
+                    if hm and _build_heightmap_interpolator(hm) is not None:
+                        res_hm = transform_gcode_with_heightmap(
+                            out_gcode, hm, alignment_data=load_board_alignment(), source_filename=fname
+                        )
+                        out_gcode = res_hm["gcode"]
+                        hm_applied = bool(res_hm.get("applied"))
+                        hm_id = (res_hm.get("stats") or {}).get("heightmap_id", "")
+
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "success": True,
+                    "filename": fname,
+                    "gcode": out_gcode,
+                    "flat_gcode": reg["gcode"],
+                    "leveled_applied": hm_applied,
+                    "heightmap_id": hm_id,
+                    "stats": reg["stats"],
+                }).encode("utf-8"))
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length else {}

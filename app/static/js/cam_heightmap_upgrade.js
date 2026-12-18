@@ -35,8 +35,8 @@
     if (!document.getElementById('dispatch-heightmap-modal')) {
       const wrap = document.createElement('div');
       wrap.innerHTML = `
-        <div id="dispatch-heightmap-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
-          <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg p-5 space-y-4 text-slate-100">
+        <div id="dispatch-heightmap-modal" class="hidden fixed inset-0 z-[76] bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4">
+          <div class="bg-[#0d111a] border border-cyan-500/50 rounded-2xl shadow-2xl w-full max-w-lg max-h-[94dvh] overflow-y-auto p-3.5 sm:p-5 space-y-4 text-slate-100">
             <div class="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
               <div class="min-w-0">
                 <div class="flex items-center gap-2 flex-wrap">

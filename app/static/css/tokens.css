@@ -73,6 +73,21 @@
   --shadow-card: 0 1px 2px rgba(15, 15, 15, 0.05);
   --shadow-modal: 0 12px 36px rgba(15, 15, 15, 0.16);
   --focus-ring: 0 0 0 2px var(--bg-canvas), 0 0 0 4px var(--accent);
+
+  /* Mode Differentiation Tokens: Order Management vs Job Processing CNC Studio */
+  --order-accent: #2563eb;
+  --order-soft: #eff6ff;
+  --order-border: #bfdbfe;
+  --order-fg: #1d4ed8;
+
+  --job-canvas: #0b1220;
+  --job-surface: #111a2e;
+  --job-elevated: #17233b;
+  --job-border: rgba(56, 189, 248, 0.28);
+  --job-accent: #06b6d4;
+  --job-accent-strong: #0891b2;
+  --job-text: #f1f5f9;
+  --job-muted: #94a3b8;
 }
 
 html.dark {
@@ -94,6 +109,20 @@ html.dark {
   --accent-hover: #5ca8f8;
   --accent-soft: #1a2f46;
   --accent-fg: #ffffff;
+
+  --order-accent: #3b82f6;
+  --order-soft: rgba(37, 99, 235, 0.18);
+  --order-border: rgba(59, 130, 246, 0.42);
+  --order-fg: #93c5fd;
+
+  --job-canvas: #070b14;
+  --job-surface: #0e1627;
+  --job-elevated: #142038;
+  --job-border: rgba(34, 211, 238, 0.34);
+  --job-accent: #22d3ee;
+  --job-accent-strong: #06b6d4;
+  --job-text: #f8fafc;
+  --job-muted: #94a3b8;
 
   --status-draft-bg: #2e2e2d;
   --status-draft-fg: #c7c7c4;

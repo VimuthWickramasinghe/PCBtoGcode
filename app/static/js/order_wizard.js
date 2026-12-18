@@ -638,12 +638,13 @@ const OrderWizard = {
 
     vp.innerHTML = `
       <div class="page-container" style="max-width:1380px;">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:16px; flex-wrap:wrap; margin-bottom:20px;">
-          <div>
+        <div class="order-hub-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <span class="mode-badge mode-badge-order" style="margin-bottom:4px;">Order Management · Gerber Intake &amp; Quoting</span>
             <h1 class="page-h1">${d.mode === 'reupload' ? 'Re-upload Gerbers &amp; Re-Verify Order' : 'Create PCB Order'}</h1>
             <p class="page-desc">Import Gerber &amp; Drill folders, configure Board Specifications with real-time canvas previews, inspect any Gerber layer, and confirm.</p>
           </div>
-          <div style="display:flex; align-items:center; gap:8px;">
+          <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
             <span class="pill pill-design_verified mono">Auto ID: ${App.esc(d.pcbId || 'PCB-0001')}</span>
             <button type="button" class="btn btn-secondary btn-sm" onclick="App.switchView('orders')">
               <span data-icon="arrowLeft"></span><span>Back to Orders</span>
@@ -772,7 +773,7 @@ const OrderWizard = {
                   'PCB Quantity',
                   'Number of boards (Order Total = Per Board &times; Quantity)',
                   `<div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; justify-content:flex-end;">
-                    <div class="segmented" style="margin-right:2px;">
+                    <div class="segmented" style="margin-right:2px; height:auto; flex-wrap:wrap;">
                       ${[1, 2, 5, 10, 20, 50].map(q => `<button type="button" class="seg-btn mono ${Number(specs.quantity) === q ? 'active' : ''}" data-qty-preset="${q}" onclick="OrderWizard.selectQty(${q})">${q}</button>`).join('')}
                     </div>
                     <input id="ow-qty" type="number" min="1" class="input mono" style="max-width:96px; font-weight:700; border-color:var(--accent);" value="${specs.quantity}" oninput="OrderWizard.onSpecChanged()">
@@ -1267,7 +1268,11 @@ const OrderWizard = {
            onmousedown="OrderWizard.onCanvasMouseDown(event)"
            onmousemove="OrderWizard.onCanvasMouseMove(event)"
            onmouseup="OrderWizard.onCanvasMouseUp()"
-           onmouseleave="OrderWizard.onCanvasMouseLeave()">
+           onmouseleave="OrderWizard.onCanvasMouseLeave()"
+           ontouchstart="OrderWizard.onCanvasTouchStart(event)"
+           ontouchmove="OrderWizard.onCanvasTouchMove(event)"
+           ontouchend="OrderWizard.onCanvasTouchEnd(event)"
+           ontouchcancel="OrderWizard.onCanvasTouchEnd(event)">
         <canvas id="ow-main-canvas" width="720" height="460"></canvas>
       </div>
 
@@ -1433,7 +1438,7 @@ const OrderWizard = {
           <div><strong>Static Linear Method:</strong> Per Board &times; Quantity &middot; <span class="mono">${svcSummary}</span></div>
           <div class="field-hint mt-1">Upload or scan Gerber files to populate the itemized PCB &amp; option costing breakdown.</div>
         </div>
-        <div style="display:grid; grid-template-columns:1fr 1fr; gap:10px;">
+        <div class="cost-kpi-grid">
           <div class="card-subtle" style="padding:10px;">
             <div class="field-hint">Estimated Per Board</div>
             <div class="mono" style="font-size:17px; font-weight:700; color:var(--accent);">--</div>
@@ -1647,6 +1652,49 @@ const OrderWizard = {
 
   onCanvasMouseUp() { this.data._dragging = false; this.data._dragStart = null; },
   onCanvasMouseLeave() { this.data._dragging = false; this.data._dragStart = null; this.data._cursorMm = null; this.redrawCanvas(); },
+  onCanvasTouchStart(e) {
+    if (!e.touches || !e.touches.length) return;
+    if (e.touches.length === 1) {
+      this.data._pinch = null;
+      this.data._dragging = true;
+      this.data._dragStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, panX: this.data.panX, panY: this.data.panY };
+    } else if (e.touches.length >= 2) {
+      e.preventDefault();
+      this.data._dragging = false;
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      this.data._pinch = { dist: Math.max(10, Math.hypot(dx, dy)), zoom: this.data.zoom || 1.0 };
+    }
+  },
+  onCanvasTouchMove(e) {
+    if (!e.touches || !e.touches.length) return;
+    e.preventDefault();
+    if (e.touches.length === 1 && this.data._dragging && this.data._dragStart) {
+      this.data.panX = this.data._dragStart.panX + (e.touches[0].clientX - this.data._dragStart.x);
+      this.data.panY = this.data._dragStart.panY + (e.touches[0].clientY - this.data._dragStart.y);
+      this.redrawCanvas();
+    } else if (e.touches.length >= 2 && this.data._pinch) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX;
+      const dy = e.touches[0].clientY - e.touches[1].clientY;
+      const dist = Math.max(10, Math.hypot(dx, dy));
+      const nextZ = Math.max(0.6, Math.min(5.0, Number((this.data._pinch.zoom * (dist / this.data._pinch.dist)).toFixed(2))));
+      this.data.zoom = nextZ;
+      const zBtn = document.querySelector('[onclick="OrderWizard.resetViewCamera()"]');
+      if (zBtn) zBtn.textContent = `${Math.round(nextZ * 100)}%`;
+      this.redrawCanvas();
+    }
+  },
+  onCanvasTouchEnd(e) {
+    if (!e.touches || e.touches.length === 0) {
+      this.data._dragging = false;
+      this.data._dragStart = null;
+      this.data._pinch = null;
+    } else if (e.touches.length === 1) {
+      this.data._pinch = null;
+      this.data._dragging = true;
+      this.data._dragStart = { x: e.touches[0].clientX, y: e.touches[0].clientY, panX: this.data.panX, panY: this.data.panY };
+    }
+  },
 
   selectQty(q) {
     const inp = document.getElementById('ow-qty');

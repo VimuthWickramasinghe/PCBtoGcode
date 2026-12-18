@@ -265,8 +265,9 @@ window.MachinesView = {
 
     vp.innerHTML = `
       <div class="page-container">
-        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-end; gap:14px; flex-wrap:wrap;">
-          <div>
+        <div class="job-console-banner">
+          <div style="min-width:0; flex:1 1 280px;">
+            <span class="mode-badge mode-badge-job" style="margin-bottom:4px;">Job Processing · CNC Fleet</span>
             <h1 class="page-h1">CNC Machines &amp; Controllers</h1>
             <p class="page-desc">Configure, save, and simultaneously connect multiple CNC mills across FluidNC, GRBL/grblHAL, Marlin, and Klipper.</p>
           </div>
@@ -792,7 +793,7 @@ window.MachinesView = {
 
         <div id="m-panel-tools" style="display:${activeTab === 'tools' ? 'flex' : 'none'}; flex-direction:column; gap:12px;">
           <div class="card-subtle" style="padding:10px 12px; display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-            <div style="display:flex; flex-direction:column; gap:4px; min-width:240px; flex:1;">
+            <div style="display:flex; flex-direction:column; gap:4px; min-width:0; flex:1 1 220px;">
               <div style="display:flex; align-items:center; gap:8px;">
                 <label style="display:flex; align-items:center; gap:8px; font-size:13px; font-weight:700; cursor:pointer;">
                   <input type="checkbox" id="m-smart-select" ${smartOn ? 'checked' : ''} onchange="MachinesView.onToolCheckboxChange()">
@@ -802,7 +803,7 @@ window.MachinesView = {
               </div>
               <div class="field-hint">Tick all bits available for this machine below. Drill diameters match automatically per Gerber hole size.</div>
             </div>
-            <div class="field-group" style="min-width:210px;">
+            <div class="field-group" style="min-width:0; flex:1 1 190px;">
               <label class="field-label" for="m-tools-plan-id">Default Milling Plan Order</label>
               <select id="m-tools-plan-id" class="select" onchange="MachinesView.syncModalPlanSelect(this.value)">
                 ${allPlans.map(p => `<option value="${App.esc(p.plan_id)}" ${p.plan_id === seedPlanId ? 'selected' : ''}>${App.esc(p.name)}</option>`).join('')}
@@ -817,8 +818,8 @@ window.MachinesView = {
               <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.applyToolKit('fine_smd')">Fine SMD Kit</button>
               <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.applyToolKit('none')">Clear All</button>
             </div>
-            <div style="display:flex; gap:8px; align-items:center;">
-              <input id="m-tool-filter" type="text" class="input" style="width:190px; height:30px; font-size:12px;" placeholder="Filter tools or size..." oninput="MachinesView.filterModalTools(this.value)">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <input id="m-tool-filter" type="text" class="input" style="flex:1 1 160px; max-width:220px; height:30px; font-size:12px;" placeholder="Filter tools or size..." oninput="MachinesView.filterModalTools(this.value)">
               <button type="button" class="btn btn-secondary btn-sm" onclick="MachinesView.openGlobalToolLibrary()" title="Add or edit physical tool definitions">Tool Library &rarr;</button>
             </div>
           </div>
