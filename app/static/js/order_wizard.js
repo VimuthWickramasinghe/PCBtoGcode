@@ -58,6 +58,7 @@ const OrderWizard = {
     // Canvas Inspection & Visual State
     previewMode: 'final',     // 'final' | 'inspect'
     viewSide: 'front',        // 'front' | 'back' | 'all'
+    mirrorBySide: { front: false, back: true, all: false },
     includeOppositeSide: false,
     visibleLayers: new Set(['outline', 'copper_top', 'copper_bottom', 'mask_top', 'mask_bottom', 'silkscreen_top', 'silkscreen_bottom', 'drills']),
     selectedLayer: null,      // Pinned above layer key
@@ -75,6 +76,69 @@ const OrderWizard = {
     activeCountry: 'Sri Lanka',
     scanning: false,
     _estTimer: null,
+  },
+
+  ALL_INSPECT_LAYERS: ['outline', 'copper_top', 'copper_bottom', 'mask_top', 'mask_bottom', 'silkscreen_top', 'silkscreen_bottom', 'drills'],
+  GERBER_PREFS_KEY: 'kiblocks_gerber_inspect_prefs_v1',
+
+  _loadGerberInspectPrefs() {
+    const def = {
+      previewMode: 'final',
+      viewSide: 'front',
+      mirrorBySide: { front: false, back: true, all: false },
+      includeOppositeSide: false,
+      disabledLayers: [],
+    };
+    try {
+      const raw = localStorage.getItem(this.GERBER_PREFS_KEY);
+      if (!raw) return def;
+      const p = JSON.parse(raw);
+      const pm = (p.previewMode === 'inspect' || p.previewMode === 'final') ? p.previewMode : 'final';
+      const vs = (p.viewSide === 'front' || p.viewSide === 'back' || p.viewSide === 'all') ? p.viewSide : 'front';
+      const mbs = Object.assign({}, def.mirrorBySide, (p.mirrorBySide && typeof p.mirrorBySide === 'object') ? p.mirrorBySide : {});
+      return {
+        previewMode: pm,
+        viewSide: (pm === 'final' && vs === 'all') ? 'front' : vs,
+        mirrorBySide: {
+          front: !!mbs.front,
+          back: mbs.back !== undefined ? !!mbs.back : true,
+          all: !!mbs.all,
+        },
+        includeOppositeSide: !!p.includeOppositeSide,
+        disabledLayers: Array.isArray(p.disabledLayers) ? p.disabledLayers.map(String) : [],
+      };
+    } catch (e) {
+      return def;
+    }
+  },
+
+  _saveGerberInspectPrefs() {
+    try {
+      const disabled = this.ALL_INSPECT_LAYERS.filter(k => !this.data.visibleLayers.has(k));
+      localStorage.setItem(this.GERBER_PREFS_KEY, JSON.stringify({
+        previewMode: this.data.previewMode,
+        viewSide: this.data.viewSide,
+        mirrorBySide: this.data.mirrorBySide,
+        includeOppositeSide: !!this.data.includeOppositeSide,
+        disabledLayers: disabled,
+      }));
+    } catch (e) {}
+  },
+
+  _applySavedGerberInspectPrefs() {
+    const p = this._loadGerberInspectPrefs();
+    const disabledSet = new Set(p.disabledLayers);
+    this.data.previewMode = p.previewMode;
+    this.data.viewSide = p.viewSide;
+    this.data.mirrorBySide = p.mirrorBySide;
+    this.data.includeOppositeSide = p.includeOppositeSide;
+    this.data.visibleLayers = new Set(this.ALL_INSPECT_LAYERS.filter(k => !disabledSet.has(k)));
+  },
+
+  _isMirrorEnabledForSide(side = null) {
+    const s = side || ((this.data.previewMode === 'final' && this.data.viewSide === 'all') ? 'front' : this.data.viewSide) || 'front';
+    const map = this.data.mirrorBySide || { front: false, back: true, all: false };
+    return (typeof map[s] === 'boolean') ? map[s] : (s === 'back');
   },
 
   async startNew() {
@@ -99,10 +163,6 @@ const OrderWizard = {
       manualHeightMm: null,
       openInfos: new Set(),
       _customNameEdited: false,
-      previewMode: 'final',
-      viewSide: 'front',
-      includeOppositeSide: false,
-      visibleLayers: new Set(['outline', 'copper_top', 'copper_bottom', 'mask_top', 'mask_bottom', 'silkscreen_top', 'silkscreen_bottom', 'drills']),
       selectedLayer: null,
       hoveredLayer: null,
       zoom: 1.0,
@@ -115,6 +175,7 @@ const OrderWizard = {
       scannedOrder: null,
       scanning: false,
     });
+    this._applySavedGerberInspectPrefs();
     await this._loadDefaults();
     App.switchView('orders/new');
   },
@@ -147,9 +208,6 @@ const OrderWizard = {
       dirty: false,
       _skipAutoDraftOnLeave: false,
       _pendingSpecs: null,
-      previewMode: 'final',
-      viewSide: 'front',
-      includeOppositeSide: false,
       selectedLayer: null,
       hoveredLayer: null,
       zoom: 1.0,
@@ -159,6 +217,7 @@ const OrderWizard = {
       scannedOrder: ord,
       scanning: false,
     });
+    this._applySavedGerberInspectPrefs();
     App.switchView('orders/new');
     if (ord.status === 'draft' && (ord.pcb_files?.all_files || []).length > 0) {
       this._refreshDraftCostOnResume();
@@ -303,8 +362,11 @@ const OrderWizard = {
     if (fn.includes('b_silk') || fn.includes('bottomsilkscreen') || fn.endsWith('.gbo')) {
       return { role: 'silkscreen_bottom', role_label: 'Bottom Silkscreen', category: 'gerber' };
     }
-    if (fn.endsWith('.drl') || fn.endsWith('.xln') || (fn.includes('drill') && fn.endsWith('.txt'))) {
-      const isNpth = fn.includes('npth');
+    if (fn.endsWith('.drl') || fn.endsWith('.xln') || fn.endsWith('.exc') || (fn.includes('drill') && fn.endsWith('.txt'))) {
+      if (fn.includes('drl_map') || fn.includes('drill_report')) {
+        return { role: 'other', role_label: 'Drill Report / Map', category: 'other' };
+      }
+      const isNpth = fn.includes('npth') || fn.includes('non_plated') || fn.includes('nonplated');
       return { role: isNpth ? 'drill_npth' : 'drill_pth', role_label: isNpth ? 'NPTH Drill' : 'PTH Drill', category: 'drill' };
     }
     if (fn.includes('paste') || fn.endsWith('.gtp') || fn.endsWith('.gbp')) {
@@ -338,7 +400,16 @@ const OrderWizard = {
       const sz = f.size || 0;
       totalBytes += sz;
       if (layers[info.role]) layers[info.role].present = true;
-      if (info.role.startsWith('drill_')) drills[info.role.replace('drill_', '')] = { file: base };
+      if (info.role.startsWith('drill_')) {
+        const baseRole = info.role.replace('drill_', '');
+        let key = baseRole;
+        let idx = 2;
+        while (Object.prototype.hasOwnProperty.call(drills, key)) {
+          key = `${baseRole}_${idx}`;
+          idx += 1;
+        }
+        drills[key] = { file: base, plated: baseRole === 'pth' };
+      }
       return {
         path: rel,
         stored_file: base,
@@ -468,6 +539,10 @@ const OrderWizard = {
   },
 
   renderPage(vp) {
+    if (!this.data._inspectPrefsHydrated) {
+      this._applySavedGerberInspectPrefs();
+      this.data._inspectPrefsHydrated = true;
+    }
     const d = this.data;
     const ord = d.scannedOrder;
     const pl = d.priceLabels || {};
@@ -917,10 +992,13 @@ const OrderWizard = {
 
                 <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
                   <div id="ow-side-toggle" class="segmented">
-                    <button type="button" class="seg-btn ${d.viewSide === 'front' ? 'active' : ''}" onclick="OrderWizard.setViewSide('front')" title="Front Side (Top)">Front</button>
-                    <button type="button" class="seg-btn ${d.viewSide === 'back' ? 'active' : ''}" onclick="OrderWizard.setViewSide('back')" title="Back Side (Mirrored X)">Back</button>
-                    ${d.previewMode === 'inspect' ? `<button type="button" class="seg-btn ${d.viewSide === 'all' ? 'active' : ''}" onclick="OrderWizard.setViewSide('all')">All</button>` : ''}
+                    <button type="button" data-side="front" class="seg-btn ${d.viewSide === 'front' ? 'active' : ''}" onclick="OrderWizard.setViewSide('front')" title="Front Side (Top)">Front</button>
+                    <button type="button" data-side="back" class="seg-btn ${d.viewSide === 'back' ? 'active' : ''}" onclick="OrderWizard.setViewSide('back')" title="Back Side">Back</button>
+                    ${d.previewMode === 'inspect' ? `<button type="button" data-side="all" class="seg-btn ${d.viewSide === 'all' ? 'active' : ''}" onclick="OrderWizard.setViewSide('all')">All</button>` : ''}
                   </div>
+                  <button type="button" id="ow-mirror-btn" class="btn btn-sm ${this._isMirrorEnabledForSide() ? 'btn-primary' : 'btn-secondary'}" style="height:28px; padding:0 8px; font-size:11.5px;" onclick="OrderWizard.toggleMirror()" aria-pressed="${this._isMirrorEnabledForSide() ? 'true' : 'false'}" title="Enable or disable horizontal X-mirroring for this view (remembered across switches)">
+                    ${this._isMirrorEnabledForSide() ? 'Mirror: On' : 'Mirror: Off'}
+                  </button>
                   <div style="display:inline-flex; gap:4px; align-items:center;">
                     <button type="button" class="btn btn-secondary btn-sm" style="height:28px; padding:0 7px;" onclick="OrderWizard.adjustZoom(-0.25)" title="Zoom Out"><span data-icon="zoomOut"></span></button>
                     <button type="button" class="btn btn-secondary btn-sm mono" style="height:28px; padding:0 7px; font-size:11px;" onclick="OrderWizard.resetViewCamera()" title="Reset Zoom &amp; Pan">${Math.round(d.zoom * 100)}%</button>
@@ -1262,9 +1340,11 @@ const OrderWizard = {
     const silkItem = (cat.silkscreen || []).find(x => String(x.key).toLowerCase() === String(specs.silkscreen_color).toLowerCase());
     const finishItem = (cat.surface_finish || []).find(x => String(x.key).toLowerCase() === String(specs.surface_finish).toLowerCase());
 
+    const effSide = d.previewMode === 'final' && d.viewSide === 'all' ? 'front' : d.viewSide;
     GerberCanvas.draw(canvas, {
       mode: d.previewMode,
-      viewSide: d.previewMode === 'final' && d.viewSide === 'all' ? 'front' : d.viewSide,
+      viewSide: effSide,
+      mirrorX: this._isMirrorEnabledForSide(effSide),
       includeOppositeSide: d.includeOppositeSide,
       layers: ord.pcb_files?.kicad_layers || [],
       visibleLayers: d.visibleLayers,
@@ -1452,7 +1532,17 @@ const OrderWizard = {
     }
     this.data.previewMode = mode;
     if (mode === 'final' && this.data.viewSide === 'all') this.data.viewSide = 'front';
+    this._saveGerberInspectPrefs();
     this.renderPage(document.getElementById('app-viewport'));
+  },
+
+  _syncMirrorBtnUI() {
+    const mirBtn = document.getElementById('ow-mirror-btn');
+    if (!mirBtn) return;
+    const on = this._isMirrorEnabledForSide();
+    mirBtn.textContent = on ? 'Mirror: On' : 'Mirror: Off';
+    mirBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+    mirBtn.className = `btn btn-sm ${on ? 'btn-primary' : 'btn-secondary'}`;
   },
 
   setViewSide(side) {
@@ -1460,21 +1550,36 @@ const OrderWizard = {
     const sideEl = document.getElementById('ow-side-toggle');
     if (sideEl) {
       sideEl.querySelectorAll('.seg-btn').forEach(btn => {
-        const txt = btn.textContent.trim().toLowerCase();
-        btn.classList.toggle('active', txt === side);
+        const key = (btn.dataset.side || btn.textContent.trim().toLowerCase());
+        btn.classList.toggle('active', key === side);
       });
     }
+    this._syncMirrorBtnUI();
+    this._saveGerberInspectPrefs();
+    this.redrawCanvas();
+  },
+
+  toggleMirror() {
+    const effSide = (this.data.previewMode === 'final' && this.data.viewSide === 'all') ? 'front' : (this.data.viewSide || 'front');
+    if (!this.data.mirrorBySide || typeof this.data.mirrorBySide !== 'object') {
+      this.data.mirrorBySide = { front: false, back: true, all: false };
+    }
+    this.data.mirrorBySide[effSide] = !this._isMirrorEnabledForSide(effSide);
+    this._syncMirrorBtnUI();
+    this._saveGerberInspectPrefs();
     this.redrawCanvas();
   },
 
   toggleOppositeSide(checked) {
     this.data.includeOppositeSide = !!checked;
+    this._saveGerberInspectPrefs();
     this.redrawCanvas();
   },
 
   toggleLayerVisibility(key, visible) {
     if (visible) this.data.visibleLayers.add(key);
     else this.data.visibleLayers.delete(key);
+    this._saveGerberInspectPrefs();
     this.redrawCanvas();
   },
 
@@ -1534,6 +1639,7 @@ const OrderWizard = {
       const boardRectPx = this.data.manualDims ? null : (this.data.scannedOrder.pcb_files?.board_rect_px || null);
       this.data._cursorMm = GerberCanvas.screenToBoardMm(canvas, e.clientX, e.clientY, {
         dimsMm, boardRectPx, zoom: this.data.zoom, panX: this.data.panX, panY: this.data.panY, viewSide: this.data.viewSide,
+        mirrorX: this._isMirrorEnabledForSide(this.data.viewSide),
       });
       this.redrawCanvas();
     }

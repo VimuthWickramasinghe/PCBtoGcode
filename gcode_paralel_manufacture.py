@@ -278,7 +278,7 @@ class ProjectInfo:
         ])
         
         # Drills
-        self.drill_files = self._find_drill_files(local_dir, layers)
+        self.drill_files = self._find_drill_files(local_dir, pcb_files)
 
         # Allocate exact width and length directly from the Gerber outline / copper bounds
         if self.auto_dims:
@@ -329,20 +329,14 @@ class ProjectInfo:
                 return matches[0]
         return None
 
-    def _find_drill_files(self, base_dir, layers):
-        drls = []
-        drills_info = layers.get("drills", {})
-        if isinstance(drills_info, dict):
-            for k, v in drills_info.items():
-                if isinstance(v, dict) and "file" in v:
-                    fp = os.path.join(base_dir, v["file"])
-                    if os.path.exists(fp) and fp not in drls:
-                        drls.append(fp)
-        for ext in ["*.drl", "*.DRL", "*.txt", "*.xln"]:
-            for match in glob.glob(os.path.join(self.folder_path, ext)):
-                if match not in drls:
-                    drls.append(match)
-        return drls
+    def _find_drill_files(self, base_dir, pcb_info):
+        import gerber_to_gcode
+        drills_info = (pcb_info or {}).get("drills", {})
+        return gerber_to_gcode.discover_drill_files(
+            [base_dir, self.folder_path],
+            base_dir=base_dir,
+            drills_map=drills_info,
+        )
 
 
 def scan_projects(root_dir=".", selected_projects: Optional[List[str]] = None):
@@ -777,25 +771,33 @@ class LayerGeometryCache:
             except Exception as e:
                 print(f"[WARN] Bottom Silkscreen parse error: {e}")
 
-        # 6. Parse Drill Files with Standardized Tool Binning + Coordinate Deduplication
+        # 6. Parse Drill Files (holes + G85/M15 slots) with Standardized Tool Binning + Dedup
         seen_drills = set()
         for drl_path in project.drill_files:
             try:
                 dp = gerber_to_gcode.ExcellonParser(drl_path)
                 dp.parse()
-                for (tool_id, hx, hy) in dp.holes:
-                    raw_dia = dp.tools.get(tool_id, 0.8)
-                    norm_x = hx - ox
-                    norm_y = hy - oy
-                    
-                    dia_key = self.standardize_tool_dia(raw_dia)
-                    dedup_key = (dia_key, round(norm_x, 3), round(norm_y, 3))
+
+                def _record_drill_pt(dia_val: float, raw_x: float, raw_y: float):
+                    norm_x = raw_x - ox
+                    norm_y = raw_y - oy
+                    dia_key = self.standardize_tool_dia(dia_val)
+                    dedup_key = (dia_key, round(norm_x, 2), round(norm_y, 2))
                     if dedup_key in seen_drills:
-                        continue
+                        return
                     seen_drills.add(dedup_key)
                     if dia_key not in data["drills"]:
                         data["drills"][dia_key] = []
                     data["drills"][dia_key].append((norm_x, norm_y))
+
+                for (tool_id, hx, hy) in dp.holes:
+                    raw_dia = dp.tools.get(tool_id, 0.8)
+                    _record_drill_pt(raw_dia, hx, hy)
+
+                for (tool_id, sx1, sy1, sx2, sy2) in dp.slots:
+                    raw_dia = dp.tools.get(tool_id, 0.8)
+                    for px, py in gerber_to_gcode.generate_slot_drill_points(sx1, sy1, sx2, sy2, raw_dia):
+                        _record_drill_pt(raw_dia, px, py)
             except Exception as e:
                 print(f"[WARN] Drill parse error {drl_path}: {e}")
 
@@ -1832,6 +1834,7 @@ class CircuitSvgBuilder:
             col = get_drill_color(dia)
             base_r = (dia / 2.0) * self.scale
             r_px = max(2.4 if emphasize else 1.2, base_r * (1.25 if emphasize else 1.0))
+            elems.append(f'<g class="drill-dia-group" data-drill-dia="{dia:.2f}">')
             for (hx, hy) in pts:
                 sx, sy = tr(self.pcb_x_off + hx, self.pcb_y_off + hy)
                 if emphasize:
@@ -1845,6 +1848,7 @@ class CircuitSvgBuilder:
                 else:
                     elems.append(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{r_px:.1f}" fill="{col}" stroke="#ffffff" stroke-width="0.5" opacity="0.95"/>')
                     elems.append(f'<circle cx="{sx:.1f}" cy="{sy:.1f}" r="{max(0.6, r_px * 0.5):.1f}" fill="#0a0e17"/>')
+            elems.append('</g>')
         return "".join(elems)
 
     def build_step1_drills_svg(self, mirror_x: bool = False):
@@ -1886,8 +1890,10 @@ class CircuitSvgBuilder:
                 cnt = len(self.drills[dia])
                 col = get_drill_color(dia)
                 lbl = f"{dia:.2f}mm ({cnt})"
+                body.append(f'<g class="drill-legend-item" data-drill-dia="{dia:.2f}">')
                 body.append(f'<circle cx="{lx + 4:.1f}" cy="{ly - 3:.1f}" r="3.5" fill="{col}" stroke="#ffffff" stroke-width="0.6"/>')
                 body.append(f'<text x="{lx + 11:.1f}" y="{ly:.1f}" fill="#cbd5e1" font-family="monospace" font-size="9.5">{svg_escape(lbl)}</text>')
+                body.append('</g>')
 
         m_tag = " (MIRRORED VIEW)" if mirror_x else ""
         hdr = svg_escape(f"STEP 1: MULTI-DIAMETER TOP CNC DRILLING{m_tag}")
@@ -3192,7 +3198,20 @@ class ManufacturingPipeline:
         self.clear_safe_z = float(tool_params.get("clear_safe_z", self.iso_safe_z))
         self.clear_spindle_rpm = int(tool_params.get("clear_spindle_speed", self.iso_spindle_rpm))
 
-        self.drill_depth = float(tool_params.get("drill_depth", -1.8))
+        cnc = config.get("cnc_limits", {}) if isinstance(config, dict) else {}
+        self.max_drill_depth = -abs(float(cnc.get("max_drill_depth_mm", -5.0) or -5.0))
+        if self.max_drill_depth > -0.5:
+            self.max_drill_depth = -0.5
+        self.drill_overcut = max(0.0, min(3.0, float(cnc.get("drill_overcut_mm", 0.0) or 0.0)))
+        raw_drl_cfg = raw_tool_cfg.get("drilling") if isinstance(raw_tool_cfg.get("drilling"), dict) else {}
+        self.machine_overcut_applied = bool(raw_drl_cfg.get("machine_overcut_applied"))
+
+        raw_drill_d = float(tool_params.get("drill_depth", -2.0))
+        if raw_drill_d > 0:
+            raw_drill_d = -abs(raw_drill_d)
+        if not self.machine_overcut_applied and self.drill_overcut > 0.0:
+            raw_drill_d = round(raw_drill_d - self.drill_overcut, 4)
+        self.drill_depth = max(raw_drill_d, self.max_drill_depth)
         self.drill_feed = float(tool_params.get("drill_feed", 150.0))
         self.drill_plunge = float(tool_params.get("drill_plunge_rate", 80.0))
         self.drill_peck = float(tool_params.get("drill_peck_step", 0.4))
@@ -3207,7 +3226,7 @@ class ManufacturingPipeline:
         self.mask_spindle_rpm = int(tool_params.get("mask_clear_spindle_speed", 10000))
 
         self.slot_tool_dia = float(tool_params.get("slot_milling_tool_dia", tool_params.get("cutout_tool_dia", 1.0)))
-        self.slot_cut_depth = float(tool_params.get("slot_milling_depth", tool_params.get("cutout_depth", -1.8)))
+        self.slot_cut_depth = max(float(tool_params.get("slot_milling_depth", tool_params.get("cutout_depth", -2.0))), self.max_drill_depth)
         self.slot_feed = float(tool_params.get("slot_milling_feed", tool_params.get("cutout_feed", 200.0)))
         self.slot_plunge = float(tool_params.get("slot_milling_plunge", tool_params.get("cutout_plunge_rate", 80.0)))
         self.slot_safe_z = float(tool_params.get("slot_milling_safe_z", tool_params.get("cutout_safe_z", self.iso_safe_z)))
@@ -3215,7 +3234,7 @@ class ManufacturingPipeline:
         self.slot_passes = max(1, int(tool_params.get("slot_milling_passes", 2)))
 
         self.cutout_tool_dia = float(tool_params.get("cutout_tool_dia", 1.0))
-        self.cutout_depth = float(tool_params.get("cutout_depth", -1.8))
+        self.cutout_depth = max(float(tool_params.get("cutout_depth", -2.0)), self.max_drill_depth)
         self.cutout_feed = float(tool_params.get("cutout_feed", 200.0))
         self.cutout_plunge = float(tool_params.get("cutout_plunge_rate", 80.0))
         self.cutout_safe_z = float(tool_params.get("cutout_safe_z", self.iso_safe_z))
@@ -3311,11 +3330,16 @@ class ManufacturingPipeline:
             )
             tid = str(best.get("tool_id") or "")
             tname = str(best.get("name") or f"{float(best.get('tool_dia_mm', hole_dia)):g}mm Carbide Drill")
+            d = float(best.get("cut_depth_mm", self.drill_depth))
+            if d > 0:
+                d = -abs(d)
+            if not self.machine_overcut_applied and self.drill_overcut > 0.0:
+                d = round(d - self.drill_overcut, 4)
             return {
                 "tool_id": tid,
                 "name": tname,
                 "tool_dia_mm": float(best.get("tool_dia_mm", hole_dia)),
-                "depth": float(best.get("cut_depth_mm", self.drill_depth)),
+                "depth": max(d, self.max_drill_depth),
                 "feed": float(best.get("feed_rate_mm_min", self.drill_feed)),
                 "plunge": float(best.get("plunge_rate_mm_min", self.drill_plunge)),
                 "peck": max(0.1, float(best.get("peck_step_mm", self.drill_peck))),
@@ -3762,7 +3786,7 @@ class ManufacturingPipeline:
         # 1. Dedicated 4-Point Initial Clamp Hole Drilling File (Step0P)
         dp_pin = self._match_drill_profile(pin_dia)
         eff_pin_dia = float(dp_pin["tool_dia_mm"])
-        pin_drill_depth = min(float(dp_pin["depth"]), -2.2)
+        pin_drill_depth = max(min(float(dp_pin["depth"]), -2.2), min(self.max_drill_depth, -2.2))
         b_drill = GcodeBuilder(
             f"Sheet {sheet_num} - Step 0P Initial 4-Point Physical Clamp Hole Drill ({eff_pin_dia:g}mm)",
             feed=dp_pin["feed"], plunge=dp_pin["plunge"], safe_z=dp_pin["safe_z"],
@@ -4638,7 +4662,7 @@ class ManufacturingPipeline:
         depth_per_side = self.breakaway_cfg.milling_cut_depth_per_side_mm
         slot_depth_per_side = depth_per_side
         if self.slot_cut_depth < 0:
-            slot_depth_per_side = max(-2.5, min(-0.25, round(self.slot_cut_depth * (0.85 / 1.8), 3)))
+            slot_depth_per_side = max(-3.5, min(-0.25, round(self.slot_cut_depth * (0.85 / 1.8), 3)))
 
         use_vbit_cutout = bool(self.breakaway_cfg.mode == "v_bit_only" or self.vbit_only_cutout)
         distinct_slot_tool = (
@@ -5181,6 +5205,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     dash_iso_lbl = str(t_info.get("iso_label") or "30° / 0.2mm V-Bit")
     dash_mask_lbl = str(t_info.get("mask_label") or "0.4mm Endmill / V-Bit")
     dash_cut_lbl = str(t_info.get("cutout_label") or (dash_iso_lbl if breakaway_cfg.mode == "v_bit_only" else "1.0mm Corn Endmill &/or 30° V-Bit"))
+    dash_drill_depth = float(t_info.get("drill_depth", -2.0))
+    dash_max_drill_depth = float(t_info.get("max_drill_depth", -5.0))
+    dash_drill_feed = float(t_info.get("drill_feed", 150.0))
+    dash_drill_rpm = int(t_info.get("drill_rpm", 10000))
     enable_dowel_pin_lock = bool(config.get("guides_and_fixturing", {}).get("enable_dowel_pin_lock", False))
     zsw = holders_mgr.z_probe_switch
     z_switch_x = float(zsw.get("x_mm", 272.001))
@@ -5220,16 +5248,36 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 projects_dict[u.project.pcb_id] = u.project
     unique_projects = list(projects_dict.values())
 
+    unit_tab_by_pcb = {u.project.pcb_id: u.tab_w for u in all_units if u and u.project}
+    def_tab_w = float(config.get("pcb_tag_strip", {}).get("tag_width_mm", 5.0))
     project_drill_meta: Dict[str, Dict[str, Any]] = {}
     for p in unique_projects:
-        drills_dict = layer_cache.get_project_layers(p).get("drills", {}) if layer_cache else {}
-        tools_list = [
-            {"dia": float(d), "count": len(pts), "color": get_drill_color(d)}
-            for d, pts in sorted(drills_dict.items())
-        ]
+        p_data = layer_cache.get_project_layers(p) if layer_cache else {}
+        drills_dict = p_data.get("drills", {})
+        csb = CircuitSvgBuilder(
+            p, p_data, tab_w=float(unit_tab_by_pcb.get(p.pcb_id, def_tab_w)), breakaway_cfg=breakaway_cfg
+        )
+        tools_list = []
+        for d, pts in sorted(drills_dict.items()):
+            dia_f = float(d)
+            px_pts = []
+            for (hx, hy) in pts:
+                sx, sy = csb._tr(csb.pcb_x_off + hx, csb.pcb_y_off + hy, mirror_x=False)
+                sx_mir, _ = csb._tr(csb.pcb_x_off + hx, csb.pcb_y_off + hy, mirror_x=True)
+                px_pts.append([round(sx, 1), round(sy, 1), round(sx_mir, 1)])
+            tools_list.append({
+                "dia": dia_f,
+                "key": f"{dia_f:.2f}",
+                "r_px": round(max(2.6, (dia_f / 2.0) * csb.scale * 1.25), 1),
+                "count": len(pts),
+                "color": get_drill_color(d),
+                "pts": px_pts,
+            })
         project_drill_meta[p.pcb_id] = {
             "total_holes": sum(t["count"] for t in tools_list),
             "via_count": len(drills_dict.get(0.3, [])),
+            "svg_w": round(csb.px_w, 1),
+            "svg_h": round(csb.px_h, 1),
             "tools": tools_list,
         }
 
@@ -5535,10 +5583,48 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     const copperSheetYSplitMm = {y_split:.1f};
     const copperSheetSvgPadMm = 10.0;
     const numCopperSheets = {len(sheets)};
-    let currentProject = '{first_proj_id}';
-    let currentStep = 'Composite_Stackup';
+    const CAM_INSPECT_PREFS_KEY = 'pcb_cam_inspect_prefs_v1';
+    const BACK_MIRROR_DEFAULT_STEPS = new Set(['Step4_Bottom_Copper', 'Step5_Solder_Mask_Back', 'Step6_Silkscreen_Back']);
+
+    function _loadCamInspectPrefs() {{
+      try {{
+        const raw = localStorage.getItem(CAM_INSPECT_PREFS_KEY);
+        return raw ? (JSON.parse(raw) || {{}}) : {{}};
+      }} catch (e) {{
+        return {{}};
+      }}
+    }}
+
+    const _initCamPrefs = _loadCamInspectPrefs();
+    let activeDashboardTab = (typeof _initCamPrefs.activeTab === 'string' && _initCamPrefs.activeTab) ? _initCamPrefs.activeTab : 'section-fluidnc-upload';
+    let currentProject = (typeof _initCamPrefs.circuitProject === 'string' && _initCamPrefs.circuitProject) ? _initCamPrefs.circuitProject : '{first_proj_id}';
+    let currentStep = (typeof _initCamPrefs.circuitStep === 'string' && _initCamPrefs.circuitStep) ? _initCamPrefs.circuitStep : 'Composite_Stackup';
     let circuitSide = 'front';          // 'front' | 'back' for Mask & Silkscreen
-    let circuitMirrorEnabled = false;   // Optional Mirror View Enable / Disable toggle
+    let circuitBackAutoMirror = (_initCamPrefs.circuitBackAutoMirror !== undefined) ? !!_initCamPrefs.circuitBackAutoMirror : true;
+    let circuitStepMirrorMap = (_initCamPrefs.circuitStepMirrorMap && typeof _initCamPrefs.circuitStepMirrorMap === 'object') ? {{ ..._initCamPrefs.circuitStepMirrorMap }} : {{}};
+    let circuitMirrorEnabled = Object.prototype.hasOwnProperty.call(circuitStepMirrorMap, currentStep)
+      ? !!circuitStepMirrorMap[currentStep]
+      : (BACK_MIRROR_DEFAULT_STEPS.has(currentStep) ? !!circuitBackAutoMirror : false);
+
+    function _saveCamInspectPrefs() {{
+      try {{
+        localStorage.setItem(CAM_INSPECT_PREFS_KEY, JSON.stringify({{
+          activeTab: activeDashboardTab,
+          circuitProject: currentProject,
+          circuitStep: currentStep,
+          circuitBackAutoMirror: !!circuitBackAutoMirror,
+          circuitStepMirrorMap,
+          unitFilterProject,
+          selectedUnitId,
+          unitViewSide,
+          unitMirrorBySide,
+          selectedSheetNum,
+          sheetSideByNum,
+          sheetZoomMode,
+          showHmOverlay: typeof liveStreamState !== 'undefined' ? !!liveStreamState.view.showHeightmapOverlay : true,
+        }}));
+      }} catch (e) {{}}
+    }}
 
     const projectDrills = {project_drill_json};
     const allUnitRecords = {unit_records_json};
@@ -5561,7 +5647,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       'Step1_Drills': {{
         title: 'Step 1: Multi-Diameter CNC Drilling',
         tool: 'Carbide Drills (Per-diameter toolpath)',
-        depth: '-1.80 mm', feed: '150 mm/min', rpm: '10,000 RPM',
+        depth: '{svg_escape(f"{dash_drill_depth:.2f} mm (Limit {dash_max_drill_depth:.2f} mm)")}', feed: '{dash_drill_feed:.0f} mm/min', rpm: '{dash_drill_rpm:,} RPM',
         instructions: 'Peck drilling (0.4mm increments). Starts on Front Bed Half; subsequent different drill sizes start directly on Back Bed Half when sheet rests at Back to save Y-shifts.'
       }},
       'Step2_Vias': {{
@@ -5614,8 +5700,104 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
     }};
 
+    let hoveredDrillKey = null;
+    let pinnedDrillKey = null;
+
+    function _getActiveDrillKey() {{
+      return hoveredDrillKey !== null ? hoveredDrillKey : pinnedDrillKey;
+    }}
+
+    function _syncDrillChipsVisualState() {{
+      const activeKey = _getActiveDrillKey();
+      const dMeta = projectDrills[currentProject] || {{ total_holes: 0, via_count: 0, tools: [] }};
+      const chipsWrap = document.getElementById('card-drill-chips');
+      const totalEl = document.getElementById('card-drill-total');
+      if (chipsWrap) {{
+        chipsWrap.querySelectorAll('.drill-chip-btn').forEach(btn => {{
+          const key = btn.dataset.drillKey;
+          const isMatch = activeKey !== null && key === activeKey;
+          const isPinned = pinnedDrillKey !== null && key === pinnedDrillKey;
+          btn.classList.toggle('opacity-40', activeKey !== null && !isMatch);
+          btn.classList.toggle('ring-2', isMatch);
+          btn.classList.toggle('ring-white/90', isMatch && !isPinned);
+          btn.classList.toggle('ring-sky-400', isPinned);
+          btn.classList.toggle('bg-slate-800', isMatch);
+          btn.setAttribute('aria-pressed', isPinned ? 'true' : 'false');
+        }});
+      }}
+      if (totalEl) {{
+        const matched = activeKey ? (dMeta.tools || []).find(t => t.key === activeKey) : null;
+        totalEl.innerText = matched
+          ? `${{matched.dia.toFixed(2)}}mm -> ${{matched.count}} hole${{matched.count === 1 ? '' : 's'}} highlighted`
+          : `${{dMeta.total_holes}} holes / ${{(dMeta.tools || []).length}} sizes`;
+      }}
+    }}
+
+    function renderCircuitDrillHighlight() {{
+      const ov = document.getElementById('circuit-drill-highlight-svg');
+      if (!ov) return;
+      const showOverlaySteps = new Set([
+        'Composite_Stackup', 'Step1_Drills', 'Step3_Top_Copper',
+        'Step4_Bottom_Copper', 'Step5_Solder_Mask_Front', 'Step5_Solder_Mask_Back'
+      ]);
+      const activeKey = showOverlaySteps.has(currentStep) ? _getActiveDrillKey() : null;
+      const dMeta = projectDrills[currentProject] || null;
+      if (!activeKey || !dMeta || !dMeta.svg_w || !dMeta.svg_h) {{
+        ov.innerHTML = '';
+        ov.style.display = 'none';
+        _syncDrillChipsVisualState();
+        return;
+      }}
+      const tool = (dMeta.tools || []).find(t => t.key === activeKey);
+      if (!tool || !Array.isArray(tool.pts) || !tool.pts.length) {{
+        ov.innerHTML = '';
+        ov.style.display = 'none';
+        _syncDrillChipsVisualState();
+        return;
+      }}
+      const W = dMeta.svg_w;
+      const H = dMeta.svg_h;
+      ov.setAttribute('viewBox', `0 0 ${{W}} ${{H}}`);
+      const rPx = Math.max(3.2, Number(tool.r_px || 3.2));
+      const haloR = rPx + 6.5;
+      const ch = rPx + 9.0;
+      const col = tool.color || '#38bdf8';
+      const chunks = [
+        `<rect x="0" y="0" width="${{W}}" height="${{H}}" fill="rgba(2, 6, 23, 0.56)" rx="2"/>`
+      ];
+      tool.pts.forEach(pt => {{
+        const sx = circuitMirrorEnabled ? pt[2] : pt[0];
+        const sy = pt[1];
+        chunks.push(
+          `<g pointer-events="none">`
+          + `<circle cx="${{sx}}" cy="${{sy}}" r="${{(haloR + 3).toFixed(1)}}" fill="none" stroke="${{col}}" stroke-width="1.4" stroke-dasharray="3,2" opacity="0.9"/>`
+          + `<circle cx="${{sx}}" cy="${{sy}}" r="${{haloR.toFixed(1)}}" fill="${{col}}" opacity="0.28"/>`
+          + `<circle cx="${{sx}}" cy="${{sy}}" r="${{rPx.toFixed(1)}}" fill="${{col}}" stroke="#ffffff" stroke-width="1.5"/>`
+          + `<circle cx="${{sx}}" cy="${{sy}}" r="${{Math.max(1.0, rPx * 0.38).toFixed(1)}}" fill="#090d16"/>`
+          + `<line x1="${{(sx - ch).toFixed(1)}}" y1="${{sy}}" x2="${{(sx + ch).toFixed(1)}}" y2="${{sy}}" stroke="#ffffff" stroke-width="0.9" opacity="0.85"/>`
+          + `<line x1="${{sx}}" y1="${{(sy - ch).toFixed(1)}}" x2="${{sx}}" y2="${{(sy + ch).toFixed(1)}}" stroke="#ffffff" stroke-width="0.9" opacity="0.85"/>`
+          + `</g>`
+        );
+      }});
+      ov.innerHTML = chunks.join('');
+      ov.style.display = 'block';
+      _syncDrillChipsVisualState();
+    }}
+
+    function highlightCircuitDrillDia(keyOrNull) {{
+      hoveredDrillKey = keyOrNull || null;
+      renderCircuitDrillHighlight();
+    }}
+
+    function togglePinCircuitDrillDia(key) {{
+      pinnedDrillKey = (pinnedDrillKey === key) ? null : key;
+      renderCircuitDrillHighlight();
+    }}
+
     function selectCircuitProject(pcbId) {{
       currentProject = pcbId;
+      hoveredDrillKey = null;
+      pinnedDrillKey = null;
       document.querySelectorAll('.proj-btn').forEach(btn => {{
         const active = (btn.id === 'proj-btn-' + pcbId);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -5623,21 +5805,26 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           ? 'proj-btn px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white shadow-sm cursor-pointer transition'
           : 'proj-btn px-3.5 py-1.5 text-xs font-semibold rounded-lg bg-slate-800/90 text-slate-300 hover:text-white border border-slate-700/70 cursor-pointer transition';
       }});
+      _saveCamInspectPrefs();
       updateCircuitView();
+    }}
+
+    function _resolveCircuitMirrorForStep(stepName) {{
+      if (Object.prototype.hasOwnProperty.call(circuitStepMirrorMap, stepName)) {{
+        return !!circuitStepMirrorMap[stepName];
+      }}
+      return BACK_MIRROR_DEFAULT_STEPS.has(stepName) ? !!circuitBackAutoMirror : false;
     }}
 
     function selectCircuitStep(stepName) {{
       currentStep = stepName;
-      circuitMirrorEnabled = (
-        stepName === 'Step4_Bottom_Copper' ||
-        stepName === 'Step5_Solder_Mask_Back' ||
-        stepName === 'Step6_Silkscreen_Back'
-      );
+      circuitMirrorEnabled = _resolveCircuitMirrorForStep(stepName);
       document.querySelectorAll('.step-btn').forEach(btn => {{
         const active = (btn.id === 'step-btn-' + stepName);
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
       }});
+      _saveCamInspectPrefs();
       updateCircuitView();
     }}
 
@@ -5648,6 +5835,16 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function toggleCircuitMirror() {{
       circuitMirrorEnabled = !circuitMirrorEnabled;
+      circuitStepMirrorMap[currentStep] = circuitMirrorEnabled;
+      if (BACK_MIRROR_DEFAULT_STEPS.has(currentStep)) {{
+        circuitBackAutoMirror = circuitMirrorEnabled;
+        BACK_MIRROR_DEFAULT_STEPS.forEach(st => {{
+          if (circuitMirrorEnabled) delete circuitStepMirrorMap[st];
+          else circuitStepMirrorMap[st] = false;
+        }});
+        if (circuitMirrorEnabled) circuitStepMirrorMap[currentStep] = true;
+      }}
+      _saveCamInspectPrefs();
       updateCircuitView();
     }}
 
@@ -5665,12 +5862,16 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           : 'px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-800/90 hover:bg-slate-700 text-slate-300 border border-slate-700 cursor-pointer transition';
       }}
 
+      const wrap = document.getElementById('circuit-svg-wrap');
       const img = document.getElementById('circuit-svg-img');
+      const ov = document.getElementById('circuit-drill-highlight-svg');
       const viasCard = document.getElementById('circuit-vias-spec-card');
       const dMeta = projectDrills[currentProject] || {{ total_holes: 0, via_count: 0, tools: [] }};
 
       if (isVias) {{
+        if (wrap) wrap.style.display = 'none';
         if (img) img.style.display = 'none';
+        if (ov) {{ ov.innerHTML = ''; ov.style.display = 'none'; }}
         if (viasCard) {{
           viasCard.style.display = 'flex';
           const vc = document.getElementById('via-spec-count');
@@ -5683,6 +5884,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const base = currentStep;
         const suffix = circuitMirrorEnabled ? '_Mirrored' : '';
         const svgPath = `${{imgPrefix}}Circuit_${{currentProject}}_${{base}}${{suffix}}.svg`;
+        if (wrap) wrap.style.display = 'inline-block';
         if (img) {{
           img.style.display = 'block';
           img.src = svgPath;
@@ -5700,29 +5902,52 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const drillPanel = document.getElementById('card-drill-breakdown');
       const drillChips = document.getElementById('card-drill-chips');
       if (drillPanel && drillChips && dMeta) {{
-        const showDrills = (currentStep === 'Step1_Drills' || currentStep === 'Composite_Stackup');
+        const showDrills = (
+          currentStep === 'Step1_Drills'
+          || currentStep === 'Composite_Stackup'
+          || currentStep === 'Step3_Top_Copper'
+          || currentStep === 'Step4_Bottom_Copper'
+          || currentStep === 'Step5_Solder_Mask_Front'
+          || currentStep === 'Step5_Solder_Mask_Back'
+        );
         drillPanel.style.display = showDrills ? 'block' : 'none';
         if (showDrills) {{
-          document.getElementById('card-drill-total').innerText = `${{dMeta.total_holes}} holes / ${{dMeta.tools.length}} sizes`;
-          drillChips.innerHTML = dMeta.tools.map(t => `
-            <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-slate-900 border border-slate-800 text-[11px] font-mono text-slate-200">
-              <span class="w-2.5 h-2.5 rounded-full border border-white/60" style="background:${{t.color}}"></span>
+          drillChips.innerHTML = dMeta.tools.map(t => {{
+            const k = t.key || t.dia.toFixed(2);
+            return `
+            <button type="button" data-drill-key="${{k}}" aria-pressed="false"
+                    onmouseenter="highlightCircuitDrillDia('${{k}}')"
+                    onmouseleave="highlightCircuitDrillDia(null)"
+                    onfocus="highlightCircuitDrillDia('${{k}}')"
+                    onblur="highlightCircuitDrillDia(null)"
+                    onclick="togglePinCircuitDrillDia('${{k}}')"
+                    title="Hover to highlight ${{t.dia.toFixed(2)}}mm holes (click to lock/unlock)"
+                    class="drill-chip-btn inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-slate-900 hover:bg-slate-800 border border-slate-800 hover:border-slate-600 text-[11px] font-mono text-slate-200 cursor-pointer transition">
+              <span class="w-2.5 h-2.5 rounded-full border border-white/60 shrink-0" style="background:${{t.color}}"></span>
               <span>${{t.dia.toFixed(2)}}mm</span>
               <span class="text-slate-400">(&times;${{t.count}})</span>
-            </span>
-          `).join('');
+            </button>
+          `;
+          }}).join('');
         }}
       }}
+      renderCircuitDrillHighlight();
     }}
 
     // -------------------------------------------------------------------
     // Section 2: Individual Manufactured Unit View (Front Side / Back Side)
     // -------------------------------------------------------------------
-    let unitFilterProject = 'ALL';
+    let unitFilterProject = (typeof _initCamPrefs.unitFilterProject === 'string' && _initCamPrefs.unitFilterProject) ? _initCamPrefs.unitFilterProject : 'ALL';
     let filteredUnits = [...allUnitRecords];
-    let selectedUnitId = allUnitRecords.length ? allUnitRecords[0].unit_id : '';
-    let unitViewSide = 'front';       // 'front' | 'back'
-    let unitMirrorEnabled = false;
+    let selectedUnitId = (typeof _initCamPrefs.selectedUnitId === 'string' && allUnitRecords.some(u => u.unit_id === _initCamPrefs.selectedUnitId))
+      ? _initCamPrefs.selectedUnitId
+      : (allUnitRecords.length ? allUnitRecords[0].unit_id : '');
+    let unitViewSide = (_initCamPrefs.unitViewSide === 'back' || _initCamPrefs.unitViewSide === 'front') ? _initCamPrefs.unitViewSide : 'front';       // 'front' | 'back'
+    let unitMirrorBySide = Object.assign({{ front: false, back: true }}, (_initCamPrefs.unitMirrorBySide && typeof _initCamPrefs.unitMirrorBySide === 'object') ? _initCamPrefs.unitMirrorBySide : {{}});
+    let unitMirrorEnabled = (typeof unitMirrorBySide[unitViewSide] === 'boolean') ? unitMirrorBySide[unitViewSide] : (unitViewSide === 'back');
+    let selectedSheetNum = Number(_initCamPrefs.selectedSheetNum || 1) || 1;
+    let sheetSideByNum = (_initCamPrefs.sheetSideByNum && typeof _initCamPrefs.sheetSideByNum === 'object') ? {{ ..._initCamPrefs.sheetSideByNum }} : {{}};
+    let sheetZoomMode = (typeof _initCamPrefs.sheetZoomMode === 'string' && _initCamPrefs.sheetZoomMode) ? _initCamPrefs.sheetZoomMode : 'fit';
 
     function filterUnitSubmenu(pcbId) {{
       unitFilterProject = pcbId;
@@ -5740,18 +5965,22 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (!filteredUnits.some(u => u.unit_id === selectedUnitId) && filteredUnits.length) {{
         selectedUnitId = filteredUnits[0].unit_id;
       }}
+      _saveCamInspectPrefs();
       renderUnitSubmenu();
       renderSelectedUnit();
     }}
 
     function setUnitSide(side) {{
       unitViewSide = side;
-      unitMirrorEnabled = (side === 'back');
+      unitMirrorEnabled = (typeof unitMirrorBySide[side] === 'boolean') ? unitMirrorBySide[side] : (side === 'back');
+      _saveCamInspectPrefs();
       renderSelectedUnit();
     }}
 
     function toggleUnitMirror() {{
       unitMirrorEnabled = !unitMirrorEnabled;
+      unitMirrorBySide[unitViewSide] = unitMirrorEnabled;
+      _saveCamInspectPrefs();
       renderSelectedUnit();
     }}
 
@@ -5784,6 +6013,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function selectUnit(unitId) {{
       selectedUnitId = unitId;
+      _saveCamInspectPrefs();
       renderUnitSubmenu();
       renderSelectedUnit();
     }}
@@ -5793,6 +6023,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const curIdx = Math.max(0, filteredUnits.findIndex(u => u.unit_id === selectedUnitId));
       const nextIdx = (curIdx + delta + filteredUnits.length) % filteredUnits.length;
       selectedUnitId = filteredUnits[nextIdx].unit_id;
+      _saveCamInspectPrefs();
       renderUnitSubmenu();
       renderSelectedUnit();
     }}
@@ -5870,6 +6101,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     // Section 3: Sheet-Wise Inspection View (Front / Mirrored Back Toggle)
     // -------------------------------------------------------------------
     function selectSheet(num) {{
+      selectedSheetNum = Number(num) || 1;
       document.querySelectorAll('.sheet-content').forEach(el => el.style.display = 'none');
       document.querySelectorAll('.sheet-tab-btn').forEach(btn => {{
         const active = (btn.id === 'tab-btn-' + num);
@@ -5880,9 +6112,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }});
       const panel = document.getElementById('sheet-panel-' + num);
       if (panel) panel.style.display = 'block';
+      _saveCamInspectPrefs();
     }}
 
     function setSheetSide(num, side) {{
+      sheetSideByNum[String(num)] = side;
       const sPad = String(num).padStart(2, '0');
       const img = document.getElementById('sheet-img-' + num);
       if (img) {{
@@ -5897,9 +6131,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           ? `sheet-side-btn-${{num}} px-3 py-1 text-xs font-semibold rounded-md ${{side === 'back' ? 'bg-violet-600' : 'bg-blue-600'}} text-white transition cursor-pointer`
           : `sheet-side-btn-${{num}} px-3 py-1 text-xs font-semibold rounded-md text-slate-400 hover:text-white transition cursor-pointer`;
       }});
+      _saveCamInspectPrefs();
     }}
 
     function setSheetZoom(mode) {{
+      sheetZoomMode = mode;
       document.querySelectorAll('.sheet-zoom-btn').forEach(btn => {{
         const active = (btn.id === 'sheet-zoom-' + mode);
         btn.setAttribute('aria-pressed', active ? 'true' : 'false');
@@ -5919,6 +6155,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           img.style.width = '145%';
         }}
       }});
+      _saveCamInspectPrefs();
     }}
 
     // -------------------------------------------------------------------
@@ -6944,6 +7181,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         lastY: 0,
         followTool: false,
         showCopperSheet: showCopperSheetPreview,
+        showHeightmapOverlay: (typeof _initCamPrefs !== 'undefined' && typeof _initCamPrefs.showHmOverlay === 'boolean') ? _initCamPrefs.showHmOverlay : true,
         fitKey: '',
         hoverMm: null
       }}
@@ -6952,6 +7190,89 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     function isMacroFilename(fname) {{
       if (!fname) return false;
       return Array.isArray(macrosCatalog) && macrosCatalog.some(m => m.file === fname);
+    }}
+
+    let dismissedFluidNCErrorKey = '';
+    let activeFluidNCErrorKey = '';
+    let activeFluidNCErrorSynthetic = false;
+
+    function buildFluidNCErrorKey(errObj) {{
+      if (!errObj) return '';
+      if (typeof errObj === 'string') return `str|${{errObj}}`;
+      return `${{errObj.seq || ''}}|${{errObj.code || ''}}|${{errObj.raw || errObj.message || errObj.detail || ''}}`;
+    }}
+
+    function openCNCConsolePanel() {{
+      if (typeof switchDashboardTab === 'function') switchDashboardTab('section-fluidnc-upload');
+      const p = document.getElementById('cnc-console-panel');
+      if (p) {{
+        p.classList.remove('hidden');
+        p.scrollIntoView({{ behavior: 'smooth', block: 'nearest' }});
+      }}
+      document.getElementById('cnc-mdi-input')?.focus();
+    }}
+
+    function clearFluidNCErrorBanner(notifyServer = false) {{
+      const banner = document.getElementById('fluidnc-error-banner');
+      if (notifyServer && activeFluidNCErrorKey) dismissedFluidNCErrorKey = activeFluidNCErrorKey;
+      activeFluidNCErrorKey = '';
+      activeFluidNCErrorSynthetic = false;
+      if (banner) banner.classList.add('hidden');
+      if (notifyServer && window.location.protocol.startsWith('http')) {{
+        fetch(`${{getApiBase()}}/api/fluidnc_error_clear`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{}}))
+        }}).catch(() => {{}});
+      }}
+    }}
+
+    function showFluidNCErrorBanner(errInput, opts = {{}}) {{
+      const banner = document.getElementById('fluidnc-error-banner');
+      if (!banner || !errInput) return;
+      const errObj = (typeof errInput === 'string')
+        ? {{ kind: /alarm|!!/i.test(errInput) ? 'alarm' : 'error', code: 'ERR', title: 'FluidNC Error', detail: errInput, raw: errInput }}
+        : errInput;
+      const key = buildFluidNCErrorKey(errObj);
+      if (!opts.force && dismissedFluidNCErrorKey && dismissedFluidNCErrorKey === key) return;
+      if (opts.force) dismissedFluidNCErrorKey = '';
+
+      activeFluidNCErrorKey = key;
+      activeFluidNCErrorSynthetic = Boolean(opts.synthetic);
+      const isAlarm = String(errObj.kind || '').toLowerCase() === 'alarm' || /^alarm/i.test(String(errObj.code || ''));
+
+      banner.className = isAlarm
+        ? 'mb-3.5 px-3.5 py-2.5 rounded-xl bg-amber-950/90 border border-amber-500/75 shadow-lg shadow-amber-950/40 text-amber-50 flex flex-wrap items-center justify-between gap-3'
+        : 'mb-3.5 px-3.5 py-2.5 rounded-xl bg-red-950/90 border border-red-500/75 shadow-lg shadow-red-950/40 text-red-100 flex flex-wrap items-center justify-between gap-3';
+
+      const badge = document.getElementById('fluidnc-error-badge');
+      const titleEl = document.getElementById('fluidnc-error-title');
+      const metaEl = document.getElementById('fluidnc-error-meta');
+      const detailEl = document.getElementById('fluidnc-error-detail');
+
+      if (badge) {{
+        badge.textContent = errObj.code || (isAlarm ? 'ALARM' : 'ERROR');
+        badge.className = isAlarm
+          ? 'px-1.5 py-0.5 rounded bg-amber-500/30 border border-amber-400/60 font-mono text-[10px] font-bold uppercase tracking-wide text-amber-100'
+          : 'px-1.5 py-0.5 rounded bg-red-500/30 border border-red-400/60 font-mono text-[10px] font-bold uppercase tracking-wide text-red-100';
+      }}
+      if (titleEl) titleEl.textContent = errObj.title || (isAlarm ? 'FluidNC Alarm Active' : 'FluidNC Controller Error');
+
+      const metaParts = [];
+      if (errObj.machine_name) metaParts.push(errObj.machine_name);
+      if (errObj.via) metaParts.push(String(errObj.via).toUpperCase());
+      if (errObj.ts) metaParts.push(errObj.ts);
+      if (metaEl) metaEl.textContent = metaParts.join(' · ');
+
+      const detailParts = [];
+      if (errObj.cmd) detailParts.push(`Cmd: ${{errObj.cmd}}`);
+      const mainDetail = errObj.detail || errObj.message || errObj.raw || 'Unknown controller error';
+      detailParts.push(mainDetail);
+      if (errObj.raw && errObj.raw !== mainDetail && !mainDetail.includes(errObj.raw)) {{
+        detailParts.push(`(${{errObj.raw}})`);
+      }}
+      if (detailEl) detailEl.textContent = detailParts.join(' — ');
+      banner.classList.remove('hidden');
     }}
 
     function applyFluidNCStatusPayload(data) {{
@@ -6996,10 +7317,37 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           if (typeof recordLiveHmTrailPoint === 'function') recordLiveHmTrailPoint(pos[0], pos[1], pos[2]);
         }}
         if (dot && text && badge) {{
-          dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+          const stLow = String(fluidncMachineState || '').toLowerCase();
           const posTxt = pos ? ` | X:${{pos[0].toFixed(2)}} Y:${{pos[1].toFixed(2)}} Z:${{pos[2].toFixed(2)}}` : '';
           text.innerText = `${{fluidncMachineState}}${{posTxt}}`;
-          badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-[11px] font-mono text-emerald-300';
+          if (stLow.startsWith('alarm') || stLow.startsWith('door')) {{
+            dot.className = 'w-2 h-2 rounded-full bg-red-400 animate-ping';
+            badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-red-950/60 border border-red-500/60 text-[11px] font-mono text-red-200';
+          }} else if (stLow.startsWith('hold')) {{
+            dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
+            badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-950/60 border border-amber-500/60 text-[11px] font-mono text-amber-200';
+          }} else if (stLow.startsWith('home') || stLow.startsWith('run') || stLow.startsWith('jog')) {{
+            dot.className = 'w-2 h-2 rounded-full bg-sky-400 animate-pulse';
+            badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-950/50 border border-sky-500/50 text-[11px] font-mono text-sky-200';
+          }} else {{
+            dot.className = 'w-2 h-2 rounded-full bg-emerald-400';
+            badge.className = 'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-950/40 border border-emerald-500/40 text-[11px] font-mono text-emerald-300';
+          }}
+        }}
+        if (data.last_cnc_error) {{
+          showFluidNCErrorBanner(data.last_cnc_error);
+        }} else if (/^(?:alarm|door)/i.test(String(fluidncMachineState || ''))) {{
+          showFluidNCErrorBanner({{
+            kind: 'alarm',
+            code: fluidncMachineState,
+            title: `FluidNC ${{fluidncMachineState}} Active`,
+            detail: 'Controller is locked in Alarm/Door state — check switches, then click Unlock ($X) or Home ($H).',
+            raw: data.status || fluidncMachineState,
+            via: data.transport_active,
+            machine_name: data.machine_name
+          }}, {{ synthetic: true }});
+        }} else if (activeFluidNCErrorSynthetic) {{
+          clearFluidNCErrorBanner(false);
         }}
         if (sdIndicator) {{
           const col = via === 'usb' ? 'text-cyan-400' : (via === 'ws' ? 'text-emerald-400' : 'text-amber-300');
@@ -7036,9 +7384,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const box = document.getElementById('cnc-console-log');
       if (!box || !line) return;
       const row = document.createElement('div');
-      const viaCol = via === 'usb' ? 'text-cyan-400' : (via === 'ws' ? 'text-emerald-400' : 'text-slate-400');
-      row.className = 'leading-relaxed break-all';
-      row.innerHTML = `<span class="text-slate-600 mr-1.5">${{ts || ''}}</span><span class="${{viaCol}} mr-1.5">[${{(via || 'cnc').toUpperCase()}}]</span><span class="text-slate-200"></span>`;
+      const isErrLine = via === 'err' || /^(?:error|alarm|!!)/i.test(line.trim()) || /\\[MSG\\s*:\\s*ERR/i.test(line);
+      const viaCol = isErrLine ? 'text-red-400 font-bold'
+        : via === 'usb' ? 'text-cyan-400'
+        : via === 'ws' ? 'text-emerald-400'
+        : (via === 'stop' || via === 'estop') ? 'text-amber-400 font-semibold'
+        : 'text-slate-400';
+      const txtCol = isErrLine ? 'text-red-200 font-semibold' : 'text-slate-200';
+      row.className = isErrLine ? 'leading-relaxed break-all bg-red-950/45 px-1 rounded' : 'leading-relaxed break-all';
+      row.innerHTML = `<span class="text-slate-600 mr-1.5">${{ts || ''}}</span><span class="${{viaCol}} mr-1.5">[${{(via || 'cnc').toUpperCase()}}]</span><span class="${{txtCol}}"></span>`;
       row.lastChild.textContent = line;
       box.appendChild(row);
       while (box.children.length > 80) box.removeChild(box.firstChild);
@@ -7058,6 +7412,17 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         try {{
           const d = JSON.parse(evt.data);
           appendBridgeConsoleLine(d.via, d.line, d.ts);
+        }} catch (e) {{}}
+      }});
+      bridgeEventSource.addEventListener('cnc_error', (evt) => {{
+        try {{
+          const d = JSON.parse(evt.data);
+          showFluidNCErrorBanner(d, {{ force: true }});
+        }} catch (e) {{}}
+      }});
+      bridgeEventSource.addEventListener('error_clear', () => {{
+        try {{
+          clearFluidNCErrorBanner(false);
         }} catch (e) {{}}
       }});
       bridgeEventSource.addEventListener('stream', (evt) => {{
@@ -7235,21 +7600,44 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           body: JSON.stringify(getSelectedMachinePayload({{ cmd: cmd }}))
         }});
         const data = await res.json();
+        if (data.bridge) applyFluidNCStatusPayload(data.bridge);
         setTimeout(() => testFluidNCConnection(), 350);
         if (jogLbl) jogLbl.innerText = data.success ? `OK: ${{cmd}}` : (`Err: ${{data.message || data.error}}`);
-        if (!data.success && !(isHoming && String(data.message || '').toLowerCase().includes('timed out'))) {{
-          console.warn('FluidNC command error:', data);
+        if (data.success) {{
+          if (/^(\\$X|\\$H|G28|M999|FIRMWARE_RESTART)/i.test(cmd.trim())) {{
+            clearFluidNCErrorBanner(false);
+          }}
+          return true;
         }}
-        return;
+        const errMsg = data.error || data.message || `Command failed: ${{cmd}}`;
+        appendBridgeConsoleLine('err', `${{cmd.trim()}} -> ${{errMsg}}`, '');
+        showFluidNCErrorBanner(data.cnc_error || {{
+          kind: /alarm/i.test(errMsg) ? 'alarm' : 'error',
+          title: `FluidNC Error on '${{cmd.trim()}}'`,
+          detail: errMsg,
+          message: errMsg,
+          raw: errMsg,
+          cmd: cmd.trim(),
+          machine_name: activeMachineProfile?.name
+        }}, {{ force: true }});
+        return false;
       }} catch (e) {{
         // Fallback: direct HTTP command to FluidNC if local Python server isn't reachable
         try {{
           await fetch(`http://${{fluidncTargetIp}}/command?plain=${{encodeURIComponent(cmd)}}`, {{ mode: 'no-cors' }});
           if (jogLbl) jogLbl.innerText = `Direct: ${{cmd}}`;
           setTimeout(() => testFluidNCConnection(), 400);
-          return;
+          return true;
         }} catch (e2) {{
           if (jogLbl) jogLbl.innerText = 'Server offline — run --serve';
+          showFluidNCErrorBanner({{
+            kind: 'error',
+            code: 'OFFLINE',
+            title: `Bridge/Controller Unreachable (${{cmd.trim()}})`,
+            detail: String(e2 || e),
+            cmd: cmd.trim()
+          }}, {{ force: true }});
+          return false;
         }}
       }}
     }}
@@ -7347,10 +7735,25 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           }});
           startStreamStatusPolling(buttonEl);
         }} else {{
-          alert('Stream failed: ' + (data.error || data.message));
+          const errMsg = data.error || data.message || `Stream failed to start (${{filename}})`;
+          appendBridgeConsoleLine('err', `Stream start failed (${{filename}}): ${{errMsg}}`, '');
+          showFluidNCErrorBanner({{
+            kind: /alarm/i.test(errMsg) ? 'alarm' : 'error',
+            title: `Stream Start Failed (${{filename}})`,
+            detail: errMsg,
+            raw: errMsg,
+            machine_name: activeMachineProfile?.name
+          }}, {{ force: true }});
+          alert('Stream failed: ' + errMsg);
           if (buttonEl) {{ buttonEl.disabled = false; buttonEl.classList.remove('opacity-50'); }}
         }}
       }} catch (e) {{
+        showFluidNCErrorBanner({{
+          kind: 'error',
+          title: `Stream Request Error (${{filename}})`,
+          detail: String(e),
+          raw: String(e)
+        }}, {{ force: true }});
         alert('Stream error: ' + e);
         if (buttonEl) {{ buttonEl.disabled = false; buttonEl.classList.remove('opacity-50'); }}
       }}
@@ -7544,17 +7947,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         maxY = Math.max(cncBedTravelY, b.maxY ?? cncBedTravelY);
       }}
       const pad = 18;
+      const zStripW = 46;
+      const drawW = Math.max(120, W - zStripW - 2 * pad);
+      const drawH = Math.max(80, H - 2 * pad);
       const spanX = Math.max(10, maxX - minX);
       const spanY = Math.max(10, maxY - minY);
       const bedSpanX = Math.max(20, Math.max(cncBedTravelX, b.maxX ?? cncBedTravelX) - Math.min(0, b.minX ?? 0));
       const bedSpanY = Math.max(20, Math.max(cncBedTravelY, b.maxY ?? cncBedTravelY) - Math.min(0, b.minY ?? 0));
-      const baseSc = Math.min((W - 2 * pad) / bedSpanX, (H - 2 * pad) / bedSpanY);
-      const sc = Math.min((W - 2 * pad) / spanX, (H - 2 * pad) / spanY);
+      const baseSc = Math.min(drawW / bedSpanX, drawH / bedSpanY);
+      const sc = Math.min(drawW / spanX, drawH / spanY);
       const v = liveStreamState.view;
       v.baseScale = Math.max(0.1, baseSc);
       v.scale = Math.max(0.1, sc);
-      v.ox = (W - spanX * sc) / 2 - minX * sc;
-      v.oy = H - (H - spanY * sc) / 2 + minY * sc;
+      v.ox = pad + (drawW - spanX * sc) / 2 - minX * sc;
+      v.oy = H - pad - (drawH - spanY * sc) / 2 + minY * sc;
       v.fitKey = `${{liveStreamState.loadedFilename || ''}}:${{W}}x${{H}}`;
       updateLivePreviewZoomBadge();
       if (redraw) drawLiveStreamCanvas();
@@ -7571,6 +7977,12 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (flwBtn) {{
         flwBtn.className = v.followTool
           ? 'px-2 py-0.5 rounded bg-cyan-500/25 text-cyan-200 border border-cyan-400/60 font-semibold cursor-pointer'
+          : 'px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 border border-slate-700 cursor-pointer';
+      }}
+      const hmBtn = document.getElementById('btn-live-hm-overlay');
+      if (hmBtn) {{
+        hmBtn.className = v.showHeightmapOverlay
+          ? 'px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-500/50 font-semibold cursor-pointer'
           : 'px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 border border-slate-700 cursor-pointer';
       }}
     }}
@@ -7617,6 +8029,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function toggleLiveCopperSheet() {{
       setShowCopperSheet(!showCopperSheetPreview);
+    }}
+
+    function toggleLiveHeightmapOverlay() {{
+      liveStreamState.view.showHeightmapOverlay = !liveStreamState.view.showHeightmapOverlay;
+      _saveCamInspectPrefs();
+      updateLivePreviewZoomBadge();
+      drawLiveStreamCanvas();
     }}
 
     function initLiveStreamCanvasEvents() {{
@@ -7752,16 +8171,23 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         }}
       }}
       if (v.followTool && followPt) {{
-        v.ox = W / 2 - followPt.x * v.scale;
+        v.ox = Math.max(80, (W - 48) / 2) - followPt.x * v.scale;
         v.oy = H / 2 + followPt.y * v.scale;
       }}
 
+      const zStripW = 46;
+      const plotW = Math.max(120, W - zStripW);
       const sc = v.scale;
       const ox = v.ox;
       const oy = v.oy;
       const tx = (x) => ox + x * sc;
       const ty = (y) => oy - y * sc;
       updateLivePreviewZoomBadge();
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, plotW, H);
+      ctx.clip();
 
       // Adaptive fine mm grid when zoomed in >= 2x
       const zoomMult = sc / Math.max(0.1, v.baseScale);
@@ -7770,7 +8196,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       ctx.lineWidth = 0.7;
       for (let gx = 0; gx <= cncBedTravelX; gx += gridStep) {{
         const sxp = tx(gx);
-        if (sxp < 0 || sxp > W) continue;
+        if (sxp < 0 || sxp > plotW) continue;
         ctx.beginPath(); ctx.moveTo(sxp, ty(0)); ctx.lineTo(sxp, ty(cncBedTravelY)); ctx.stroke();
       }}
       for (let gy = 0; gy <= cncBedTravelY; gy += gridStep) {{
@@ -7787,6 +8213,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       ctx.strokeStyle = 'rgba(2, 132, 199, 0.5)';
       ctx.strokeRect(tx(0), ty(cncBedTravelY), cncBedMillingX * sc, cncBedTravelY * sc);
       ctx.setLineDash([]);
+
+      // Height-map Z surface cells overlay under toolpath when scanned
+      if (liveStreamState.view.showHeightmapOverlay && typeof currentHeightmap !== 'undefined' && currentHeightmap && typeof _drawHeightmapSurfaceOverlay === 'function') {{
+        _drawHeightmapSurfaceOverlay(ctx, currentHeightmap, tx, ty, sc, {{ compact: true, alpha: 0.36 }});
+      }}
 
       // Copper sheet layout & PCB underlay
       if (liveStreamState.view.showCopperSheet) {{
@@ -7862,6 +8293,32 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.moveTo(mx - 14, my); ctx.lineTo(mx + 14, my);
         ctx.moveTo(mx, my - 14); ctx.lineTo(mx, my + 14);
         ctx.stroke();
+        ctx.fillStyle = '#f5d0fe';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`(${{Number(pLive[0]).toFixed(1)}}, ${{Number(pLive[1]).toFixed(1)}}, Z${{Number(pLive[2] || 0).toFixed(2)}})`, Math.min(mx + 12, plotW - 145), Math.max(16, my - 10));
+      }}
+      ctx.restore();
+
+      // Right-side Live Z-Axis Gauge matching Bed Mesh Scanner tool
+      const activeZ = pLive ? Number(pLive[2] || 0) : (targetPt ? Number(targetPt.z ?? 5.0) : null);
+      const refXY = pLive ? {{ x: pLive[0], y: pLive[1] }} : (targetPt ? {{ x: targetPt.x, y: targetPt.y }} : null);
+      const surfDz = (refXY && typeof _evalHeightMapDzJs === 'function')
+        ? _evalHeightMapDzJs(currentHeightmap, refXY.x, refXY.y)
+        : null;
+      if (typeof _drawLiveZAxisGauge === 'function') {{
+        _drawLiveZAxisGauge(ctx, W, H, {{
+          curZ: activeZ,
+          targetZ: targetPt ? Number(targetPt.z) : null,
+          surfaceDz: surfDz,
+          minZ: liveStreamState.bounds?.minZ ?? -3.0,
+          maxZ: liveStreamState.bounds?.maxZ ?? 10.0,
+          barW: 14,
+          stripW: zStripW,
+          padTop: 18,
+          padBot: 18,
+          probing: Boolean(pLive && Number(pLive[2] || 0) <= 0),
+        }});
       }}
     }}
 
@@ -8009,17 +8466,36 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     async function stopOngoingStream() {{
+      const stopBtn = document.getElementById('btn-dispatch-stop-stream');
+      if (stopBtn) stopBtn.disabled = true;
       try {{
-        appendBridgeConsoleLine('stop', 'Stopping active G-code stream...', '');
-        await fetch(`${{getApiBase()}}/api/fluidnc_stream_action`, {{
+        appendBridgeConsoleLine('stop', 'Stopping active G-code stream (! + Ctrl-X + M5)...', '');
+        const res = await fetch(`${{getApiBase()}}/api/fluidnc_stream_action`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify(getSelectedMachinePayload({{ action: 'abort' }}))
         }});
+        const d = await res.json();
         hideM0ConfirmModal();
-        setTimeout(() => testFluidNCConnection(), 300);
+        if (d && d.stream) updateLiveStreamTracking(d.stream);
+        if (d && d.bridge) applyFluidNCStatusPayload(d.bridge);
+        if (d && d.message) appendBridgeConsoleLine('stop', d.message, '');
+        if (!d || d.success === false) {{
+          showFluidNCErrorBanner({{
+            kind: 'error',
+            title: 'Stop Stream Failed',
+            detail: (d && (d.error || d.message)) || 'Unable to stop active stream',
+            cmd: '! + Ctrl-X'
+          }}, {{ force: true }});
+        }}
+        setTimeout(() => testFluidNCConnection(), 200);
       }} catch (e) {{
-        alert('Stop stream failed: ' + e);
+        showFluidNCErrorBanner({{
+          kind: 'error',
+          title: 'Stop Stream Error',
+          detail: String(e),
+          cmd: 'abort'
+        }}, {{ force: true }});
       }}
     }}
 
@@ -8031,15 +8507,32 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
       try {{
         appendBridgeConsoleLine('estop', 'VIRTUAL E-STOP triggered!', '');
-        await fetch(`${{getApiBase()}}/api/fluidnc_stream_action`, {{
+        const res = await fetch(`${{getApiBase()}}/api/fluidnc_stream_action`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
           body: JSON.stringify(getSelectedMachinePayload({{ action: 'estop' }}))
         }});
+        const d = await res.json();
         hideM0ConfirmModal();
-        setTimeout(() => testFluidNCConnection(), 300);
+        if (d && d.stream) updateLiveStreamTracking(d.stream);
+        if (d && d.bridge) applyFluidNCStatusPayload(d.bridge);
+        if (d && d.message) appendBridgeConsoleLine('estop', d.message, '');
+        if (d && d.success === false) {{
+          showFluidNCErrorBanner({{
+            kind: 'alarm',
+            title: 'E-Stop Command Error',
+            detail: d.error || d.message || 'E-Stop failed',
+            cmd: 'estop'
+          }}, {{ force: true }});
+        }}
+        setTimeout(() => testFluidNCConnection(), 200);
       }} catch (e) {{
-        alert('E-Stop command failed: ' + e);
+        showFluidNCErrorBanner({{
+          kind: 'alarm',
+          title: 'E-Stop Request Error',
+          detail: String(e),
+          cmd: 'estop'
+        }}, {{ force: true }});
       }}
     }}
 
@@ -8073,7 +8566,17 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             }}
             if (mSt && s.message) mSt.innerText = s.message;
             testFluidNCConnection();
-            if (s.state === 'error') alert(s.message);
+            if (s.state === 'error') {{
+              appendBridgeConsoleLine('err', s.message || 'Stream error', '');
+              showFluidNCErrorBanner({{
+                kind: /alarm/i.test(s.message || '') ? 'alarm' : 'error',
+                title: `Stream Error (${{s.filename || 'G-Code'}})`,
+                detail: s.message || 'Streaming failed',
+                raw: s.message || '',
+                via: s.via || '',
+                machine_name: activeMachineProfile?.name
+              }}, {{ force: true }});
+            }}
           }} else {{
             hideM0ConfirmModal();
           }}
@@ -8132,8 +8635,22 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         }});
         const d = await res.json();
         if (d && d.stream) updateLiveStreamTracking(d.stream);
+        if (d && d.bridge) applyFluidNCStatusPayload(d.bridge);
+        if (d && d.success === false) {{
+          showFluidNCErrorBanner({{
+            kind: 'error',
+            title: `Stream Action Failed (${{action}})`,
+            detail: d.error || d.message || 'Action failed',
+            cmd: action
+          }}, {{ force: true }});
+        }}
       }} catch (e) {{
-        alert('Action failed: ' + e);
+        showFluidNCErrorBanner({{
+          kind: 'error',
+          title: `Stream Action Error (${{action}})`,
+          detail: String(e),
+          cmd: action
+        }}, {{ force: true }});
       }}
     }}
 
@@ -8413,7 +8930,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             buttonEl.innerHTML = origText || 'Retry';
             buttonEl.className = 'px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium text-xs flex items-center gap-1 shadow-sm';
           }}
-          alert(`CNC upload/cut failed for ${{filename}}: ${{data.message || data.error}}`);
+          const errMsg = data.message || data.error || 'Upload/cut failed';
+          appendBridgeConsoleLine('err', `${{filename}} -> ${{errMsg}}`, '');
+          showFluidNCErrorBanner({{
+            kind: /alarm/i.test(errMsg) ? 'alarm' : 'error',
+            title: `CNC Upload / Cut Failed (${{filename}})`,
+            detail: errMsg,
+            raw: errMsg
+          }}, {{ force: true }});
+          alert(`CNC upload/cut failed for ${{filename}}: ${{errMsg}}`);
           return false;
         }}
       }} catch (err) {{
@@ -8605,6 +9130,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         if (req.actionType === 'batch_upload' && Array.isArray(req.extraOps)) {{
           let genCount = 0;
           let firstData = null;
+          const boostEl = document.getElementById('dhm-high-boost');
+          const trimEl = document.getElementById('dhm-z-trim');
+          const tuning = {{}};
+          if (boostEl && Number.isFinite(Number(boostEl.value))) tuning.high_spot_boost_mm = Number(boostEl.value);
+          if (trimEl && Number.isFinite(Number(trimEl.value))) tuning.z_offset_mm = Number(trimEl.value);
           for (const op of req.extraOps) {{
             const res = await fetch(`${{getApiBase()}}/api/gcode/apply_heightmap`, {{
               method: 'POST',
@@ -8613,6 +9143,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 filename: op.gcode_file,
                 heightmap_id: hmId,
                 save_to_bucket: true,
+                ...tuning,
               }}))
             }});
             const d = await res.json();
@@ -8638,6 +9169,11 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           return;
         }}
 
+        const boostEl = document.getElementById('dhm-high-boost');
+        const trimEl = document.getElementById('dhm-z-trim');
+        const tuning = {{}};
+        if (boostEl && Number.isFinite(Number(boostEl.value))) tuning.high_spot_boost_mm = Number(boostEl.value);
+        if (trimEl && Number.isFinite(Number(trimEl.value))) tuning.z_offset_mm = Number(trimEl.value);
         const res = await fetch(`${{getApiBase()}}/api/gcode/apply_heightmap`, {{
           method: 'POST',
           headers: {{ 'Content-Type': 'application/json' }},
@@ -8646,6 +9182,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             heightmap_id: hmId,
             force_regenerate: forceRegenerate,
             save_to_bucket: true,
+            ...tuning,
           }}))
         }});
         const d = await res.json();
@@ -8753,6 +9290,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       showDrills: true,
       showBed: true,
       showCopperSheet: showCopperSheetPreview,
+      showHeightmapOverlay: (typeof _initCamPrefs !== 'undefined' && typeof _initCamPrefs.showHmOverlay === 'boolean') ? _initCamPrefs.showHmOverlay : true,
       progressIdx: 0,
       simT: 1.0, // fractional interpolation along active segment [0..1]
       speedPct: 100,
@@ -9598,6 +10136,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         ctx.fillText('Total: 275x170', toX(BED_MILL_W - 20), toY(BED_TOTAL_H) - 8);
       }}
 
+      if (gcodeViewerState.showHeightmapOverlay && typeof currentHeightmap !== 'undefined' && currentHeightmap && typeof _drawHeightmapSurfaceOverlay === 'function') {{
+        _drawHeightmapSurfaceOverlay(ctx, currentHeightmap, toX, toY, scale, {{ compact: false, alpha: 0.34 }});
+      }}
+
       if (gcodeViewerState.showCopperSheet) {{
         drawCopperSheetCanvasOverlay(ctx, gcodeViewerState.filename || '', toX, toY, scale, {{ compact: false }});
       }}
@@ -9674,15 +10216,42 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       // Active simulated toolhead marker
+      let simPos = null;
       if (limit > 0 && limit <= segs.length) {{
-        const pos = getActiveToolPos();
-        ctx.fillStyle = pos.motion === 0 ? '#38bdf8' : '#22d3ee';
+        simPos = getActiveToolPos();
+        ctx.fillStyle = simPos.motion === 0 ? '#38bdf8' : '#22d3ee';
         ctx.beginPath();
-        ctx.arc(toX(pos.x), toY(pos.y), 6, 0, Math.PI * 2);
+        ctx.arc(toX(simPos.x), toY(simPos.y), 6, 0, Math.PI * 2);
         ctx.fill();
         ctx.strokeStyle = '#ffffff';
         ctx.lineWidth = 2;
         ctx.stroke();
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 10px monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`(${{simPos.x.toFixed(1)}}, ${{simPos.y.toFixed(1)}}, Z${{Number(simPos.z || 0).toFixed(3)}})`, Math.min(toX(simPos.x) + 10, w - 195), Math.max(18, toY(simPos.y) - 8));
+      }}
+
+      // Right-side Live / Active Z-Axis Gauge matching Bed Mesh Scanner tool
+      const gvLivePos = (typeof lastLiveToolPos !== 'undefined' && lastLiveToolPos) ? (lastLiveToolPos.wpos || lastLiveToolPos.mpos) : null;
+      const gvActiveZ = simPos ? Number(simPos.z || 0) : (gvLivePos ? Number(gvLivePos[2] || 0) : null);
+      const gvRefXY = simPos ? {{ x: simPos.x, y: simPos.y }} : (gvLivePos ? {{ x: gvLivePos[0], y: gvLivePos[1] }} : null);
+      const gvSurfDz = (gvRefXY && typeof _evalHeightMapDzJs === 'function')
+        ? _evalHeightMapDzJs(currentHeightmap, gvRefXY.x, gvRefXY.y)
+        : null;
+      if (typeof _drawLiveZAxisGauge === 'function') {{
+        _drawLiveZAxisGauge(ctx, w, h, {{
+          curZ: gvActiveZ,
+          targetZ: gvLivePos ? Number(gvLivePos[2]) : null,
+          surfaceDz: gvSurfDz,
+          minZ: gcodeViewerState.bounds?.minZ ?? -3.0,
+          maxZ: gcodeViewerState.bounds?.maxZ ?? 10.0,
+          barW: 14,
+          stripW: 48,
+          padTop: 22,
+          padBot: 22,
+          probing: Boolean(gvActiveZ !== null && gvActiveZ <= 0),
+        }});
       }}
     }}
 
@@ -9805,16 +10374,45 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       // Draw 3D Spindle Cone at active simulated position
+      let simPos3d = null;
       if (limit > 0 && limit <= segs.length) {{
-        const pos = getActiveToolPos();
-        const tip = p(pos.x, pos.y, pos.z);
-        const top = p(pos.x, pos.y, pos.z + 8);
+        simPos3d = getActiveToolPos();
+        const tip = p(simPos3d.x, simPos3d.y, simPos3d.z);
+        const top = p(simPos3d.x, simPos3d.y, simPos3d.z + 8);
         ctx.strokeStyle = '#22d3ee';
         ctx.lineWidth = 3;
         ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.lineTo(top.x, top.y); ctx.stroke();
         ctx.fillStyle = '#ffffff';
         ctx.beginPath(); ctx.arc(tip.x, tip.y, 4, 0, Math.PI * 2); ctx.fill();
       }}
+      const gvLive3d = (typeof lastLiveToolPos !== 'undefined' && lastLiveToolPos) ? (lastLiveToolPos.wpos || lastLiveToolPos.mpos) : null;
+      const gvZ3d = simPos3d ? Number(simPos3d.z || 0) : (gvLive3d ? Number(gvLive3d[2] || 0) : null);
+      const gvRef3d = simPos3d ? {{ x: simPos3d.x, y: simPos3d.y }} : (gvLive3d ? {{ x: gvLive3d[0], y: gvLive3d[1] }} : null);
+      const gvSurf3d = (gvRef3d && typeof _evalHeightMapDzJs === 'function') ? _evalHeightMapDzJs(currentHeightmap, gvRef3d.x, gvRef3d.y) : null;
+      if (typeof _drawLiveZAxisGauge === 'function') {{
+        _drawLiveZAxisGauge(ctx, w, h, {{
+          curZ: gvZ3d,
+          targetZ: gvLive3d ? Number(gvLive3d[2]) : null,
+          surfaceDz: gvSurf3d,
+          minZ: gcodeViewerState.bounds?.minZ ?? -3.0,
+          maxZ: gcodeViewerState.bounds?.maxZ ?? 10.0,
+          barW: 14,
+          stripW: 48,
+          padTop: 22,
+          padBot: 22,
+          probing: Boolean(gvZ3d !== null && gvZ3d <= 0),
+        }});
+      }}
+    }}
+
+    function toggleGCodeHeightmap(el) {{
+      const on = !!(el && el.checked);
+      gcodeViewerState.showHeightmapOverlay = on;
+      if (typeof liveStreamState !== 'undefined' && liveStreamState.view) {{
+        liveStreamState.view.showHeightmapOverlay = on;
+      }}
+      _saveCamInspectPrefs();
+      renderGCodeCanvas();
     }}
 
     function toggleGCodeRapids(el) {{
@@ -10018,7 +10616,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function initSvgPanZoomStages() {{
       [
-        ['circuit', 'circuit-svg-stage', 'circuit-svg-img', 'circuit-zoom-lbl'],
+        ['circuit', 'circuit-svg-stage', 'circuit-svg-wrap', 'circuit-zoom-lbl'],
         ['unit', 'unit-svg-stage', 'unit-stage-img', 'unit-zoom-lbl'],
         ['bed', 'bed-svg-stage', 'bed-op-img', 'bed-zoom-lbl'],
       ].forEach(([key, stageId, imgId, badgeId]) => {{
@@ -10361,14 +10959,17 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     function switchDashboardTab(tabId) {{
+      const resolvedId = document.getElementById(tabId) ? tabId : 'section-fluidnc-upload';
+      activeDashboardTab = resolvedId;
       document.querySelectorAll('.dash-section').forEach(sec => {{
-        sec.style.display = (sec.id === tabId) ? 'block' : 'none';
+        sec.style.display = (sec.id === resolvedId) ? 'block' : 'none';
       }});
       document.querySelectorAll('.nav-tab').forEach(btn => {{
-        const active = (btn.dataset.tab === tabId);
+        const active = (btn.dataset.tab === resolvedId);
         btn.classList.toggle('active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
       }});
+      _saveCamInspectPrefs();
     }}
 
     // -------------------------------------------------------------------
@@ -10395,7 +10996,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const hRes = await fetch(`${{getApiBase()}}/api/heightmap${{machineQuerySuffix(false)}}`, {{ cache: 'no-store' }});
         if (hRes.ok) {{
           const hData = await hRes.json();
-          if (hData.defaults && activeHmPreset !== 'custom') {{
+          if (hData.defaults && activeHmPreset !== 'custom' && !_userChangedHmPreset && !(uiConfigState && uiConfigState.active_hm_preset === 'custom')) {{
             const d = hData.defaults;
             if (document.getElementById('hm-xmin')) document.getElementById('hm-xmin').value = d.x_min_mm ?? 25;
             if (document.getElementById('hm-xmax')) document.getElementById('hm-xmax').value = d.x_max_mm ?? 185;
@@ -10405,6 +11006,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             if (document.getElementById('hm-ny')) document.getElementById('hm-ny').value = d.ny ?? 4;
             if (document.getElementById('hm-zmin')) document.getElementById('hm-zmin').value = d.probe_min_z_mm ?? -3.0;
             if (document.getElementById('hm-feed')) document.getElementById('hm-feed').value = d.feed_mm_min ?? 60;
+            if (typeof syncLiveHmGridInputs === 'function') syncLiveHmGridInputs(false);
           }}
           if (Array.isArray(hData.saved_heightmaps)) {{
             savedHeightmapsList = hData.saved_heightmaps;
@@ -10498,7 +11100,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     async function runMacroOnCNC(fname, btn) {{
-      if (fname === 'bed_height_scan.gcode' || fname === 'edge_4pt_align.gcode') {{
+      if (fname === 'bed_height_scan.gcode' || fname === 'edge_4pt_align.gcode' || fname === 'pcb_z_zero_conductive.gcode') {{
         const okCond = await confirmConductiveProbeSetup(`Conductive Probe Macro: ${{fname}}`);
         if (!okCond) return;
       }}
@@ -10534,8 +11136,15 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         if (d.success && d.heightmap) {{
           currentHeightmap = d.heightmap;
           if (Array.isArray(d.saved_heightmaps)) savedHeightmapsList = d.saved_heightmaps;
+          if (d.leveled_files && typeof d.leveled_files === 'object') bucketLeveledMap = d.leveled_files;
           renderSavedHeightmapDropdown();
           renderHeightMap();
+          if (typeof loadMacrosAndHeightMap === 'function') await loadMacrosAndHeightMap();
+          if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+          const stEl = document.getElementById('hm-status');
+          if (stEl && d.re_leveled_count != null) {{
+            stEl.innerText = `Selected ${{d.heightmap.heightmap_id || hmId}} · Auto-leveled ${{d.re_leveled_count}} G-code file(s)`;
+          }}
         }}
       }} catch (e) {{}}
     }}
@@ -10557,6 +11166,46 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }} catch (e) {{}}
     }}
 
+    async function relevelAllBucketGCode(btn = null) {{
+      const origHtml = btn ? btn.innerHTML : '';
+      if (btn) {{
+        btn.disabled = true;
+        btn.innerHTML = 'Re-Leveling...';
+      }}
+      try {{
+        const res = await fetch(`${{getApiBase()}}/api/gcode/relevel_all${{machineQuerySuffix(false)}}`, {{
+          method: 'POST',
+          headers: {{ 'Content-Type': 'application/json' }},
+          body: JSON.stringify(getSelectedMachinePayload({{
+            heightmap_id: currentHeightmap?.heightmap_id || '',
+          }}))
+        }});
+        const d = await res.json();
+        if (!res.ok || !d.success) {{
+          alert(d.error || 'Failed to re-level G-code files with active Height-Map.');
+          return d;
+        }}
+        if (d.leveled_files && typeof d.leveled_files === 'object') {{
+          bucketLeveledMap = d.leveled_files;
+        }}
+        if (typeof loadMacrosAndHeightMap === 'function') await loadMacrosAndHeightMap();
+        if (typeof renderFluidNCDispatcher === 'function') renderFluidNCDispatcher();
+        renderHeightMap();
+        const stEl = document.getElementById('hm-status');
+        if (stEl) {{
+          stEl.innerText = `Re-leveled ${{d.re_leveled_count ?? 0}} file(s) with ${{d.heightmap_id || 'active height-map'}} (slope-extrapolated edges)`;
+        }}
+        return d;
+      }} catch (e) {{
+        alert('Re-level all error: ' + e);
+      }} finally {{
+        if (btn) {{
+          btn.disabled = false;
+          btn.innerHTML = origHtml;
+        }}
+      }}
+    }}
+
     const STD_HM_LIMITS = {{
       max_nx: 20,
       max_ny: 20,
@@ -10565,18 +11214,43 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       max_feed: 300,
     }};
     let activeHmPreset = 'safe_area';
+    let _userChangedHmPreset = false;
+    let _hmInitialPresetHydrated = false;
+    let _hmModalFieldsEdited = false;
+    const HM_CUSTOM_LS_KEY = 'pcb_bed_mesh_custom_preset_v1';
 
-    function _normalizeCustomHmPreset(raw) {{
+    function markHmModalEdited() {{
+      _hmModalFieldsEdited = true;
+    }}
+
+    function _normalizeCustomHmPreset(raw, expandLimits = false) {{
       const r = (raw && typeof raw === 'object') ? raw : {{}};
       const num = (v, def, lo, hi) => {{
+        if (v === '' || v === null || v === undefined) return def;
         const n = Number(v);
         return Number.isFinite(n) ? Math.max(lo, Math.min(hi, n)) : def;
       }};
-      const maxNx = Math.round(num(r.max_nx, 20, 2, 60));
-      const maxNy = Math.round(num(r.max_ny, 20, 2, 60));
-      const maxSearch = num(r.max_search_depth_mm, 45.0, 3.0, 120.0);
-      const minProbeZ = num(r.min_probe_z, -10.0, -50.0, -0.5);
-      const maxFeed = num(r.max_feed, 300.0, 10.0, 1000.0);
+      let maxNx = Math.round(num(r.max_nx, 20, 2, 60));
+      let maxNy = Math.round(num(r.max_ny, 20, 2, 60));
+      let maxSearch = num(r.max_search_depth_mm, 45.0, 3.0, 120.0);
+      let minProbeZ = num(r.min_probe_z, -10.0, -50.0, -0.5);
+      let maxFeed = num(r.max_feed, 300.0, 10.0, 1000.0);
+
+      const rawNx = Math.round(num(r.nx, 5, 2, 60));
+      const rawNy = Math.round(num(r.ny, 4, 2, 60));
+      const rawProbeZ = num(r.probe_min_z, -3.0, -50.0, 0.0);
+      const rawSearch = num(r.search_depth_mm, 30.0, 3.0, 120.0);
+      const rawFeed = num(r.feed, 60.0, 5.0, 1000.0);
+      const rawFine = num(r.fine_feed, 25.0, 5.0, 1000.0);
+
+      if (expandLimits) {{
+        maxNx = Math.max(maxNx, rawNx);
+        maxNy = Math.max(maxNy, rawNy);
+        maxSearch = Math.max(maxSearch, rawSearch);
+        minProbeZ = Math.min(minProbeZ, rawProbeZ);
+        maxFeed = Math.max(maxFeed, rawFeed, rawFine);
+      }}
+
       let xMin = num(r.x_min, 20.0, 0.0, 500.0);
       let xMax = num(r.x_max, 185.0, 1.0, 500.0);
       if (xMax < xMin) [xMin, xMax] = [xMax, xMin];
@@ -10590,37 +11264,60 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         y_max: yMax,
         offset_x: num(r.offset_x, 0.0, -250.0, 250.0),
         offset_y: num(r.offset_y, 0.0, -250.0, 250.0),
-        nx: Math.round(num(r.nx, 5, 2, maxNx)),
-        ny: Math.round(num(r.ny, 4, 2, maxNy)),
+        nx: Math.min(maxNx, rawNx),
+        ny: Math.min(maxNy, rawNy),
         max_nx: maxNx,
         max_ny: maxNy,
-        probe_min_z: num(r.probe_min_z, -3.0, minProbeZ, 0.0),
+        probe_min_z: Math.max(minProbeZ, rawProbeZ),
         min_probe_z: minProbeZ,
-        search_depth_mm: num(r.search_depth_mm, 30.0, 3.0, maxSearch),
+        search_depth_mm: Math.min(maxSearch, rawSearch),
         max_search_depth_mm: maxSearch,
-        feed: num(r.feed, 60.0, 5.0, maxFeed),
+        feed: Math.min(maxFeed, rawFeed),
         max_feed: maxFeed,
         hop_z: num(r.hop_z, 2.0, 0.5, 10.0),
-        fine_feed: num(r.fine_feed, 25.0, 5.0, maxFeed),
+        fine_feed: Math.min(maxFeed, rawFine),
         retract_mm: num(r.retract_mm, 0.6, 0.1, 5.0),
         probe_method: (String(r.probe_method || 'conductive').toLowerCase() === 'switch') ? 'switch' : 'conductive',
         double_tap: r.double_tap !== false,
         zero_on_first: r.zero_on_first !== false,
         skip_homing: r.skip_homing !== false,
+        respect_holders: r.respect_holders !== false,
+        show_grid: r.show_grid !== false,
+        high_spot_boost_mm: Math.round(num(r.high_spot_boost_mm, 0.08, 0.0, 0.40) * 10000) / 10000,
+        z_offset_mm: Math.round(num(r.z_offset_mm, -0.02, -0.30, 0.20) * 10000) / 10000,
         updated_at: String(r.updated_at || ''),
       }};
     }}
 
-    function _syncHmPresetBadgeAndLimits() {{
+    function _getEffectiveCustomHmPreset() {{
+      const srv = uiConfigState?.bed_mesh_custom_preset;
+      let local = null;
+      try {{
+        const rawLs = localStorage.getItem(HM_CUSTOM_LS_KEY);
+        if (rawLs) local = JSON.parse(rawLs);
+      }} catch (e) {{}}
+      if (srv && typeof srv === 'object' && (srv.updated_at || !local)) {{
+        return _normalizeCustomHmPreset(srv);
+      }}
+      if (local && typeof local === 'object') {{
+        return _normalizeCustomHmPreset(local);
+      }}
+      return _normalizeCustomHmPreset(srv);
+    }}
+
+    function _syncHmPresetBadgeAndLimits(forceLimInputs = false) {{
       const isCustom = (activeHmPreset === 'custom');
-      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const cp = _getEffectiveCustomHmPreset();
       const lim = isCustom ? cp : STD_HM_LIMITS;
       [['hm-nx', 'max', lim.max_nx], ['hml-nx', 'max', lim.max_nx],
        ['hm-ny', 'max', lim.max_ny], ['hml-ny', 'max', lim.max_ny],
        ['hml-search-z', 'max', lim.max_search_depth_mm],
        ['hm-zmin', 'min', lim.min_probe_z], ['hml-zmin', 'min', lim.min_probe_z],
        ['hm-feed', 'max', lim.max_feed], ['hml-feed', 'max', lim.max_feed],
+       ['hml-fine-feed', 'max', lim.max_feed],
+       ['hml-hopz', 'min', isCustom ? 0.5 : 1.0],
        ['hml-hopz', 'max', isCustom ? 10 : 5],
+       ['hml-retract', 'min', isCustom ? 0.1 : 0.2],
        ['hml-retract', 'max', isCustom ? 5 : 2]].forEach(([id, attr, val]) => {{
         const el = document.getElementById(id);
         if (el) el.setAttribute(attr, String(val));
@@ -10629,7 +11326,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         safe_area: 'Safe Area (Std Limits)',
         fit_pcb: 'Fit PCB (Std Limits)',
         fit_bed: 'Fit Bed (Std Limits)',
-        custom: `Custom Preset (Max ${{cp.max_nx}}x${{cp.max_ny}} · Pt1 ≤${{cp.max_search_depth_mm}}mm)`,
+        custom: `Custom (${{cp.nx}}x${{cp.ny}} · F${{cp.feed}} · Z${{cp.probe_min_z}} · Max ${{cp.max_nx}}x${{cp.max_ny}})`,
       }};
       ['hm-preset-badge', 'hml-preset-badge'].forEach(id => {{
         const el = document.getElementById(id);
@@ -10642,15 +11339,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const limMap = [['hml-lim-nx', cp.max_nx], ['hml-lim-ny', cp.max_ny], ['hml-lim-searchz', cp.max_search_depth_mm], ['hml-lim-zmin', cp.min_probe_z], ['hml-lim-feed', cp.max_feed]];
       limMap.forEach(([id, val]) => {{
         const el = document.getElementById(id);
-        if (el && document.activeElement !== el) el.value = String(val);
+        if (el && (forceLimInputs || document.activeElement !== el)) el.value = String(val);
       }});
     }}
 
-    function applyCustomHmPreset(fromModal = false) {{
-      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+    function applyCustomHmPreset(fromModal = false, opts = {{}}) {{
+      const cp = _getEffectiveCustomHmPreset();
       activeHmPreset = 'custom';
+      _userChangedHmPreset = true;
       const setV = (id, v) => {{ const el = document.getElementById(id); if (el) el.value = String(v); }};
       const setChk = (id, v) => {{ const el = document.getElementById(id); if (el) el.checked = !!v; }};
+
+      // Update bounds & limit inputs first so values set below are within DOM constraints
+      _syncHmPresetBadgeAndLimits(true);
+
       [['xmin', cp.x_min], ['xmax', cp.x_max], ['ymin', cp.y_min], ['ymax', cp.y_max],
        ['nx', cp.nx], ['ny', cp.ny], ['zmin', cp.probe_min_z], ['feed', cp.feed]].forEach(([k, v]) => {{
         setV(`hm-${{k}}`, v);
@@ -10667,59 +11369,132 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       setChk('hml-double-tap', cp.double_tap);
       setChk('hml-zero-first', cp.zero_on_first);
       setChk('hml-skip-homing', cp.skip_homing);
-      _syncHmPresetBadgeAndLimits();
+      setChk('cfg-skip-homing', cp.skip_homing);
+      setChk('hml-respect-holders', cp.respect_holders);
+      setChk('hml-show-grid', cp.show_grid);
+      if (typeof liveHmModalState !== 'undefined') {{
+        liveHmModalState.respectHolders = !!cp.respect_holders;
+        liveHmModalState.showGrid = !!cp.show_grid;
+      }}
+      setV('hml-high-boost', Number(cp.high_spot_boost_mm).toFixed(2));
+      setV('dhm-high-boost', Number(cp.high_spot_boost_mm).toFixed(2));
+      setV('hml-z-trim', Number(cp.z_offset_mm).toFixed(2));
+      setV('dhm-z-trim', Number(cp.z_offset_mm).toFixed(2));
+
+      if (uiConfigState && typeof uiConfigState === 'object') {{
+        uiConfigState.active_hm_preset = 'custom';
+        uiConfigState.skip_workpiece_homing = !!cp.skip_homing;
+        uiConfigState.hm_high_spot_boost_mm = cp.high_spot_boost_mm;
+        uiConfigState.hm_z_offset_mm = cp.z_offset_mm;
+      }}
+
+      _syncHmPresetBadgeAndLimits(true);
       if (typeof _syncConductiveUiState === 'function') _syncConductiveUiState();
+      const loadedTxt = `Loaded Custom Preset: ${{cp.nx}}x${{cp.ny}} grid, X[${{cp.x_min}}..${{cp.x_max}}] Y[${{cp.y_min}}..${{cp.y_max}}], F${{cp.feed}}/Tap${{cp.fine_feed}}, Z≥${{cp.probe_min_z}}, Pt1≤${{cp.search_depth_mm}}`;
       const stEl = document.getElementById('hm-status');
-      if (stEl) stEl.innerText = `Loaded Custom Preset (${{cp.nx}}x${{cp.ny}}, Pt1≤${{cp.max_search_depth_mm}}mm)`;
+      if (stEl) stEl.innerText = loadedTxt;
+      const phaseEl = document.getElementById('hml-phase-text');
+      if (phaseEl && !liveHmModalState?.scanning) phaseEl.innerText = loadedTxt;
+      if (fromModal && typeof appendLiveHmProbeLog === 'function') {{
+        appendLiveHmProbeLog(loadedTxt);
+      }}
+      if (opts.persist !== false && window.location.protocol.startsWith('http')) {{
+        saveUIConfigPartial({{
+          active_hm_preset: 'custom',
+          skip_workpiece_homing: !!cp.skip_homing,
+          hm_high_spot_boost_mm: cp.high_spot_boost_mm,
+          hm_z_offset_mm: cp.z_offset_mm,
+        }});
+      }}
       if (typeof renderHeightMap === 'function') renderHeightMap();
-      if (fromModal && typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
+      const modalOpen = !document.getElementById('hm-live-scan-modal')?.classList.contains('hidden');
+      if ((fromModal || modalOpen) && typeof renderLiveHmScanModalCanvas === 'function') renderLiveHmScanModalCanvas();
     }}
 
     async function saveCustomHmPreset(fromModal = false) {{
-      const g = (a, b, def) => {{
-        const el = document.getElementById(fromModal ? a : b) || document.getElementById(fromModal ? b : a);
-        const v = el ? Number(el.value) : NaN;
-        return Number.isFinite(v) ? v : def;
+      const readNum = (el, fallback) => {{
+        if (!el) return fallback;
+        const s = String(el.value ?? '').trim();
+        if (!s) return fallback;
+        const v = Number(s);
+        return Number.isFinite(v) ? v : fallback;
       }};
-      const curCp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const g = (a, b, def) => {{
+        const primary = document.getElementById(fromModal ? a : b);
+        const secondary = document.getElementById(fromModal ? b : a);
+        const v1 = readNum(primary, NaN);
+        if (Number.isFinite(v1)) return v1;
+        return readNum(secondary, def);
+      }};
+      const curCp = _getEffectiveCustomHmPreset();
+      const modalEl = document.getElementById('hm-live-scan-modal');
+      const modalOpen = Boolean(modalEl && !modalEl.classList.contains('hidden'));
+      const useModalFields = Boolean(fromModal || modalOpen || _hmModalFieldsEdited || activeHmPreset === 'custom');
+      const mNum = (id, curVal) => (useModalFields ? readNum(document.getElementById(id), curVal) : curVal);
+      const mChk = (id, curVal) => (useModalFields ? !!(document.getElementById(id)?.checked ?? curVal) : !!curVal);
       const nextRaw = {{
         x_min: g('hml-xmin', 'hm-xmin', curCp.x_min),
         x_max: g('hml-xmax', 'hm-xmax', curCp.x_max),
         y_min: g('hml-ymin', 'hm-ymin', curCp.y_min),
         y_max: g('hml-ymax', 'hm-ymax', curCp.y_max),
-        offset_x: Number(document.getElementById('hml-offx')?.value ?? curCp.offset_x),
-        offset_y: Number(document.getElementById('hml-offy')?.value ?? curCp.offset_y),
+        offset_x: mNum('hml-offx', curCp.offset_x),
+        offset_y: mNum('hml-offy', curCp.offset_y),
         nx: g('hml-nx', 'hm-nx', curCp.nx),
         ny: g('hml-ny', 'hm-ny', curCp.ny),
-        max_nx: Number(document.getElementById('hml-lim-nx')?.value ?? curCp.max_nx),
-        max_ny: Number(document.getElementById('hml-lim-ny')?.value ?? curCp.max_ny),
+        max_nx: mNum('hml-lim-nx', curCp.max_nx),
+        max_ny: mNum('hml-lim-ny', curCp.max_ny),
         probe_min_z: g('hml-zmin', 'hm-zmin', curCp.probe_min_z),
-        min_probe_z: Number(document.getElementById('hml-lim-zmin')?.value ?? curCp.min_probe_z),
-        search_depth_mm: Number(document.getElementById('hml-search-z')?.value ?? curCp.search_depth_mm),
-        max_search_depth_mm: Number(document.getElementById('hml-lim-searchz')?.value ?? curCp.max_search_depth_mm),
+        min_probe_z: mNum('hml-lim-zmin', curCp.min_probe_z),
+        search_depth_mm: mNum('hml-search-z', curCp.search_depth_mm),
+        max_search_depth_mm: mNum('hml-lim-searchz', curCp.max_search_depth_mm),
         feed: g('hml-feed', 'hm-feed', curCp.feed),
-        max_feed: Number(document.getElementById('hml-lim-feed')?.value ?? curCp.max_feed),
-        hop_z: Number(document.getElementById('hml-hopz')?.value ?? curCp.hop_z),
-        fine_feed: Number(document.getElementById('hml-fine-feed')?.value ?? curCp.fine_feed),
-        retract_mm: Number(document.getElementById('hml-retract')?.value ?? curCp.retract_mm),
-        probe_method: _getActiveProbeMethod(),
-        double_tap: !!(document.getElementById('hml-double-tap')?.checked ?? curCp.double_tap),
-        zero_on_first: !!(document.getElementById('hml-zero-first')?.checked ?? curCp.zero_on_first),
-        skip_homing: !!(document.getElementById('hml-skip-homing')?.checked ?? curCp.skip_homing),
+        max_feed: mNum('hml-lim-feed', curCp.max_feed),
+        hop_z: mNum('hml-hopz', curCp.hop_z),
+        fine_feed: mNum('hml-fine-feed', curCp.fine_feed),
+        retract_mm: mNum('hml-retract', curCp.retract_mm),
+        probe_method: (document.getElementById(fromModal ? 'hml-probe-method' : 'hm-probe-method')?.value || _getActiveProbeMethod()),
+        double_tap: mChk('hml-double-tap', curCp.double_tap),
+        zero_on_first: mChk('hml-zero-first', curCp.zero_on_first),
+        skip_homing: mChk('hml-skip-homing', curCp.skip_homing),
+        respect_holders: mChk('hml-respect-holders', curCp.respect_holders),
+        show_grid: mChk('hml-show-grid', curCp.show_grid),
+        high_spot_boost_mm: mNum('hml-high-boost', curCp.high_spot_boost_mm),
+        z_offset_mm: mNum('hml-z-trim', curCp.z_offset_mm),
+        updated_at: new Date().toISOString(),
       }};
-      const norm = _normalizeCustomHmPreset(nextRaw);
+      const norm = _normalizeCustomHmPreset(nextRaw, true);
       activeHmPreset = 'custom';
-      await saveUIConfigPartial({{ bed_mesh_custom_preset: norm }});
-      applyCustomHmPreset(fromModal);
+      _userChangedHmPreset = true;
+      _hmModalFieldsEdited = false;
+      try {{ localStorage.setItem(HM_CUSTOM_LS_KEY, JSON.stringify(norm)); }} catch (e) {{}}
+      if (uiConfigState && typeof uiConfigState === 'object') {{
+        uiConfigState.bed_mesh_custom_preset = norm;
+        uiConfigState.active_hm_preset = 'custom';
+        uiConfigState.skip_workpiece_homing = !!norm.skip_homing;
+        uiConfigState.hm_high_spot_boost_mm = norm.high_spot_boost_mm;
+        uiConfigState.hm_z_offset_mm = norm.z_offset_mm;
+      }}
+      await saveUIConfigPartial({{
+        bed_mesh_custom_preset: norm,
+        active_hm_preset: 'custom',
+        skip_workpiece_homing: !!norm.skip_homing,
+        hm_high_spot_boost_mm: norm.high_spot_boost_mm,
+        hm_z_offset_mm: norm.z_offset_mm,
+      }});
+      applyCustomHmPreset(fromModal, {{ persist: false }});
+      const savedTxt = `Saved Custom Preset: X[${{norm.x_min}}..${{norm.x_max}}] Y[${{norm.y_min}}..${{norm.y_max}}] ${{norm.nx}}x${{norm.ny}} (max ${{norm.max_nx}}x${{norm.max_ny}}), F${{norm.feed}}/Tap${{norm.fine_feed}}, Z≥${{norm.probe_min_z}}, Pt1≤${{norm.search_depth_mm}}mm, Boost+${{norm.high_spot_boost_mm}}`;
       const stEl = document.getElementById('hm-status');
-      if (stEl) stEl.innerText = `Updated Custom Preset (${{norm.nx}}x${{norm.ny}}, max ${{norm.max_nx}}x${{norm.max_ny}}, Pt1≤${{norm.max_search_depth_mm}}mm)`;
+      if (stEl) stEl.innerText = savedTxt;
+      const phaseEl = document.getElementById('hml-phase-text');
+      if (phaseEl && !liveHmModalState?.scanning) phaseEl.innerText = savedTxt;
       if (fromModal && typeof appendLiveHmProbeLog === 'function') {{
-        appendLiveHmProbeLog(`Updated Custom Preset ONLY: X[${{norm.x_min}}..${{norm.x_max}}] Y[${{norm.y_min}}..${{norm.y_max}}] ${{norm.nx}}x${{norm.ny}} (max ${{norm.max_nx}}x${{norm.max_ny}}), Pt1≤${{norm.max_search_depth_mm}}mm, Z≥${{norm.min_probe_z}}mm.`);
+        appendLiveHmProbeLog(savedTxt);
       }}
     }}
 
     function fitHeightMapGridToBed() {{
       activeHmPreset = 'fit_bed';
+      _userChangedHmPreset = true;
       _syncHmPresetBadgeAndLimits();
       const xMinEl = document.getElementById('hm-xmin');
       const xMaxEl = document.getElementById('hm-xmax');
@@ -10731,6 +11506,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (xMaxEl) xMaxEl.value = String(Math.max(40, Math.round(mx - 15)));
       if (yMinEl) yMinEl.value = '15';
       if (yMaxEl) yMaxEl.value = String(Math.max(35, Math.min(145, Math.round(by - 15))));
+      if (typeof syncLiveHmGridInputs === 'function') syncLiveHmGridInputs(false);
+      if (window.location.protocol.startsWith('http')) saveUIConfigPartial({{ active_hm_preset: 'fit_bed' }});
       if (typeof renderHeightMap === 'function') renderHeightMap();
     }}
 
@@ -10784,6 +11561,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function fitHeightMapGridToSafeOffset() {{
       activeHmPreset = 'safe_area';
+      _userChangedHmPreset = true;
       _syncHmPresetBadgeAndLimits();
       const margin = 2.0;
       const b = _computeHolderFreeBounds(margin, {sheet_w:.1f} - margin, margin, {y_split:.1f} - margin, margin);
@@ -10794,6 +11572,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       setV('hm-ymax', b.y1);
       setV('hml-offx', 0);
       setV('hml-offy', 0);
+      if (typeof syncLiveHmGridInputs === 'function') syncLiveHmGridInputs(false);
+      if (window.location.protocol.startsWith('http')) saveUIConfigPartial({{ active_hm_preset: 'safe_area' }});
       const stEl = document.getElementById('hm-status');
       if (stEl) stEl.innerText = `Holder-Free Offset Zone: X${{b.x0}}..${{b.x1}} Y${{b.y0}}..${{b.y1}} mm`;
       if (typeof renderHeightMap === 'function') renderHeightMap();
@@ -10801,6 +11581,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     function fitHeightMapGridToCopper() {{
       activeHmPreset = 'fit_pcb';
+      _userChangedHmPreset = true;
       _syncHmPresetBadgeAndLimits();
       const xMinEl = document.getElementById('hm-xmin');
       const xMaxEl = document.getElementById('hm-xmax');
@@ -10829,6 +11610,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (yMaxEl) yMaxEl.value = String(y1);
       const ox = document.getElementById('hml-offx'); if (ox) ox.value = '0';
       const oy = document.getElementById('hml-offy'); if (oy) oy.value = '0';
+      if (typeof syncLiveHmGridInputs === 'function') syncLiveHmGridInputs(false);
+      if (window.location.protocol.startsWith('http')) saveUIConfigPartial({{ active_hm_preset: 'fit_pcb' }});
       if (typeof renderHeightMap === 'function') renderHeightMap();
     }}
 
@@ -11540,7 +12323,13 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         if (res.ok) {{
           uiConfigState = await res.json();
           applyUIConfig();
-          const onlyPresetPatch = patch && typeof patch === 'object' && Object.keys(patch).length === 1 && ('bed_mesh_custom_preset' in patch);
+          const presetOnlyKeys = new Set([
+            'bed_mesh_custom_preset', 'active_hm_preset',
+            'skip_workpiece_homing', 'hm_high_spot_boost_mm', 'hm_z_offset_mm'
+          ]);
+          const onlyPresetPatch = patch && typeof patch === 'object'
+            && Object.keys(patch).length > 0
+            && Object.keys(patch).every(k => presetOnlyKeys.has(k));
           if (!onlyPresetPatch && typeof loadMacrosAndHeightMap === 'function') loadMacrosAndHeightMap();
         }}
       }} catch (e) {{}}
@@ -11561,6 +12350,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       if (tIn) tIn.value = Number(u.pcb_thickness_mm ?? 1.6).toFixed(2);
       const swIn = document.getElementById('cfg-z-switch-offset');
       if (swIn) swIn.value = Number(u.z_switch_above_bed_mm ?? 5.5).toFixed(2);
+      ['hml-high-boost', 'dhm-high-boost'].forEach(id => {{
+        const el = document.getElementById(id);
+        if (el) el.value = Number(u.hm_high_spot_boost_mm ?? 0.08).toFixed(2);
+      }});
+      ['hml-z-trim', 'dhm-z-trim'].forEach(id => {{
+        const el = document.getElementById(id);
+        if (el) el.value = Number(u.hm_z_offset_mm ?? -0.02).toFixed(2);
+      }});
 
       // Toggle Homing / Unlock / Zero buttons in Dispatch & Macros
       const toggleVis = (ids, show) => ids.forEach(id => {{
@@ -11597,6 +12394,20 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const dBar = document.getElementById('dispatch-macros-bar');
       if (dBar) dBar.style.display = u.show_macros_in_dispatch ? 'flex' : 'none';
       if (typeof _syncHmPresetBadgeAndLimits === 'function') _syncHmPresetBadgeAndLimits();
+      if (!_hmInitialPresetHydrated && !_userChangedHmPreset) {{
+        _hmInitialPresetHydrated = true;
+        let savedLocal = null;
+        try {{
+          const rawLs = localStorage.getItem(HM_CUSTOM_LS_KEY);
+          if (rawLs) savedLocal = JSON.parse(rawLs);
+        }} catch (e) {{}}
+        if (savedLocal && (!u.bed_mesh_custom_preset || !u.bed_mesh_custom_preset.updated_at)) {{
+          u.bed_mesh_custom_preset = _normalizeCustomHmPreset(savedLocal);
+        }}
+        if (u.active_hm_preset === 'custom' && typeof applyCustomHmPreset === 'function') {{
+          applyCustomHmPreset(false, {{ persist: false }});
+        }}
+      }}
     }}
 
     function renderDispatchMacrosBar() {{
@@ -11632,6 +12443,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       const sw = Number(document.getElementById('cfg-z-switch-offset')?.value ?? 5.5);
       await saveUIConfigPartial({{ pcb_thickness_mm: t, z_switch_above_bed_mm: sw }});
       await runMacroOnCNC('pcb_z_zero_switch.gcode', btn);
+    }}
+
+    async function applyPcbConductiveZero(btn = null) {{
+      await runMacroOnCNC('pcb_z_zero_conductive.gcode', btn);
     }}
 
     let liveBedTimer = null;
@@ -11692,7 +12507,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         const el = document.getElementById(id);
         return el ? Number(el.value) : def;
       }};
-      const cp = _normalizeCustomHmPreset(uiConfigState?.bed_mesh_custom_preset);
+      const cp = _getEffectiveCustomHmPreset();
       const isCustom = (activeHmPreset === 'custom');
       const lim = isCustom ? cp : STD_HM_LIMITS;
       const xMin = g('hml-xmin', g('hm-xmin', 25));
@@ -11747,6 +12562,350 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       return {{ xs, ys, pts }};
     }}
 
+    function _normalizeHmPoints(hm) {{
+      if (!hm || !Array.isArray(hm.points) || !hm.points.length) {{
+        return {{ pts: [], validPts: [], xs: [], ys: [], minDz: 0, maxDz: 0, rangeDz: 0, maxAbs: 0.05 }};
+      }}
+      const rawPoints = hm.points.map(p => ({{
+        ...p,
+        x: Number(p.x),
+        y: Number(p.y),
+        dz: (p.dz !== null && p.dz !== undefined && Number.isFinite(Number(p.dz))) ? Number(p.dz) : null,
+        z: (p.z !== null && p.z !== undefined && Number.isFinite(Number(p.z))) ? Number(p.z) : null,
+      }})).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
+      const probedDz = rawPoints.filter(p => p.dz !== null && !p.skipped);
+      const fallbackZs = probedDz.length ? probedDz.map(p => p.dz) : rawPoints.filter(p => p.z !== null && !p.skipped).map(p => p.z);
+      const meanFallbackZ = fallbackZs.length ? (fallbackZs.reduce((a, b) => a + b, 0) / fallbackZs.length) : 0;
+      const pts = rawPoints.map(p => ({{
+        ...p,
+        dz: (p.dz !== null) ? p.dz : ((p.z !== null && !p.skipped) ? (p.z - meanFallbackZ) : null),
+      }}));
+      const validPts = pts.filter(p => p.dz !== null && !p.skipped);
+      const minDz = validPts.length ? Math.min(...validPts.map(p => p.dz)) : 0;
+      const maxDz = validPts.length ? Math.max(...validPts.map(p => p.dz)) : 0;
+      const rangeDz = validPts.length >= 2 ? (maxDz - minDz) : 0;
+      const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
+      const xs = (Array.isArray(hm.xs) && hm.xs.length >= 2)
+        ? hm.xs.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+        : [...new Set(pts.map(p => p.x))].sort((a, b) => a - b);
+      const ys = (Array.isArray(hm.ys) && hm.ys.length >= 2)
+        ? hm.ys.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
+        : [...new Set(pts.map(p => p.y))].sort((a, b) => a - b);
+      return {{ pts, validPts, xs, ys, minDz, maxDz, rangeDz, maxAbs }};
+    }}
+
+    function _fitHeightmapPlaneJs(validPts) {{
+      if (!validPts || validPts.length < 3) return {{ ax: 0, ay: 0, c: validPts?.length ? validPts[0].dz : 0 }};
+      let sxx = 0, sxy = 0, sx1 = 0, syy = 0, sy1 = 0, s11 = validPts.length;
+      let sxz = 0, syz = 0, sz = 0;
+      for (const p of validPts) {{
+        sxx += p.x * p.x; sxy += p.x * p.y; sx1 += p.x;
+        syy += p.y * p.y; sy1 += p.y;
+        sxz += p.x * p.dz; syz += p.y * p.dz; sz += p.dz;
+      }}
+      const det = sxx * (syy * s11 - sy1 * sy1) - sxy * (sxy * s11 - sx1 * sy1) + sx1 * (sxy * sy1 - syy * sx1);
+      if (Math.abs(det) < 1e-8) return {{ ax: 0, ay: 0, c: sz / s11 }};
+      const detA = sxz * (syy * s11 - sy1 * sy1) - sxy * (syz * s11 - sz * sy1) + sx1 * (syz * sy1 - syy * sz);
+      const detB = sxx * (syz * s11 - sz * sy1) - sxz * (sxy * s11 - sx1 * sy1) + sx1 * (sxy * sz - syz * sx1);
+      const detC = sxx * (syy * sz - sy1 * syz) - sxy * (sxy * sz - sx1 * syz) + sxz * (sxy * sy1 - syy * sx1);
+      return {{ ax: detA / det, ay: detB / det, c: detC / det }};
+    }}
+
+    function _evalHeightMapDzJs(hm, qx, qy) {{
+      const fx = Number(qx), fy = Number(qy);
+      if (!hm || !Number.isFinite(fx) || !Number.isFinite(fy)) return null;
+      const norm = _normalizeHmPoints(hm);
+      if (norm.validPts.length < 2) return null;
+      const {{ validPts, minDz, maxDz }} = norm;
+      const ptsXy = validPts.map(pt => ({{
+        x: Math.round(pt.x * 1000) / 1000,
+        y: Math.round(pt.y * 1000) / 1000,
+        dz: pt.dz,
+      }}));
+      const cellMap = new Map();
+      const xsSet = new Set(), ysSet = new Set();
+      for (const pt of ptsXy) {{
+        xsSet.add(pt.x); ysSet.add(pt.y);
+        cellMap.set(`${{pt.x}}:${{pt.y}}`, pt.dz);
+      }}
+      const xs = [...xsSet].sort((a, b) => a - b);
+      const ys = [...ysSet].sort((a, b) => a - b);
+      const plane = _fitHeightmapPlaneJs(ptsXy);
+      const spanX = xs.length >= 2 ? (xs[xs.length - 1] - xs[0]) : 0;
+      const spanY = ys.length >= 2 ? (ys[ys.length - 1] - ys[0]) : 0;
+      const inwardHx = spanX > 1e-6 ? Math.min(Math.max(5.0, spanX * 0.25), spanX) : 0;
+      const inwardHy = spanY > 1e-6 ? Math.min(Math.max(5.0, spanY * 0.25), spanY) : 0;
+
+      const findBracket = (vals, v) => {{
+        if (vals.length < 2) return -1;
+        if (v <= vals[0]) return 0;
+        if (v >= vals[vals.length - 1]) return vals.length - 2;
+        for (let k = 0; k < vals.length - 1; k++) {{
+          if (v >= vals[k] - 1e-9 && v <= vals[k + 1] + 1e-9) return k;
+        }}
+        return -1;
+      }};
+
+      const evalInside = (cx, cy) => {{
+        const ix = findBracket(xs, cx);
+        const iy = findBracket(ys, cy);
+        if (ix >= 0 && iy >= 0) {{
+          const x0 = xs[ix], x1 = xs[ix + 1], y0 = ys[iy], y1 = ys[iy + 1];
+          const q00 = cellMap.get(`${{x0}}:${{y0}}`), q10 = cellMap.get(`${{x1}}:${{y0}}`);
+          const q01 = cellMap.get(`${{x0}}:${{y1}}`), q11 = cellMap.get(`${{x1}}:${{y1}}`);
+          if (q00 !== undefined && q10 !== undefined && q01 !== undefined && q11 !== undefined) {{
+            const tx = Math.abs(x1 - x0) > 1e-6 ? ((cx - x0) / (x1 - x0)) : 0;
+            const ty = Math.abs(y1 - y0) > 1e-6 ? ((cy - y0) / (y1 - y0)) : 0;
+            return (q00 * (1 - tx) + q10 * tx) * (1 - ty) + (q01 * (1 - tx) + q11 * tx) * ty;
+          }}
+        }}
+        const nearest = [];
+        for (const pt of ptsXy) {{
+          const d2 = (cx - pt.x) ** 2 + (cy - pt.y) ** 2;
+          if (d2 < 1e-6) return pt.dz;
+          nearest.push([d2, pt.dz]);
+        }}
+        nearest.sort((a, b) => a[0] - b[0]);
+        let num = 0, den = 0;
+        for (const [d2, dz] of nearest.slice(0, 4)) {{
+          const w = 1.0 / d2;
+          num += w * dz; den += w;
+        }}
+        return den > 0 ? (num / den) : 0;
+      }};
+
+      const cx = Math.min(Math.max(fx, xs[0]), xs[xs.length - 1]);
+      const cy = Math.min(Math.max(fy, ys[0]), ys[ys.length - 1]);
+      const baseDz = evalInside(cx, cy);
+      const dxOut = fx - cx, dyOut = fy - cy;
+      if (Math.abs(dxOut) < 1e-9 && Math.abs(dyOut) < 1e-9) return baseDz;
+
+      let sx = 0, sy = 0;
+      if (Math.abs(dxOut) >= 1e-9) {{
+        if (inwardHx > 1e-6) {{
+          let slopeLocX = 0;
+          if (dxOut < 0) {{
+            const xIn = Math.min(xs[xs.length - 1], xs[0] + inwardHx);
+            slopeLocX = (evalInside(xIn, cy) - baseDz) / (xIn - xs[0]);
+          }} else {{
+            const xIn = Math.max(xs[0], xs[xs.length - 1] - inwardHx);
+            slopeLocX = (baseDz - evalInside(xIn, cy)) / (xs[xs.length - 1] - xIn);
+          }}
+          sx = 0.70 * slopeLocX + 0.30 * plane.ax;
+        }} else {{
+          sx = plane.ax;
+        }}
+      }}
+      if (Math.abs(dyOut) >= 1e-9) {{
+        if (inwardHy > 1e-6) {{
+          let slopeLocY = 0;
+          if (dyOut < 0) {{
+            const yIn = Math.min(ys[ys.length - 1], ys[0] + inwardHy);
+            slopeLocY = (evalInside(cx, yIn) - baseDz) / (yIn - ys[0]);
+          }} else {{
+            const yIn = Math.max(ys[0], ys[ys.length - 1] - inwardHy);
+            slopeLocY = (baseDz - evalInside(cx, yIn)) / (ys[ys.length - 1] - yIn);
+          }}
+          sy = 0.70 * slopeLocY + 0.30 * plane.ay;
+        }} else {{
+          sy = plane.ay;
+        }}
+      }}
+      return Math.max(minDz - 1.25, Math.min(maxDz + 1.25, baseDz + dxOut * sx + dyOut * sy));
+    }}
+
+    function _drawHeightmapSurfaceOverlay(ctx, hmObj, tx, ty, sc, opts = {{}}) {{
+      const norm = _normalizeHmPoints(hmObj);
+      if (!norm.validPts.length) return;
+      const {{ pts, xs, ys, maxAbs }} = norm;
+      const minStep = (arr, fallback) => {{
+        if (!arr || arr.length < 2) return fallback;
+        const diffs = [];
+        for (let i = 1; i < arr.length; i++) {{
+          const d = Math.abs(arr[i] - arr[i - 1]);
+          if (d > 0.1) diffs.push(d);
+        }}
+        return diffs.length ? Math.min(...diffs) : fallback;
+      }};
+      const stepX = minStep(xs, 25);
+      const stepY = minStep(ys, 25);
+      const alpha = opts.alpha ?? 0.42;
+
+      if (xs.length >= 2 && ys.length >= 2) {{
+        const bx0 = xs[0] - stepX * 0.45, by0 = ys[0] - stepY * 0.45;
+        const bw = (xs[xs.length - 1] - xs[0]) + stepX * 0.9;
+        const bh = (ys[ys.length - 1] - ys[0]) + stepY * 0.9;
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(tx(bx0), ty(by0 + bh), bw * sc, bh * sc);
+        ctx.restore();
+      }}
+
+      pts.forEach(p => {{
+        if (p.skipped || p.dz === null) return;
+        const x0 = p.x - stepX * 0.45, y0 = p.y - stepY * 0.45;
+        const cw = stepX * 0.9 * sc, ch = stepY * 0.9 * sc;
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = _hmColor(p.dz, maxAbs);
+        ctx.fillRect(tx(x0), ty(y0 + stepY * 0.9), cw, ch);
+        ctx.restore();
+        if (opts.showLabels !== false && cw >= 22 && ch >= 12) {{
+          const lbl = (p.dz >= 0 ? '+' : '') + p.dz.toFixed((opts.compact || cw < 38) ? 2 : 3);
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.9)';
+          ctx.font = (cw < 32 ? '8px' : 'bold 9px') + ' monospace';
+          ctx.textAlign = 'center';
+          ctx.fillText(lbl, tx(p.x), ty(p.y) + 11);
+        }}
+      }});
+    }}
+
+    function _drawLiveZAxisGauge(ctx, W, H, opts = {{}}) {{
+      const stripW = opts.stripW || 46;
+      const bw = Math.max(10, Math.min(18, opts.barW || 14));
+      const padTop = opts.padTop ?? 18;
+      const padBot = opts.padBot ?? 18;
+      const sx = W - stripW;
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(7, 10, 16, 0.88)';
+      ctx.fillRect(sx, 0, stripW, H);
+      ctx.strokeStyle = '#1e293b';
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(sx, 0);
+      ctx.lineTo(sx, H);
+      ctx.stroke();
+
+      const by = padTop + 10;
+      const bh = Math.max(54, H - padTop - padBot - 24);
+      const bx = Math.round(sx + 16);
+
+      const curZ = (opts.curZ !== null && opts.curZ !== undefined && Number.isFinite(Number(opts.curZ))) ? Number(opts.curZ) : null;
+      const targetZ = (opts.targetZ !== null && opts.targetZ !== undefined && Number.isFinite(Number(opts.targetZ))) ? Number(opts.targetZ) : null;
+      const surfDz = (opts.surfaceDz !== null && opts.surfaceDz !== undefined && Number.isFinite(Number(opts.surfaceDz))) ? Number(opts.surfaceDz) : null;
+
+      let zBot = Number.isFinite(Number(opts.minZ)) ? Math.min(-2.5, Number(opts.minZ)) : -3.0;
+      let zTop = Number.isFinite(Number(opts.maxZ)) ? Math.max(8.0, Number(opts.maxZ)) : 10.0;
+      if (curZ !== null) {{ zBot = Math.min(zBot, curZ - 0.5); zTop = Math.max(zTop, curZ + 0.5); }}
+      if (targetZ !== null) {{ zBot = Math.min(zBot, targetZ - 0.5); zTop = Math.max(zTop, targetZ + 0.5); }}
+      if (surfDz !== null) {{ zBot = Math.min(zBot, surfDz - 0.5); zTop = Math.max(zTop, surfDz + 0.5); }}
+
+      const yForZ = (zv) => {{
+        const cl = Math.max(zBot, Math.min(zTop, zv));
+        return by + ((zTop - cl) / Math.max(0.1, zTop - zBot)) * bh;
+      }};
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '8px monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('Z(mm)', bx + bw / 2, by - 4);
+
+      ctx.fillStyle = '#0f172a';
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 1;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeRect(bx, by, bw, bh);
+
+      const yZero = yForZ(0);
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(bx - 4, yZero);
+      ctx.lineTo(bx + bw + 4, yZero);
+      ctx.stroke();
+      ctx.fillStyle = '#fbbf24';
+      ctx.font = '8px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText('Z0', bx - 4, yZero + 3);
+
+      if (surfDz !== null) {{
+        const ySurf = yForZ(surfDz);
+        ctx.strokeStyle = '#34d399';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(bx - 3, ySurf);
+        ctx.lineTo(bx + bw + 3, ySurf);
+        ctx.stroke();
+        ctx.fillStyle = '#34d399';
+        ctx.beginPath();
+        ctx.moveTo(bx - 6, ySurf - 3);
+        ctx.lineTo(bx - 1, ySurf);
+        ctx.lineTo(bx - 6, ySurf + 3);
+        ctx.closePath();
+        ctx.fill();
+      }}
+
+      if (targetZ !== null) {{
+        const yTgt = yForZ(targetZ);
+        ctx.save();
+        ctx.setLineDash([2, 2]);
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx - 2, yTgt);
+        ctx.lineTo(bx + bw + 2, yTgt);
+        ctx.stroke();
+        ctx.restore();
+      }}
+
+      if (curZ !== null) {{
+        const yCur = yForZ(curZ);
+        const cutting = Boolean(opts.probing) || curZ < 0;
+        ctx.fillStyle = cutting ? '#f59e0b' : '#22d3ee';
+        ctx.fillRect(bx + 2, by, bw - 4, Math.max(3, yCur - by));
+        ctx.strokeStyle = '#f8fafc';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.moveTo(bx - 3, yCur);
+        ctx.lineTo(bx + bw + 3, yCur);
+        ctx.stroke();
+      }}
+
+      ctx.textAlign = 'center';
+      ctx.font = 'bold 8.5px monospace';
+      ctx.fillStyle = curZ !== null ? (curZ < 0 ? '#fcd34d' : '#f8fafc') : '#64748b';
+      ctx.fillText(curZ !== null ? curZ.toFixed(2) : '--', bx + bw / 2, by + bh + 11);
+      if (surfDz !== null) {{
+        ctx.font = '7.5px monospace';
+        ctx.fillStyle = '#6ee7b7';
+        ctx.fillText(`Δ${{surfDz >= 0 ? '+' : ''}}${{surfDz.toFixed(2)}}`, bx + bw / 2, by + bh + 20);
+      }}
+      ctx.restore();
+    }}
+
+    function _drawHmColorbarScale(ctx, W, H, maxAbs) {{
+      const bx = W - 26, byTop = 26, bh = Math.max(60, H - 52);
+      for (let i = 0; i < bh; i += 2) {{
+        const tDz = maxAbs * (1 - 2 * (i / bh));
+        ctx.fillStyle = _hmColor(tDz, maxAbs);
+        ctx.fillRect(bx, byTop + i, 8, 2);
+      }}
+      ctx.strokeStyle = '#334155';
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(bx, byTop, 8, bh);
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '8.5px monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(`+${{maxAbs.toFixed(2)}}`, bx - 3, byTop + 7);
+      ctx.fillText('0.00', bx - 3, byTop + bh / 2 + 3);
+      ctx.fillText(`-${{maxAbs.toFixed(2)}}`, bx - 3, byTop + bh);
+    }}
+
+    function _refreshAllLiveZViews() {{
+      const st = (typeof window !== 'undefined' && window.lastMachineStatusPayload) || (typeof lastLiveToolPos !== 'undefined' ? lastLiveToolPos : null);
+      if (typeof drawLiveBedToolCanvas === 'function') drawLiveBedToolCanvas(st);
+      if (typeof liveStreamState !== 'undefined' && liveStreamState.segments?.length && typeof drawLiveStreamCanvas === 'function') {{
+        drawLiveStreamCanvas();
+      }}
+      const gvModal = document.getElementById('gcode-viewer-modal');
+      if (gvModal && !gvModal.classList.contains('hidden') && typeof renderGCodeCanvas === 'function') {{
+        renderGCodeCanvas();
+      }}
+    }}
+
     function _drawBedCanvasTo(canvas, statusObj, opts = {{}}) {{
       if (!canvas) return;
       const ctx = canvas.getContext('2d');
@@ -11755,7 +12914,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       ctx.fillStyle = '#070a10';
       ctx.fillRect(0, 0, W, H);
 
-      const zBarW = opts.showZBar ? 34 : 0;
+      const zBarW = opts.showZBar ? 46 : 0;
       const pad = opts.showGridTicks ? 24 : 18;
       const drawW = W - zBarW - 2 * pad;
       const drawH = H - 2 * pad;
@@ -11820,24 +12979,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       // Live Probed Height-Map Cells Overlay (drawn beneath clamps & spindle so both are clear!)
       const hmObj = opts.hmObj;
       if (opts.showHeatmapOverlay && hmObj && Array.isArray(hmObj.points) && hmObj.points.length) {{
-        const validPts = hmObj.points.filter(p => p.dz !== null && !p.skipped);
-        const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
-        const xs = hmObj.xs && hmObj.xs.length ? hmObj.xs : [...new Set(hmObj.points.map(p => p.x))].sort((a, b) => a - b);
-        const ys = hmObj.ys && hmObj.ys.length ? hmObj.ys : [...new Set(hmObj.points.map(p => p.y))].sort((a, b) => a - b);
-        const stepX = xs.length > 1 ? Math.abs(xs[1] - xs[0]) : 25;
-        const stepY = ys.length > 1 ? Math.abs(ys[1] - ys[0]) : 25;
-        hmObj.points.forEach(p => {{
-          if (p.skipped || p.dz === null) return;
-          const x0 = p.x - stepX * 0.45, y0 = p.y - stepY * 0.45;
-          ctx.save();
-          ctx.globalAlpha = 0.55;
-          ctx.fillStyle = _hmColor(p.dz, maxAbs);
-          ctx.fillRect(tx(x0), ty(y0 + stepY * 0.9), stepX * 0.9 * sc, stepY * 0.9 * sc);
-          ctx.restore();
-          ctx.fillStyle = '#e2e8f0';
-          ctx.font = 'bold 9px monospace';
-          ctx.textAlign = 'center';
-          ctx.fillText((p.dz >= 0 ? '+' : '') + p.dz.toFixed(3), tx(p.x), ty(p.y) + 12);
+        _drawHeightmapSurfaceOverlay(ctx, hmObj, tx, ty, sc, {{
+          compact: !!opts.compactHeatmapLabels,
+          alpha: opts.heatmapAlpha ?? 0.52,
+          showLabels: opts.showHeatmapLabels !== false,
         }});
       }}
 
@@ -11983,34 +13128,36 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
       // Right-side Live Z-Height Gauge Bar
       if (opts.showZBar) {{
-        const bx = W - zBarW + 4, bw = 14, by = pad + 12, bh = H - 2 * pad - 24;
-        ctx.fillStyle = '#0f172a';
-        ctx.strokeStyle = '#334155';
-        ctx.fillRect(bx, by, bw, bh);
-        ctx.strokeRect(bx, by, bw, bh);
-        const zTop = 10.0, zBot = -5.0;
-        const yForZ = (zv) => {{
-          const cl = Math.max(zBot, Math.min(zTop, zv));
-          return by + ((zTop - cl) / (zTop - zBot)) * bh;
-        }};
-        const yZero = yForZ(0);
-        ctx.strokeStyle = '#f59e0b';
-        ctx.beginPath(); ctx.moveTo(bx - 3, yZero); ctx.lineTo(bx + bw + 3, yZero); ctx.stroke();
-        ctx.fillStyle = '#94a3b8'; ctx.font = '8px monospace'; ctx.textAlign = 'center';
-        ctx.fillText('Z0', bx + bw / 2, yZero - 3);
-        const curZ = pos ? Number(pos[2] || 0) : 5.0;
-        const yCur = yForZ(curZ);
-        ctx.fillStyle = curZ < 0 ? '#f59e0b' : '#22d3ee';
-        ctx.fillRect(bx + 2, by, bw - 4, Math.max(3, yCur - by));
-        ctx.fillStyle = '#e2e8f0';
-        ctx.fillText(`${{curZ.toFixed(1)}}`, bx + bw / 2, by + bh + 11);
+        const curZ = pos ? Number(pos[2] || 0) : null;
+        const refX = pos ? Number(pos[0]) : null;
+        const refY = pos ? Number(pos[1]) : null;
+        const surfDz = (refX !== null && refY !== null && hmObj) ? _evalHeightMapDzJs(hmObj, refX, refY) : null;
+        _drawLiveZAxisGauge(ctx, W, H, {{
+          curZ,
+          targetZ: (lp && lp.scanning && lp.target_z !== null && lp.target_z !== undefined) ? Number(lp.target_z) : null,
+          surfaceDz: surfDz,
+          minZ: -5.0,
+          maxZ: 10.0,
+          barW: 14,
+          stripW: zBarW,
+          padTop: pad + 4,
+          padBot: pad + 2,
+          probing: !!(lp && lp.scanning && lp.phase === 'probing'),
+        }});
       }}
     }}
 
     function drawLiveBedToolCanvas(statusObj) {{
       const canvas = document.getElementById('macro-live-bed-canvas');
       if (!canvas) return;
-      _drawBedCanvasTo(canvas, statusObj, {{ height: 220 }});
+      _drawBedCanvasTo(canvas, statusObj, {{
+        height: canvas.clientHeight || 190,
+        showGridTicks: true,
+        showZBar: true,
+        showHeatmapOverlay: true,
+        compactHeatmapLabels: true,
+        hmObj: (typeof currentHeightmap !== 'undefined') ? currentHeightmap : null,
+      }});
     }}
 
     function openLiveHeightMapScannerModal() {{
@@ -12048,6 +13195,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
     }}
 
     function syncLiveHmGridInputs(fromModal = false) {{
+      if (fromModal) _hmModalFieldsEdited = true;
       const pairs = [['xmin', 25], ['xmax', 185], ['ymin', 25], ['ymax', 130], ['nx', 5], ['ny', 4], ['zmin', -3], ['feed', 60]];
       pairs.forEach(([k, def]) => {{
         const side = document.getElementById(`hm-${{k}}`);
@@ -12406,11 +13554,25 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           if (st) st.innerText = errTxt;
           if (phaseEl) phaseEl.innerText = errTxt;
           appendLiveHmProbeLog(errTxt);
+          if (!d.aborted) {{
+            showFluidNCErrorBanner({{
+              kind: /alarm/i.test(d.error || '') ? 'alarm' : 'error',
+              title: 'Bed Height-Map Scan Error',
+              detail: d.error || 'Unknown scan error',
+              raw: d.error || ''
+            }}, {{ force: true }});
+          }}
         }}
       }} catch (e) {{
         liveHmModalState.scanning = false;
         if (st) st.innerText = 'Scan error: ' + e;
         if (phaseEl) phaseEl.innerText = 'Scan error: ' + e;
+        showFluidNCErrorBanner({{
+          kind: 'error',
+          title: 'Bed Height-Map Scan Error',
+          detail: String(e),
+          raw: String(e)
+        }}, {{ force: true }});
       }} finally {{
         if (hmScanPollTimer) {{ clearInterval(hmScanPollTimer); hmScanPollTimer = null; }}
         if (btn) {{ btn.disabled = false; btn.classList.remove('opacity-50'); }}
@@ -12547,24 +13709,8 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       const fmtN = (v, d = 3) => Number.isFinite(Number(v)) ? Number(v).toFixed(d) : (0).toFixed(d);
-      const rawPoints = hm.points.map(p => {{
-        const dzN = (p.dz !== null && p.dz !== undefined && Number.isFinite(Number(p.dz))) ? Number(p.dz) : null;
-        const zN = (p.z !== null && p.z !== undefined && Number.isFinite(Number(p.z))) ? Number(p.z) : null;
-        return {{ ...p, x: Number(p.x), y: Number(p.y), dz: dzN, z: zN }};
-      }}).filter(p => Number.isFinite(p.x) && Number.isFinite(p.y));
-
-      const probedPts = rawPoints.filter(p => p.dz !== null && !p.skipped);
-      const fallbackZs = probedPts.length ? probedPts.map(p => p.dz) : rawPoints.filter(p => p.z !== null && !p.skipped).map(p => p.z);
-      const meanFallbackZ = fallbackZs.length ? (fallbackZs.reduce((a, b) => a + b, 0) / fallbackZs.length) : 0;
-      const pts = rawPoints.map(p => ({{
-        ...p,
-        dz: (p.dz !== null) ? p.dz : ((p.z !== null && !p.skipped) ? (p.z - meanFallbackZ) : null),
-      }}));
-      const validPts = pts.filter(p => p.dz !== null && !p.skipped);
-      const minDz = validPts.length ? Math.min(...validPts.map(p => p.dz)) : 0;
-      const maxDz = validPts.length ? Math.max(...validPts.map(p => p.dz)) : 0;
-      const rangeDz = validPts.length >= 2 ? (maxDz - minDz) : 0;
-      const maxAbs = Math.max(0.05, ...validPts.map(p => Math.abs(p.dz)));
+      const norm = _normalizeHmPoints(hm);
+      const {{ pts, validPts, xs, ys, minDz, maxDz, rangeDz, maxAbs }} = norm;
 
       if (stats) {{
         const cnt = Number(hm.probed_count ?? validPts.length);
@@ -12575,15 +13721,9 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       const pad = 42;
-      const xs = (Array.isArray(hm.xs) && hm.xs.length >= 2)
-        ? hm.xs.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
-        : [...new Set(pts.map(p => p.x))].sort((a, b) => a - b);
-      const ys = (Array.isArray(hm.ys) && hm.ys.length >= 2)
-        ? hm.ys.map(Number).filter(Number.isFinite).sort((a, b) => a - b)
-        : [...new Set(pts.map(p => p.y))].sort((a, b) => a - b);
-
       if (mode === '2d') {{
-        const uw = W - 2 * pad;
+        const zBarW = 42;
+        const uw = W - 2 * pad - zBarW;
         const uh = H - 2 * pad;
         const cw = uw / Math.max(1, xs.length || hm.nx || 1);
         const ch = uh / Math.max(1, ys.length || hm.ny || 1);
@@ -12604,6 +13744,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           if (p.skipped || p.dz === null) ctx.fillStyle = '#94a3b8';
           ctx.fillText(lbl, rx + cw / 2, ry + ch / 2 + 3);
         }});
+        _drawHmColorbarScale(ctx, W, H, maxAbs);
         return;
       }}
 
@@ -12787,27 +13928,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       }}
 
       // 4. Right Z Colorbar Scale
-      const bx = W - 26, byTop = 26, bh = Math.max(60, H - 52);
-      for (let i = 0; i < bh; i += 2) {{
-        const tDz = maxAbs * (1 - 2 * (i / bh));
-        ctx.fillStyle = _hmColor(tDz, maxAbs);
-        ctx.fillRect(bx, byTop + i, 8, 2);
-      }}
-      ctx.strokeStyle = '#334155';
-      ctx.lineWidth = 0.8;
-      ctx.strokeRect(bx, byTop, 8, bh);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.font = '8.5px monospace';
-      ctx.textAlign = 'right';
-      ctx.fillText(`+${{maxAbs.toFixed(2)}}`, bx - 3, byTop + 7);
-      ctx.fillText('0.00', bx - 3, byTop + bh / 2 + 3);
-      ctx.fillText(`-${{maxAbs.toFixed(2)}}`, bx - 3, byTop + bh);
+      _drawHmColorbarScale(ctx, W, H, maxAbs);
     }}
 
     function renderHeightMap() {{
       const c = document.getElementById('hm-canvas');
       const h = (c && c.clientHeight > 60) ? c.clientHeight : 230;
       _renderHeightMapToCanvas(c, currentHeightmap, hmViewMode, document.getElementById('hm-stats'), h);
+      if (typeof _refreshAllLiveZViews === 'function') _refreshAllLiveZViews();
     }}
 
     let boardAlignState = {{ enabled: false, dx: 0, dy: 0, theta_deg: 0, points: {{ l1: [0,30], l2: [0,115], f1: [45,0], f2: [165,0] }} }};
@@ -12893,9 +14021,21 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
           boardAlignState = d;
           renderBoardAlignmentUI();
         }} else {{
+          showFluidNCErrorBanner({{
+            kind: /alarm/i.test(d.error || '') ? 'alarm' : 'error',
+            title: '4-Point Edge Alignment Probe Error',
+            detail: d.error || 'Probe failed',
+            raw: d.error || ''
+          }}, {{ force: true }});
           alert('Edge probe failed: ' + (d.error || ''));
         }}
       }} catch (e) {{
+        showFluidNCErrorBanner({{
+          kind: 'error',
+          title: '4-Point Edge Alignment Probe Error',
+          detail: String(e),
+          raw: String(e)
+        }}, {{ force: true }});
         alert('Probe error: ' + e);
       }} finally {{
         if (btn) {{ btn.disabled = false; btn.classList.remove('opacity-50'); }}
@@ -12904,9 +14044,38 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
 
     window.addEventListener('DOMContentLoaded', function() {{
       initFloatingTooltips();
-      switchDashboardTab('section-fluidnc-upload');
-      updateCircuitView();
-      filterUnitSubmenu('ALL');
+      const restoredPrefs = _loadCamInspectPrefs();
+      if (typeof restoredPrefs.showHmOverlay === 'boolean') {{
+        liveStreamState.view.showHeightmapOverlay = restoredPrefs.showHmOverlay;
+        gcodeViewerState.showHeightmapOverlay = restoredPrefs.showHmOverlay;
+        const gvHmChk = document.getElementById('gv-toggle-hm');
+        if (gvHmChk) gvHmChk.checked = restoredPrefs.showHmOverlay;
+        if (typeof updateLivePreviewZoomBadge === 'function') updateLivePreviewZoomBadge();
+      }}
+      const initialTab = (typeof restoredPrefs.activeTab === 'string' && document.getElementById(restoredPrefs.activeTab))
+        ? restoredPrefs.activeTab
+        : 'section-fluidnc-upload';
+      switchDashboardTab(initialTab);
+      if (document.getElementById('proj-btn-' + currentProject)) {{
+        selectCircuitProject(currentProject);
+      }} else if ('{first_proj_id}' && document.getElementById('proj-btn-{first_proj_id}')) {{
+        selectCircuitProject('{first_proj_id}');
+      }} else {{
+        currentProject = '{first_proj_id}';
+      }}
+      if (document.getElementById('step-btn-' + currentStep)) {{
+        selectCircuitStep(currentStep);
+      }} else {{
+        selectCircuitStep('Composite_Stackup');
+      }}
+      filterUnitSubmenu(document.getElementById('unit-filter-' + unitFilterProject) ? unitFilterProject : 'ALL');
+      Object.entries(sheetSideByNum || {{}}).forEach(([sNum, sSide]) => {{
+        if ((sSide === 'top' || sSide === 'back') && document.getElementById(`sheet-side-${{sNum}}-${{sSide}}`)) {{
+          setSheetSide(Number(sNum), sSide);
+        }}
+      }});
+      if (document.getElementById('tab-btn-' + selectedSheetNum)) selectSheet(selectedSheetNum);
+      if (sheetZoomMode && document.getElementById('sheet-zoom-' + sheetZoomMode)) setSheetZoom(sheetZoomMode);
       selectBedSheet(1);
       updateChecklistProgress();
       syncCopperSheetToggleUI();
@@ -13016,6 +14185,42 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
   </header>
 
   <main class="max-w-[1440px] mx-auto px-4 sm:px-5 py-4">
+    <!-- Global FluidNC Error & Alarm Banner (visible across all tabs) -->
+    <div id="fluidnc-error-banner" role="alert" aria-live="assertive"
+         class="hidden mb-3.5 px-3.5 py-2.5 rounded-xl bg-red-950/90 border border-red-500/75 shadow-lg shadow-red-950/40 text-red-100 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-start gap-2.5 min-w-0 flex-1">
+        <div class="w-7 h-7 rounded-lg bg-red-500/20 border border-red-400/50 text-red-300 flex items-center justify-center shrink-0 mt-0.5">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+        </div>
+        <div class="min-w-0 flex-1">
+          <div class="flex flex-wrap items-center gap-2">
+            <span id="fluidnc-error-badge" class="px-1.5 py-0.5 rounded bg-red-500/30 border border-red-400/60 font-mono text-[10px] font-bold uppercase tracking-wide text-red-100">ERROR</span>
+            <span id="fluidnc-error-title" class="font-semibold text-xs sm:text-sm text-white truncate">FluidNC Error</span>
+            <span id="fluidnc-error-meta" class="font-mono text-[10px] text-red-300/80"></span>
+          </div>
+          <p id="fluidnc-error-detail" class="text-xs text-red-100/90 font-mono mt-0.5 break-words"></p>
+        </div>
+      </div>
+      <div class="flex flex-wrap items-center gap-1.5 shrink-0">
+        <button type="button" onclick="runDispatchQuickAction('unlock')"
+                class="h-7 px-2.5 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer transition">
+          Unlock ($X)
+        </button>
+        <button type="button" onclick="runDispatchQuickAction('home')"
+                class="h-7 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold text-[11px] inline-flex items-center gap-1 cursor-pointer transition">
+          Home ($H)
+        </button>
+        <button type="button" onclick="openCNCConsolePanel()"
+                class="h-7 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-600 font-medium text-[11px] cursor-pointer transition">
+          Console
+        </button>
+        <button type="button" onclick="clearFluidNCErrorBanner(true)"
+                class="h-7 px-2 rounded-lg bg-red-900/70 hover:bg-red-800 text-red-200 border border-red-700/60 text-[11px] cursor-pointer transition"
+                aria-label="Dismiss Error">
+          Dismiss
+        </button>
+      </div>
+    </div>
     <!-- TAB 1: FLUIDNC DISPATCHER -->
     <section id="section-fluidnc-upload" class="dash-section glass-panel p-4 sm:p-5 rounded-2xl border border-slate-800/90">
       <div class="flex flex-wrap items-center justify-between pb-3 mb-3.5 border-b border-slate-800/80 gap-2.5">
@@ -13299,6 +14504,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 <button type="button" onclick="zoomLivePreviewToPath()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer" data-tip="Zoom directly to active G-code bounds">Path</button>
                 <button type="button" onclick="resetLivePreviewZoom()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer" data-tip="Reset view to full CNC bed">Fit</button>
                 <button type="button" id="btn-live-copper-sheet" onclick="toggleLiveCopperSheet()" class="px-2 py-0.5 rounded bg-amber-500/20 text-amber-200 border border-amber-500/50 font-semibold cursor-pointer" data-tip="Toggle Copper Sheet & PCB layout preview under toolpath">Copper Sheet</button>
+                <button type="button" id="btn-live-hm-overlay" onclick="toggleLiveHeightmapOverlay()" class="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-200 border border-emerald-500/50 font-semibold cursor-pointer" data-tip="Toggle Height-Map ΔZ surface overlay under toolpath">Bed Z</button>
                 <button type="button" id="btn-live-follow" onclick="toggleLivePreviewFollow()" class="px-2 py-0.5 rounded bg-slate-900 hover:bg-slate-800 text-slate-400 hover:text-slate-100 border border-slate-700 cursor-pointer" data-tip="Auto-center camera on live CNC head">Follow</button>
                 <span class="hidden sm:inline-flex items-center gap-2 ml-1">
                   <span class="inline-flex items-center gap-1"><span class="w-2 h-2 rounded-full bg-emerald-400"></span>Done</span>
@@ -13434,7 +14640,10 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
       <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div id="circuit-svg-stage" class="lg:col-span-8 blueprint-stage relative overflow-hidden p-4 rounded-xl border border-slate-800/90 flex justify-center items-center svg-container min-h-[380px] select-none">
           {svg_zoom_bar_circuit}
-          <img id="circuit-svg-img" src="{img_prefix}Circuit_{first_proj_id}_Composite_Stackup.svg" alt="Circuit Gerber Step Preview" class="max-h-[520px] object-contain pointer-events-none">
+          <div id="circuit-svg-wrap" class="relative inline-block leading-none max-w-full" style="transform-origin: center center;">
+            <img id="circuit-svg-img" src="{img_prefix}Circuit_{first_proj_id}_Composite_Stackup.svg" alt="Circuit Gerber Step Preview" class="block max-h-[520px] max-w-full w-auto h-auto pointer-events-none select-none">
+            <svg id="circuit-drill-highlight-svg" class="absolute inset-0 w-full h-full pointer-events-none" style="display:none;" preserveAspectRatio="xMidYMid meet"></svg>
+          </div>
           <div id="circuit-vias-spec-card" style="display: none;" class="w-full max-w-md bg-[#0b101b] border border-cyan-500/40 rounded-xl p-5 flex-col gap-3 text-left">
             <h3 class="text-sm font-bold text-slate-100">Step 2: Chemical Via Plating</h3>
             <div class="grid grid-cols-2 gap-2 text-xs font-mono">
@@ -13858,6 +15067,12 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 Set PCB Z0
               </button>
             </div>
+            <div class="flex items-center justify-between gap-2 pt-0.5">
+              <span class="text-[10px] text-emerald-300/90 leading-tight">Conductive (Bit=GND, Copper=Probe): directly touches bare copper for G54 Z0.</span>
+              <button type="button" id="btn-conductive-pcb-z0" onclick="applyPcbConductiveZero(this)" class="h-8 px-3 inline-flex items-center justify-center rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer shrink-0 whitespace-nowrap" data-tip="Probe bare PCB copper directly via conductive continuity (2-tap G38.2) &amp; set G54 Z0">
+                Conductive Z0
+              </button>
+            </div>
             <div class="grid grid-cols-2 gap-2 pt-1 text-[11px]">
               <label class="flex items-center gap-1.5 cursor-pointer text-slate-300" data-tip="Enable G38.2 touch probe actions">
                 <input type="checkbox" id="cfg-touch-probe" onchange="saveUIConfigPartial({{ touch_probe_enabled: this.checked }})" class="accent-emerald-500">
@@ -13950,6 +15165,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
                 <button type="button" onclick="applyCustomHmPreset(false)" class="px-2 py-1 rounded-lg bg-violet-900/45 hover:bg-violet-800/60 text-violet-200 border border-violet-500/40 text-[11px] cursor-pointer" data-tip="Load the single saved Custom preset &amp; limits">Custom</button>
                 <button type="button" onclick="saveCustomHmPreset(false)" class="px-2 py-1 rounded-lg bg-violet-700/45 hover:bg-violet-600/60 text-violet-100 border border-violet-400/50 text-[11px] font-semibold cursor-pointer" data-tip="Save current mesh grid &amp; limits to the single Custom preset only">Save Custom</button>
                 <button type="button" id="btn-hm-abort" onclick="abortHeightMapScan()" class="hidden px-2 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-semibold cursor-pointer">Abort</button>
+                <button type="button" id="btn-hm-relevel-all" onclick="relevelAllBucketGCode(this)" class="px-2 py-1 rounded-lg bg-cyan-800/70 hover:bg-cyan-700 text-cyan-100 border border-cyan-500/50 text-[11px] font-semibold cursor-pointer" data-tip="Rebuild all job leveled G-code files in bucket using active Height-Map &amp; edge-slope extrapolation">Re-Level All</button>
                 <button type="button" id="btn-hm-scan" onclick="openLiveHeightMapScannerModal()" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold cursor-pointer" data-tip="Open Live Conductive / Bed-Mesh Scanner Modal (G38.2)">Scan Copper (Conductive)</button>
               </div>
             </div>
@@ -13979,14 +15195,14 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
               </button>
             </div>
             <div class="grid grid-cols-4 gap-1.5 text-[11px]">
-              <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hm-xmin" type="number" value="25" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">X Max</label><input id="hm-xmax" type="number" value="185" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Y Min</label><input id="hm-ymin" type="number" value="25" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Y Max</label><input id="hm-ymax" type="number" value="130" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Nx</label><input id="hm-nx" type="number" value="5" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Ny</label><input id="hm-ny" type="number" value="4" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Probe Z</label><input id="hm-zmin" type="number" step="0.5" value="-3" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-              <div><label class="block text-[9px] text-slate-400">Feed</label><input id="hm-feed" type="number" value="60" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">X Min</label><input id="hm-xmin" type="number" value="25" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">X Max</label><input id="hm-xmax" type="number" value="185" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Y Min</label><input id="hm-ymin" type="number" value="25" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Y Max</label><input id="hm-ymax" type="number" value="130" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Nx</label><input id="hm-nx" type="number" value="5" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Ny</label><input id="hm-ny" type="number" value="4" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Probe Z</label><input id="hm-zmin" type="number" step="0.5" value="-3" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+              <div><label class="block text-[9px] text-slate-400">Feed</label><input id="hm-feed" type="number" value="60" oninput="syncLiveHmGridInputs(false); renderHeightMap()" class="w-full bg-slate-950 border border-slate-800 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
             </div>
             <canvas id="hm-canvas" class="w-full h-[230px] rounded bg-[#070a10] border border-slate-800/80"></canvas>
             <div id="hm-stats" class="text-[10px] font-mono text-slate-400 flex justify-between"><span id="hm-status">Ready</span></div>
@@ -14149,27 +15365,37 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
             </div>
             <div id="hml-conductive-opts" class="space-y-1 pt-1 border-t border-slate-800/80 text-[11px]">
               <div class="grid grid-cols-4 gap-1">
-                <div><label class="block text-[9px] text-emerald-300/90">Hop Z (mm)</label><input id="hml-hopz" type="number" step="0.5" min="1" max="5" value="2.0" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-                <div><label class="block text-[9px] text-cyan-300/90" data-tip="Max downward search travel on Point 1 to find copper when Auto-Zero Copper Z0 is active">Pt1 Search</label><input id="hml-search-z" type="number" step="1" min="3" max="45" value="30" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200"></div>
-                <div><label class="block text-[9px] text-emerald-300/90">Tap Feed</label><input id="hml-fine-feed" type="number" step="5" min="5" max="100" value="25" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
-                <div><label class="block text-[9px] text-emerald-300/90">Retract (mm)</label><input id="hml-retract" type="number" step="0.1" min="0.2" max="2.0" value="0.6" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+                <div><label class="block text-[9px] text-emerald-300/90">Hop Z (mm)</label><input id="hml-hopz" type="number" step="0.5" min="1" max="5" value="2.0" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+                <div><label class="block text-[9px] text-cyan-300/90" data-tip="Max downward search travel on Point 1 to find copper when Auto-Zero Copper Z0 is active">Pt1 Search</label><input id="hml-search-z" type="number" step="1" min="3" max="45" value="30" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200"></div>
+                <div><label class="block text-[9px] text-emerald-300/90">Tap Feed</label><input id="hml-fine-feed" type="number" step="5" min="5" max="100" value="25" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
+                <div><label class="block text-[9px] text-emerald-300/90">Retract (mm)</label><input id="hml-retract" type="number" step="0.1" min="0.2" max="2.0" value="0.6" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-slate-100"></div>
               </div>
               <div class="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-300">
-                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-double-tap" checked class="accent-emerald-500"><span>2-Tap Precision</span></label>
-                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-zero-first" checked class="accent-amber-500"><span>Auto-Zero Copper Z0 (Pt 1)</span></label>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-double-tap" checked onchange="markHmModalEdited()" class="accent-emerald-500"><span>2-Tap Precision</span></label>
+                <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" id="hml-zero-first" checked onchange="markHmModalEdited()" class="accent-amber-500"><span>Auto-Zero Copper Z0 (Pt 1)</span></label>
+              </div>
+              <div class="grid grid-cols-2 gap-1.5 pt-1 border-t border-slate-800/70">
+                <div>
+                  <label class="block text-[9px] text-amber-300/90" data-tip="Extra downward cut (mm) proportionally added ONLY on high/positive warped areas (dz &gt; 0) to counter bowed PCB flex under tool load">High-Spot Flex Comp (mm)</label>
+                  <input id="hml-high-boost" type="number" step="0.01" min="0" max="0.40" value="0.08" oninput="markHmModalEdited()" onchange="markHmModalEdited(); saveUIConfigPartial({{ hm_high_spot_boost_mm: Number(this.value) }})" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-amber-200">
+                </div>
+                <div>
+                  <label class="block text-[9px] text-cyan-300/90" data-tip="Fine global Z offset applied during height-map leveling (negative = cut deeper everywhere)">Leveling Z Trim (mm)</label>
+                  <input id="hml-z-trim" type="number" step="0.01" min="-0.30" max="0.20" value="-0.02" oninput="markHmModalEdited()" onchange="markHmModalEdited(); saveUIConfigPartial({{ hm_z_offset_mm: Number(this.value) }})" class="w-full bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 font-mono text-cyan-200">
+                </div>
               </div>
               <details class="rounded-lg bg-violet-950/25 border border-violet-500/35 px-2 py-1 text-[10px]">
-                <summary class="cursor-pointer font-semibold text-violet-200 select-none">Custom Preset Limits (Custom Preset Only)</summary>
+                <summary class="cursor-pointer font-semibold text-violet-200 select-none">Custom Preset Limits (Auto-expands on Save)</summary>
                 <div class="grid grid-cols-5 gap-1 pt-1.5">
-                  <div><label class="block text-[8.5px] text-violet-300/90">Max Nx</label><input id="hml-lim-nx" type="number" min="2" max="60" value="20" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
-                  <div><label class="block text-[8.5px] text-violet-300/90">Max Ny</label><input id="hml-lim-ny" type="number" min="2" max="60" value="20" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
-                  <div><label class="block text-[8.5px] text-violet-300/90">Max Pt1 Z</label><input id="hml-lim-searchz" type="number" min="3" max="120" value="45" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
-                  <div><label class="block text-[8.5px] text-violet-300/90">Min Z</label><input id="hml-lim-zmin" type="number" step="0.5" min="-50" max="-0.5" value="-10" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
-                  <div><label class="block text-[8.5px] text-violet-300/90">Max Feed</label><input id="hml-lim-feed" type="number" min="10" max="1000" value="300" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Nx</label><input id="hml-lim-nx" type="number" min="2" max="60" value="20" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Ny</label><input id="hml-lim-ny" type="number" min="2" max="60" value="20" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Pt1 Z</label><input id="hml-lim-searchz" type="number" min="3" max="120" value="45" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Min Z</label><input id="hml-lim-zmin" type="number" step="0.5" min="-50" max="-0.5" value="-10" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
+                  <div><label class="block text-[8.5px] text-violet-300/90">Max Feed</label><input id="hml-lim-feed" type="number" min="10" max="1000" value="300" oninput="markHmModalEdited()" class="w-full bg-slate-950 border border-violet-700/50 rounded px-1 py-0.5 font-mono text-violet-100"></div>
                 </div>
                 <div class="flex items-center justify-between gap-2 pt-1.5 text-[9.5px] text-slate-400">
-                  <span>Applies ONLY when using &ldquo;Custom&rdquo; preset.</span>
-                  <button type="button" onclick="saveCustomHmPreset(true)" class="px-2 py-0.5 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer">Save Limits</button>
+                  <span>Saves full grid, probe, &amp; limits into Custom Preset.</span>
+                  <button type="button" onclick="saveCustomHmPreset(true)" class="px-2 py-0.5 rounded bg-violet-600 hover:bg-violet-500 text-white font-semibold cursor-pointer">Save Preset &amp; Limits</button>
                 </div>
               </details>
             </div>
@@ -14226,8 +15452,19 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         <div class="p-3 rounded-xl border border-emerald-500/45 bg-emerald-950/20 space-y-2">
           <div class="font-bold text-emerald-300">Option 1: Generate G-Code According to Height Map</div>
           <p class="text-[11px] text-slate-300 leading-relaxed">Combines this step&apos;s flat path with the probed mesh bed (2.0mm segments, bilinear + IDW Z), saves the leveled G-code to the job bucket for later reuse, and opens the 2D/3D Preview before sending.</p>
+          <div class="grid grid-cols-2 gap-2 pt-0.5">
+            <div>
+              <label for="dhm-high-boost" class="block text-[10px] text-amber-300" data-tip="Extra downward cut (mm) on raised/bowed high spots (dz &gt; 0) so bowed FR4 still mills cleanly">High-Spot Flex Comp (mm)</label>
+              <input id="dhm-high-boost" type="number" step="0.01" min="0" max="0.40" value="0.08" onchange="saveUIConfigPartial({{ hm_high_spot_boost_mm: Number(this.value) }})" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-xs text-amber-200">
+            </div>
+            <div>
+              <label for="dhm-z-trim" class="block text-[10px] text-cyan-300" data-tip="Global leveling Z trim in mm (negative cuts slightly deeper everywhere)">Leveling Z Trim (mm)</label>
+              <input id="dhm-z-trim" type="number" step="0.01" min="-0.30" max="0.20" value="-0.02" onchange="saveUIConfigPartial({{ hm_z_offset_mm: Number(this.value) }})" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 font-mono text-xs text-cyan-200">
+            </div>
+          </div>
           <div class="flex flex-wrap gap-2">
             <button type="button" id="dhm-btn-gen-preview" onclick="dispatchGenerateHeightmapAndPreview(true)" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer">Generate Height-Map G-Code &amp; Preview</button>
+            <button type="button" id="dhm-btn-relevel-all" onclick="relevelAllBucketGCode(this)" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-semibold cursor-pointer" data-tip="Re-level every machining G-code file in job bucket using active height-map">Re-Level All Files</button>
             <button type="button" id="dhm-btn-use-saved" onclick="dispatchPreviewSavedBucketAndSend()" class="hidden px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold cursor-pointer">Preview Saved Bucket Copy</button>
           </div>
         </div>
@@ -14401,6 +15638,7 @@ def build_html_dashboard_content(sheets, holders_mgr: HolderManager, generated_f
         <div class="flex flex-wrap items-center gap-2.5 text-slate-300">
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeBed(this)" class="accent-indigo-400"><span class="text-indigo-300">Bed</span></label>
           <label class="inline-flex items-center gap-1 cursor-pointer" data-tip="Toggle A4 Copper Sheet & PCB layout preview under toolpaths"><input id="gv-toggle-copper" type="checkbox" checked onchange="toggleGCodeCopperSheet(this)" class="accent-amber-500"><span class="text-amber-300">Copper Sheet</span></label>
+          <label class="inline-flex items-center gap-1 cursor-pointer" data-tip="Toggle Height-Map ΔZ surface overlay under toolpath"><input id="gv-toggle-hm" type="checkbox" checked onchange="toggleGCodeHeightmap(this)" class="accent-emerald-500"><span class="text-emerald-300">Bed Z</span></label>
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeRapids(this)" class="accent-sky-400"><span class="text-sky-300">Rapids</span></label>
           <label class="inline-flex items-center gap-1 cursor-pointer"><input type="checkbox" checked onchange="toggleGCodeDrills(this)" class="accent-amber-400"><span class="text-amber-300">Plunges</span></label>
           <div class="flex items-center gap-1 border-l border-slate-700 pl-2.5">
@@ -14742,6 +15980,142 @@ _PRB_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FLUIDNC_ERROR_CODES: Dict[int, str] = {
+    1: "G-code command letter missing",
+    2: "Numeric value format invalid or missing",
+    3: "Grbl/FluidNC '$' system command not recognized",
+    4: "Negative value received for an expected positive value",
+    5: "Homing cycle is not enabled via configuration ($H unavailable)",
+    6: "Minimum step pulse time must be greater than 3 usec",
+    7: "NVS / EEPROM read failed (defaults restored)",
+    8: "Command disallowed unless controller is Idle (Hold/Jog/Alarm active)",
+    9: "G-code locked out during Alarm or Jog state ($X unlock or $H home required)",
+    10: "Soft limits cannot be enabled without homing also enabled",
+    11: "Max characters per line exceeded",
+    12: "Step rate exceeds maximum supported step rate",
+    13: "Safety door detected as opened (Door state initiated)",
+    14: "Build info or startup line exceeded NVS line length limit",
+    15: "Jog target exceeds configured machine travel",
+    16: "Jog command missing '=' or contains prohibited G-code",
+    17: "Laser mode requires PWM output",
+    20: "Unsupported or invalid G-code command found in block",
+    21: "Multiple G-code commands from same modal group in block",
+    22: "Feed rate has not yet been set or is undefined",
+    23: "G-code command requires an integer value",
+    24: "Multiple G-code commands using axis words in block",
+    25: "Repeated G-code word found in block",
+    26: "No axis words found in block for G-code command",
+    27: "Line number value is not valid",
+    28: "G-code command missing a required value word",
+    29: "G59.x work coordinate systems are not supported",
+    30: "G53 only allowed with G0 and G1 motion modes",
+    31: "Unused axis words found in block (G80 active)",
+    32: "G2/G3 arc missing axis words in selected plane",
+    33: "Motion command target is invalid",
+    34: "Arc radius value is invalid",
+    35: "G2/G3 arc missing IJK offset in selected plane",
+    36: "Unused value words found in block",
+    37: "G43.1 dynamic tool length offset not assigned to configured axis",
+    38: "Tool number exceeds maximum supported value",
+    60: "Failed to mount SD card",
+    61: "Failed to open SD file",
+    62: "SD directory read error",
+    63: "SD file delete error",
+    64: "SD file read error",
+    65: "SD file write error",
+    80: "FluidNC configuration item error",
+    100: "Invalid setting or command argument",
+    110: "Controller reset required after setting change",
+}
+
+_FLUIDNC_ALARM_CODES: Dict[int, str] = {
+    1: "Hard limit switch triggered — machine position lost (clear switch, Ctrl-X reset, $X/$H)",
+    2: "Soft limit alarm — target exceeds configured travel bounds",
+    3: "Reset/abort while in motion — machine position may be lost ($X or $H required)",
+    4: "Probe fail — probe already triggered before initial probe move",
+    5: "Probe fail — probe did not contact workpiece within programmed travel",
+    6: "Homing fail — controller reset during active homing cycle",
+    7: "Homing fail — safety door opened during homing cycle",
+    8: "Homing fail — pull-off failed to clear limit switch",
+    9: "Homing fail — could not find limit switch within search distance",
+    10: "Spindle control / VFD fault",
+    11: "Control pin / E-Stop or hard limit input active",
+    12: "Ambiguous switch state (dual-motor homing limit conflict)",
+    13: "Hard stop triggered",
+    14: "Unplanned spindle or axis fault",
+    15: "FluidNC configuration / NVS fault",
+}
+
+_RE_FLUIDNC_ALARM = re.compile(r"\bALARM\s*:\s*(\d+)\b", re.IGNORECASE)
+_RE_FLUIDNC_ERROR = re.compile(r"\berror\s*:\s*(\d+)\b", re.IGNORECASE)
+_RE_FLUIDNC_MSG_ERR = re.compile(r"\[MSG\s*:\s*ERR\s*:\s*([^\]]+)\]", re.IGNORECASE)
+
+
+def decode_fluidnc_error_or_alarm(raw_text: str) -> Optional[Dict[str, Any]]:
+    """Parse Grbl/FluidNC ALARM:N, error:N, [MSG:ERR:...], or !! fatal lines into structured info."""
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return None
+    m_alm = _RE_FLUIDNC_ALARM.search(txt)
+    if m_alm:
+        num = int(m_alm.group(1))
+        desc = _FLUIDNC_ALARM_CODES.get(num, f"Controller alarm #{num}")
+        return {
+            "kind": "alarm",
+            "num": num,
+            "code": f"ALARM:{num}",
+            "raw": txt,
+            "title": f"FluidNC ALARM:{num}",
+            "detail": desc,
+        }
+    m_err = _RE_FLUIDNC_ERROR.search(txt)
+    if m_err:
+        num = int(m_err.group(1))
+        desc = _FLUIDNC_ERROR_CODES.get(num, f"Controller rejected command (error:{num})")
+        return {
+            "kind": "error",
+            "num": num,
+            "code": f"error:{num}",
+            "raw": txt,
+            "title": f"FluidNC error:{num}",
+            "detail": desc,
+        }
+    m_msg = _RE_FLUIDNC_MSG_ERR.search(txt)
+    if m_msg:
+        detail = m_msg.group(1).strip()
+        return {
+            "kind": "error",
+            "num": None,
+            "code": "MSG:ERR",
+            "raw": txt,
+            "title": "FluidNC Message Error",
+            "detail": detail or txt,
+        }
+    for ln in txt.splitlines():
+        s = ln.strip()
+        if s.startswith(("!!", "error:", "Error:", "ALARM:")):
+            return {
+                "kind": "alarm" if s.upper().startswith(("ALARM", "!!")) else "error",
+                "num": None,
+                "code": "ALARM" if s.upper().startswith(("ALARM", "!!")) else "error",
+                "raw": txt,
+                "title": "FluidNC Controller Error",
+                "detail": s,
+            }
+    return None
+
+
+def format_fluidnc_error_message(raw_text: str) -> str:
+    """Return raw controller error/alarm paired with its human-readable FluidNC explanation."""
+    info = decode_fluidnc_error_or_alarm(raw_text)
+    txt = str(raw_text or "").strip()
+    if not info:
+        return txt
+    detail = info.get("detail") or ""
+    if detail and detail.lower() not in txt.lower():
+        return f"{txt} — {detail}"
+    return txt
+
 
 class _BaseGrblLink:
     """Shared Grbl/FluidNC/Marlin line parser, status cache, and synchronized command queue."""
@@ -14769,7 +16143,14 @@ class _BaseGrblLink:
         self.probe_triggered: bool = False
         self.last_probe: Optional[Dict[str, Any]] = None
         self.sd_mounted: Optional[bool] = None
+        self.last_cnc_error: Optional[Dict[str, Any]] = None
         self._stop_ev = threading.Event()
+        self._abort_flag = threading.Event()
+
+    def abort_pending(self, reason: str = "Aborted by operator"):
+        """Unblock any pending send_command waiting on _reply_q so _cmd_lock releases immediately."""
+        self._abort_flag.set()
+        self._reply_q.put(("abort", reason))
 
     def set_dialect(self, dialect: str):
         self.dialect = (dialect or "grbl").lower()
@@ -14853,6 +16234,14 @@ class _BaseGrblLink:
                         self.last_probe = prb_obj
                     self._emit("probe", prb_obj)
                 if not line.startswith(("PING:", "CURRENT_ID:", "ACTIVE_ID:")):
+                    err_info = decode_fluidnc_error_or_alarm(line)
+                    if err_info is not None:
+                        fmt_err = format_fluidnc_error_message(line)
+                        err_ev = {**err_info, "via": self.link_name, "ts": time.strftime("%H:%M:%S"), "message": fmt_err}
+                        with self._lock:
+                            self.last_error = fmt_err
+                            self.last_cnc_error = err_ev
+                        self._emit("cnc_error", err_ev)
                     self._emit("console", {"via": self.link_name, "line": line, "ts": time.strftime("%H:%M:%S")})
                     self._reply_q.put(("line", line))
 
@@ -14923,9 +16312,11 @@ class _BaseGrblLink:
             return False, f"{self.link_name} not connected"
 
         is_long = cmd_clean.upper().startswith(("$H", "G28")) or "G38." in cmd_clean.upper()
-        eff_timeout = max(timeout, 45.0 if is_long else 8.0)
+        eff_timeout = max(timeout, 90.0 if is_long else 8.0)
 
         with self._cmd_lock:
+            if self._abort_flag.is_set():
+                return False, f"Command '{cmd_clean}' aborted by operator stop"
             self._drain_reply_q()
             try:
                 self._write_raw((cmd_clean + "\n").encode("utf-8"))
@@ -14935,8 +16326,10 @@ class _BaseGrblLink:
             collected: List[str] = []
             t0 = time.time()
             while time.time() - t0 < eff_timeout:
+                if self._abort_flag.is_set():
+                    return False, f"Command '{cmd_clean}' aborted by operator stop"
                 try:
-                    kind, val = self._reply_q.get(timeout=0.15)
+                    kind, val = self._reply_q.get(timeout=0.1)
                 except queue.Empty:
                     if not self.connected:
                         return False, f"{self.link_name} disconnected"
@@ -14948,8 +16341,10 @@ class _BaseGrblLink:
                 collected.append(val)
                 low_v = val.lower()
                 if val.startswith(("error:", "ALARM:", "!!")) or low_v.startswith("error:"):
-                    return False, "\n".join(collected)
+                    return False, format_fluidnc_error_message("\n".join(collected))
                 if val == "ok" or low_v.startswith("ok "):
+                    if any("[MSG:ERR" in x.upper() for x in collected):
+                        return False, format_fluidnc_error_message("\n".join(collected))
                     if expect_probe and not any("[PRB:" in x for x in collected):
                         continue
                     return True, "\n".join(collected)
@@ -15610,6 +17005,11 @@ class CNCBridgeManager:
         self._sse_lock = threading.Lock()
         self._sse_clients: List[queue.Queue] = []
         self._console_tail: List[Dict[str, str]] = []
+        self._error_lock = threading.Lock()
+        self._last_cnc_error: Optional[Dict[str, Any]] = None
+        self._cnc_error_seq: int = 0
+        self._suppress_abort_alarm_until: float = 0.0
+        self._stream_telnet_sock: Optional[socket.socket] = None
         self._hm_lock = threading.RLock()
         self._hm_abort_ev = threading.Event()
         self._hm_state: Dict[str, Any] = {
@@ -15726,6 +17126,62 @@ class CNCBridgeManager:
                 if q in self._sse_clients:
                     self._sse_clients.remove(q)
 
+    def get_last_cnc_error(self) -> Optional[Dict[str, Any]]:
+        with self._error_lock:
+            return dict(self._last_cnc_error) if self._last_cnc_error else None
+
+    def clear_cnc_error(self, broadcast: bool = True):
+        with self._error_lock:
+            had = self._last_cnc_error is not None
+            self._last_cnc_error = None
+        for lnk in (self.ws_bridge, self.usb_bridge, self.tcp_bridge, self.klipper_bridge):
+            lnk.last_error = ""
+            if hasattr(lnk, "last_cnc_error"):
+                lnk.last_cnc_error = None
+        if broadcast and had:
+            self._broadcast("error_clear", {"machine_id": self.machine_id, "ts": time.strftime("%H:%M:%S")})
+            self._broadcast("status", self.get_status_snapshot(probe_if_idle=False))
+
+    def record_cnc_error(
+        self,
+        message: str,
+        cmd: str = "",
+        via: str = "",
+        raw: str = "",
+        suppress_if_abort_window: bool = False,
+        broadcast: bool = True,
+    ) -> Optional[Dict[str, Any]]:
+        raw_txt = str(raw or message or "").strip()
+        info = decode_fluidnc_error_or_alarm(raw_txt) or decode_fluidnc_error_or_alarm(message or "")
+        if suppress_if_abort_window and time.time() < self._suppress_abort_alarm_until:
+            if info and info.get("kind") == "alarm" and info.get("num") == 3:
+                return None
+            if "alarm:3" in raw_txt.lower():
+                return None
+        fmt_msg = format_fluidnc_error_message(message or raw_txt) or "Unknown CNC controller error"
+        with self._error_lock:
+            self._cnc_error_seq += 1
+            ev = {
+                "seq": self._cnc_error_seq,
+                "machine_id": self.machine_id,
+                "machine_name": self.name,
+                "via": (via or self.transport_mode or "cnc").lower(),
+                "cmd": (cmd or "").strip(),
+                "kind": (info or {}).get("kind", "error"),
+                "num": (info or {}).get("num"),
+                "code": (info or {}).get("code", "ERR"),
+                "title": (info or {}).get("title") or "FluidNC Controller Error",
+                "detail": (info or {}).get("detail") or fmt_msg,
+                "raw": raw_txt,
+                "message": fmt_msg,
+                "ts": time.strftime("%H:%M:%S"),
+            }
+            self._last_cnc_error = ev
+        if broadcast:
+            self._broadcast("cnc_error", dict(ev))
+            self._broadcast("status", self.get_status_snapshot(probe_if_idle=False))
+        return dict(ev)
+
     def _on_link_event(self, event_type: str, payload: Dict[str, Any]):
         enriched = {"machine_id": self.machine_id, **payload}
         if event_type == "console":
@@ -15733,6 +17189,14 @@ class CNCBridgeManager:
             if len(self._console_tail) > 60:
                 self._console_tail = self._console_tail[-60:]
             self._broadcast("console", enriched)
+        elif event_type == "cnc_error":
+            self.record_cnc_error(
+                payload.get("message") or payload.get("raw") or "",
+                via=payload.get("via", ""),
+                raw=payload.get("raw", ""),
+                suppress_if_abort_window=True,
+                broadcast=True,
+            )
         elif event_type == "probe":
             self._broadcast("probe", enriched)
         elif event_type == "status_tick":
@@ -15870,6 +17334,7 @@ class CNCBridgeManager:
             "firmware": self.firmware,
             "net_port": self.net_port,
             "capabilities": self._capabilities(),
+            "last_cnc_error": self.get_last_cnc_error(),
         }
         if link is not None:
             return {
@@ -15958,11 +17423,95 @@ class CNCBridgeManager:
             "console_tail": self._console_tail[-12:],
         }
 
+    def _send_raw_transport_cmd(
+        self,
+        cmd_clean: str,
+        upper_cmd: str,
+        is_raw_jog_cancel: bool,
+        link: Optional[Any],
+        timeout: float,
+        expect_probe: bool,
+    ) -> Tuple[bool, str, str]:
+        """Dispatch one command via active link or HTTP/Telnet fallback; return (ok, msg, via)."""
+        if link is not None:
+            ok, msg = link.send_command(cmd_clean, timeout=timeout, expect_probe=expect_probe)
+            return ok, msg, link.link_name
+
+        if self.firmware != "fluidnc" or self.transport_mode in ("usb", "tcp"):
+            snap = self.get_status_snapshot(probe_if_idle=False)
+            return False, snap.get("last_error") or f"{self.name} ({self.firmware}) not connected", self.transport_mode
+
+        if upper_cmd in ("JOG_CANCEL", "STOP_JOG"):
+            wire_bytes = b"\x85"
+            encoded = urllib.parse.quote_from_bytes(wire_bytes)
+        elif upper_cmd == "STOP_MOVE":
+            wire_bytes = b"!"
+            encoded = urllib.parse.quote_from_bytes(wire_bytes)
+        elif cmd_clean == "\x18":
+            wire_bytes = b"\x18"
+            encoded = urllib.parse.quote_from_bytes(wire_bytes)
+        elif cmd_clean in ("!", "~", "?"):
+            wire_bytes = cmd_clean.encode("latin-1")
+            encoded = urllib.parse.quote_from_bytes(wire_bytes)
+        else:
+            wire_bytes = (cmd_clean + "\n").encode("utf-8")
+            encoded = urllib.parse.quote(cmd_clean)
+
+        is_long = upper_cmd.startswith(("$H", "G28")) or "G38." in upper_cmd
+        eff_timeout = max(timeout, 90.0 if is_long else 8.0)
+        try:
+            url = f"http://{self.ip}/command?plain={encoded}"
+            req = urllib.request.Request(url, headers={"User-Agent": "PCBPanelizer/2.0"})
+            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace").strip()
+            if decode_fluidnc_error_or_alarm(body) is not None:
+                return False, format_fluidnc_error_message(body), "http"
+            return True, body or "ok", "http"
+        except Exception as http_err:
+            try:
+                with socket.create_connection((self.ip, 23), timeout=eff_timeout) as s:
+                    s.settimeout(eff_timeout)
+                    s.sendall(wire_bytes)
+                    if wire_bytes in (b"\x85", b"!", b"\x18", b"~"):
+                        return True, f"Sent realtime {repr(wire_bytes)} via Telnet", "telnet"
+                    buf = ""
+                    t0 = time.time()
+                    while time.time() - t0 < eff_timeout:
+                        chunk = s.recv(1024).decode("utf-8", errors="replace")
+                        if not chunk:
+                            break
+                        buf += chunk
+                        if decode_fluidnc_error_or_alarm(buf) is not None:
+                            return False, format_fluidnc_error_message(buf), "telnet"
+                        if "\nok" in buf or buf.strip().startswith("ok") or buf.rstrip().endswith("ok"):
+                            return True, buf.strip(), "telnet"
+                    if decode_fluidnc_error_or_alarm(buf) is not None:
+                        return False, format_fluidnc_error_message(buf), "telnet"
+                    return True, buf.strip() or "ok", "telnet"
+            except Exception as e:
+                return False, f"{e} (HTTP: {http_err})", "telnet"
+
+    @staticmethod
+    def _is_recoverable_lockout_for_home(msg: str) -> bool:
+        """True if homing rejection is due to Alarm:3 / Hold / error:8 / error:9 lock rather than limit/homing failure."""
+        low = (msg or "").lower()
+        # Never bypass hard limits (ALARM:1), homing failures (ALARM:6..9), door, or disabled homing (error:5)
+        if any(tok in low for tok in ("alarm:1", "alarm:2", "alarm:6", "alarm:7", "alarm:8", "alarm:9", "alarm:11", "error:5", "error:13")):
+            return False
+        return any(tok in low for tok in ("error:8", "error:9", "alarm:3", "locked", "not idle", "hold"))
+
     def send_command(self, ip: str, cmd: str, timeout: float = 5.0, expect_probe: bool = False) -> Tuple[bool, str]:
         if ip and ip.strip():
             self.ip = ip.strip()
         is_raw_jog_cancel = (cmd == "\x85")
         cmd_clean = "\x85" if is_raw_jog_cancel else (cmd or "").strip()
+        if cmd_clean and hasattr(self.ws_bridge, "_abort_flag"):
+            self.ws_bridge._abort_flag.clear()
+        if cmd_clean and hasattr(self.usb_bridge, "_abort_flag"):
+            self.usb_bridge._abort_flag.clear()
+        if cmd_clean and hasattr(self.tcp_bridge, "_abort_flag"):
+            self.tcp_bridge._abort_flag.clear()
+
         link = self._resolve_active_link()
         if link is None:
             if self.firmware == "klipper":
@@ -15979,53 +17528,63 @@ class CNCBridgeManager:
                 self.ws_bridge.connect(self.ip, timeout=2.0)
                 link = self._resolve_active_link()
 
-        if link is not None:
-            return link.send_command(cmd_clean, timeout=timeout, expect_probe=expect_probe)
-
-        if self.firmware != "fluidnc" or self.transport_mode in ("usb", "tcp"):
-            snap = self.get_status_snapshot(probe_if_idle=False)
-            return False, snap.get("last_error") or f"{self.name} ({self.firmware}) not connected"
-
         upper_cmd = cmd_clean.upper() if not is_raw_jog_cancel else "JOG_CANCEL"
-        if upper_cmd in ("JOG_CANCEL", "STOP_JOG"):
-            wire_bytes = b"\x85"
-            encoded = urllib.parse.quote_from_bytes(wire_bytes)
-        elif upper_cmd == "STOP_MOVE":
-            wire_bytes = b"!"
-            encoded = urllib.parse.quote_from_bytes(wire_bytes)
-        else:
-            wire_bytes = (cmd_clean + "\n").encode("utf-8")
-            encoded = urllib.parse.quote(cmd_clean)
+        is_homing_cmd = (
+            self.firmware in ("fluidnc", "grbl", "marlin")
+            and (upper_cmd.startswith("$H") or upper_cmd == "G28")
+        )
+        if is_homing_cmd and link is not None:
+            link._abort_flag.clear()
+            link.send_realtime("?")
+            st_low = (link.state or "").lower()
+            if st_low.startswith("hold"):
+                self._suppress_abort_alarm_until = time.time() + 1.2
+                with link._cmd_lock:
+                    link.send_realtime("\x18")
+                    time.sleep(0.45)
+                    link._drain_reply_q()
+                link.send_realtime("?")
 
-        # HTTP /command?plain=... then Telnet :23 fallback
-        is_long = upper_cmd.startswith("$H") or "G38." in upper_cmd
-        eff_timeout = max(timeout, 45.0 if is_long else 5.0)
-        try:
-            url = f"http://{self.ip}/command?plain={encoded}"
-            req = urllib.request.Request(url, headers={"User-Agent": "PCBPanelizer/2.0"})
-            with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
-                return True, resp.read().decode("utf-8", errors="replace").strip()
-        except Exception:
-            try:
-                with socket.create_connection((self.ip, 23), timeout=eff_timeout) as s:
-                    s.settimeout(eff_timeout)
-                    s.sendall(wire_bytes)
-                    if wire_bytes in (b"\x85", b"!"):
-                        return True, f"Sent {'Jog Cancel (0x85)' if wire_bytes == b'\x85' else 'Feed Hold (!)'} via Telnet"
-                    buf = ""
-                    t0 = time.time()
-                    while time.time() - t0 < eff_timeout:
-                        chunk = s.recv(1024).decode("utf-8", errors="replace")
-                        if not chunk:
-                            break
-                        buf += chunk
-                        if "ok" in buf or "error:" in buf or "ALARM:" in buf:
-                            break
-                    if "error:" in buf or "ALARM:" in buf:
-                        return False, buf.strip()
-                    return True, buf.strip() or "ok"
-            except Exception as e:
-                return False, str(e)
+        ok, msg, via = self._send_raw_transport_cmd(
+            cmd_clean=cmd_clean,
+            upper_cmd=upper_cmd,
+            is_raw_jog_cancel=is_raw_jog_cancel,
+            link=link,
+            timeout=timeout,
+            expect_probe=expect_probe,
+        )
+
+        # If homing right after an interrupted stream/stop hits a stale Alarm/Hold lock,
+        # clear Hold (\x18) or Alarm lock ($X) once automatically and retry homing.
+        if not ok and is_homing_cmd and self._is_recoverable_lockout_for_home(msg):
+            link = self._resolve_active_link()
+            cur_state = (link.state if link is not None else "").lower()
+            if cur_state.startswith("hold") and link is not None:
+                self._suppress_abort_alarm_until = time.time() + 1.2
+                with link._cmd_lock:
+                    link.send_realtime("\x18")
+                    time.sleep(0.45)
+                    link._drain_reply_q()
+            self._send_raw_transport_cmd("$X", "$X", False, link, 3.0, False)
+            time.sleep(0.15)
+            ok, msg, via = self._send_raw_transport_cmd(
+                cmd_clean=cmd_clean,
+                upper_cmd=upper_cmd,
+                is_raw_jog_cancel=False,
+                link=link,
+                timeout=timeout,
+                expect_probe=expect_probe,
+            )
+
+        if ok:
+            if upper_cmd in ("$X", "M999", "FIRMWARE_RESTART", "G28") or upper_cmd.startswith("$H"):
+                self.clear_cnc_error(broadcast=True)
+            return True, msg
+
+        fmt_err = format_fluidnc_error_message(msg)
+        if cmd_clean != "?":
+            self.record_cnc_error(fmt_err, cmd=cmd_clean, via=via, raw=msg, suppress_if_abort_window=False, broadcast=True)
+        return False, fmt_err
 
     def get_stream_snapshot(self) -> Dict[str, Any]:
         with self._stream_lock:
@@ -16129,10 +17688,16 @@ class CNCBridgeManager:
         parsed_lines = safe_prefix + parsed_lines
 
         ev = threading.Event()
+        self._hm_abort_ev.clear()
+        for lnk in (self.ws_bridge, self.usb_bridge, self.tcp_bridge):
+            if hasattr(lnk, "_abort_flag"):
+                lnk._abort_flag.clear()
         with self._stream_lock:
             if self._stream_session.get("active") and self._stream_session.get("event"):
                 self._stream_session["abort"] = True
                 self._stream_session["event"].set()
+                if link is not None and hasattr(link, "abort_pending"):
+                    link.abort_pending("Superseded by new stream session")
             self._stream_session.update({
                 "active": True,
                 "state": "running",
@@ -16156,7 +17721,8 @@ class CNCBridgeManager:
             try:
                 if link is None:
                     telnet_sock = socket.create_connection((self.ip, 23), timeout=15.0)
-                    telnet_sock.settimeout(20.0)
+                    telnet_sock.settimeout(0.25)
+                    self._stream_telnet_sock = telnet_sock
 
                 def _send_one(line_cmd: str) -> Tuple[bool, str]:
                     if link is not None:
@@ -16166,12 +17732,18 @@ class CNCBridgeManager:
                     buf = ""
                     t0 = time.time()
                     while time.time() - t0 < 120.0:
-                        chunk = telnet_sock.recv(1024).decode("utf-8", errors="replace")
+                        with self._stream_lock:
+                            if self._stream_session["abort"]:
+                                return False, "Stream aborted by operator"
+                        try:
+                            chunk = telnet_sock.recv(1024).decode("utf-8", errors="replace")
+                        except socket.timeout:
+                            continue
                         if not chunk:
                             break
                         buf += chunk
-                        if "error:" in buf or "ALARM:" in buf:
-                            return False, buf.strip()
+                        if decode_fluidnc_error_or_alarm(buf) is not None:
+                            return False, format_fluidnc_error_message(buf)
                         if "ok" in buf:
                             return True, buf.strip()
                     return False, "Telnet timeout waiting for ok"
@@ -16189,10 +17761,13 @@ class CNCBridgeManager:
                         ok_sync, sync_reply = _send_one("G4 P0")
                         if not ok_sync:
                             with self._stream_lock:
-                                if not self._stream_session["abort"]:
+                                was_aborted = self._stream_session["abort"]
+                                if not was_aborted:
                                     self._stream_session["state"] = "error"
                                     self._stream_session["message"] = f"Error before line {idx+1} ({cmd}): {sync_reply}"
                                 self._stream_session["active"] = False
+                            if not was_aborted:
+                                self.record_cnc_error(sync_reply, cmd=cmd, via=via, raw=sync_reply)
                             self._broadcast("stream", self.get_stream_snapshot())
                             return
 
@@ -16222,10 +17797,13 @@ class CNCBridgeManager:
                     ok, reply = _send_one(cmd)
                     if not ok:
                         with self._stream_lock:
-                            if not self._stream_session["abort"]:
+                            was_aborted = self._stream_session["abort"]
+                            if not was_aborted:
                                 self._stream_session["state"] = "error"
                                 self._stream_session["message"] = f"Error at line {idx+1} ({cmd}): {reply}"
                             self._stream_session["active"] = False
+                        if not was_aborted:
+                            self.record_cnc_error(reply, cmd=cmd, via=via, raw=reply)
                         self._broadcast("stream", self.get_stream_snapshot())
                         return
 
@@ -16244,11 +17822,16 @@ class CNCBridgeManager:
                 self._broadcast("stream", self.get_stream_snapshot())
             except Exception as e:
                 with self._stream_lock:
-                    self._stream_session["state"] = "error"
-                    self._stream_session["message"] = f"Stream error: {e}"
+                    was_aborted = self._stream_session["abort"]
+                    if not was_aborted:
+                        self._stream_session["state"] = "error"
+                        self._stream_session["message"] = f"Stream error: {e}"
                     self._stream_session["active"] = False
+                if not was_aborted:
+                    self.record_cnc_error(f"Stream error: {e}", via=via, raw=str(e))
                 self._broadcast("stream", self.get_stream_snapshot())
             finally:
+                self._stream_telnet_sock = None
                 if telnet_sock:
                     try:
                         telnet_sock.close()
@@ -16287,27 +17870,104 @@ class CNCBridgeManager:
                 snap = self.get_stream_snapshot()
 
         if is_stop:
-            link = self._resolve_active_link()
-            if link is not None:
-                link.send_realtime("!")
-                time.sleep(0.03)
-                link.send_realtime("\x18")
-                time.sleep(0.12)
+            is_operator_stop = act in ("abort", "stop")
+            if is_operator_stop:
+                # Suppress expected ALARM:3 caused by Ctrl-X during motion while we unlock cleanly
+                self._suppress_abort_alarm_until = time.time() + 1.8
+            self._hm_abort_ev.set()
+            for lnk in (self.ws_bridge, self.usb_bridge, self.tcp_bridge):
+                if lnk.connected and hasattr(lnk, "abort_pending"):
+                    lnk.abort_pending("E-STOP triggered" if act == "estop" else "Stream stopped by operator")
+            if self._stream_telnet_sock is not None:
                 try:
-                    link._write_raw(b"M5\nS0\n")
+                    self._stream_telnet_sock.close()
                 except Exception:
                     pass
-                return {"success": True, "action": act, "message": "E-Stop / Reset (0x18) + Spindle OFF (M5) sent"}
-            self.send_command(target_ip, "!")
-            ok, msg = self.send_command(target_ip, "\x18")
-            self.send_command(target_ip, "M5")
-            return {"success": ok, "action": act, "message": msg}
+                self._stream_telnet_sock = None
+
+            link = self._resolve_active_link()
+            final_msg = "E-Stop / Reset (0x18) sent"
+            if link is not None:
+                # Wait briefly for any interrupted stream command to exit _cmd_lock cleanly
+                acquired = link._cmd_lock.acquire(timeout=1.5)
+                try:
+                    link.send_realtime("!")
+                    time.sleep(0.06)
+                    link.send_realtime("\x18")
+                    time.sleep(0.45)
+                    link._drain_reply_q()
+                finally:
+                    for lnk in (self.ws_bridge, self.usb_bridge, self.tcp_bridge):
+                        if hasattr(lnk, "_abort_flag"):
+                            lnk._abort_flag.clear()
+                    if acquired:
+                        link._cmd_lock.release()
+
+                # If ESP32 WebSocket reset-dropped on 0x18, reconnect immediately before state cleanup
+                if not link.connected and self.firmware == "fluidnc" and self.transport_mode in ("ws", "auto"):
+                    for attempt in range(2):
+                        ok_rc, _ = self.ws_bridge.connect(target_ip, timeout=2.5)
+                        if ok_rc:
+                            break
+                        if attempt == 0:
+                            time.sleep(0.3)
+                    link = self._resolve_active_link()
+
+                if link is not None and link.connected:
+                    link.send_realtime("?")
+                    st_low = (link.state or "").lower()
+                    if st_low.startswith("hold"):
+                        acq2 = link._cmd_lock.acquire(timeout=1.0)
+                        try:
+                            link.send_realtime("\x18")
+                            time.sleep(0.45)
+                            link._drain_reply_q()
+                        finally:
+                            if acq2:
+                                link._cmd_lock.release()
+                        link.send_realtime("?")
+                        st_low = (link.state or "").lower()
+
+                    if is_operator_stop:
+                        if st_low.startswith("alarm"):
+                            link.send_command("$X", timeout=3.0)
+                            time.sleep(0.1)
+                            link.send_realtime("?")
+                            st_low = (link.state or "").lower()
+                        if not st_low.startswith(("alarm", "hold", "door")):
+                            link.send_command("M5", timeout=2.0)
+                            self.clear_cnc_error(broadcast=False)
+                        final_msg = f"Stream stopped cleanly ({link.state or 'Ready'}) — M5 Spindle OFF, ready to Home ($H)"
+                    else:
+                        if not st_low.startswith(("alarm", "hold", "door")):
+                            link.send_command("M5", timeout=2.0)
+                        final_msg = f"E-STOP / Reset (0x18) sent ({link.state or 'Halted'})"
+            else:
+                self._send_raw_transport_cmd("!", "!", False, None, 2.0, False)
+                time.sleep(0.06)
+                self._send_raw_transport_cmd("\x18", "\x18", False, None, 2.0, False)
+                time.sleep(0.45)
+                if is_operator_stop:
+                    ok_st, st_line = _http_probe_fluidnc(target_ip, timeout=1.5)
+                    st_low = (parse_fluidnc_status_line(st_line, ip=target_ip).get("state", "") if ok_st else "").lower()
+                    if st_low.startswith("alarm"):
+                        self._send_raw_transport_cmd("$X", "$X", False, None, 3.0, False)
+                        time.sleep(0.1)
+                    self._send_raw_transport_cmd("M5", "M5", False, None, 2.0, False)
+                    final_msg = "Stream stopped cleanly (HTTP/Telnet) — Ctrl-X + $X + M5 sent"
+                else:
+                    final_msg = "E-STOP / Reset (0x18) sent (HTTP/Telnet)"
+
+            bridge_snap = self.get_status_snapshot(probe_if_idle=(link is None))
+            self._broadcast("status", bridge_snap)
+            return {"success": True, "action": act, "message": final_msg, "stream": snap, "bridge": bridge_snap}
 
         if active:
             return {"success": True, "action": act, "stream": snap}
         cmd = "~"
         ok, msg = self.send_command(target_ip, cmd)
-        return {"success": ok, "action": act, "message": msg, "stream": snap}
+        bridge_snap = self.get_status_snapshot(probe_if_idle=False)
+        return {"success": ok, "action": act, "message": msg, "stream": snap, "bridge": bridge_snap}
 
 
     def upload_gcode(self, filename: str, content: bytes, target: str = "sd", timeout: float = 15.0) -> Tuple[bool, str]:
@@ -16512,6 +18172,11 @@ def _parse_macro_config_yaml(yaml_path: str) -> Dict[str, Any]:
 def load_macros_catalog(macros_dir: str = "macros") -> Dict[str, Any]:
     """Scan macros/ folder for .gcode/.nc files and merge metadata from macro_config.yaml."""
     os.makedirs(macros_dir, exist_ok=True)
+    if not os.path.isfile(os.path.join(macros_dir, "pcb_z_zero_conductive.gcode")):
+        try:
+            _sync_z_zero_macros(load_ui_config(), macros_dir=macros_dir)
+        except Exception:
+            pass
     cfg = _parse_macro_config_yaml(os.path.join(macros_dir, "macro_config.yaml"))
     meta_by_file = {m.get("file"): m for m in cfg.get("macros", []) if m.get("file")}
     macros: List[Dict[str, Any]] = []
@@ -17331,13 +18996,13 @@ def scan_bed_heightmap(
     return (len(valid_zs) >= 2 and not aborted), result
 
 
-def _normalize_bed_mesh_custom_preset(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+def _normalize_bed_mesh_custom_preset(raw: Optional[Dict[str, Any]], expand_limits: bool = False) -> Dict[str, Any]:
     """Normalize the single editable bed mesh custom preset and its upper/safety limits."""
     r = raw if isinstance(raw, dict) else {}
 
-    def _f(key: str, default: float, lo: float, hi: float) -> float:
+    def _f(key: str, default: float, lo: float, hi: float, ndigits: int = 3) -> float:
         try:
-            return round(max(lo, min(hi, float(r.get(key, default)))), 3)
+            return round(max(lo, min(hi, float(r.get(key, default)))), ndigits)
         except (TypeError, ValueError):
             return default
 
@@ -17352,6 +19017,20 @@ def _normalize_bed_mesh_custom_preset(raw: Optional[Dict[str, Any]]) -> Dict[str
     max_search = _f("max_search_depth_mm", 45.0, 3.0, 120.0)
     min_probe_z = _f("min_probe_z", -10.0, -50.0, -0.5)
     max_feed = _f("max_feed", 300.0, 10.0, 1000.0)
+
+    raw_nx = _i("nx", 5, 2, 60)
+    raw_ny = _i("ny", 4, 2, 60)
+    raw_probe_z = _f("probe_min_z", -3.0, -50.0, 0.0)
+    raw_search = _f("search_depth_mm", 30.0, 3.0, 120.0)
+    raw_feed = _f("feed", 60.0, 5.0, 1000.0)
+    raw_fine = _f("fine_feed", 25.0, 5.0, 1000.0)
+
+    if expand_limits:
+        max_nx = max(max_nx, raw_nx)
+        max_ny = max(max_ny, raw_ny)
+        max_search = max(max_search, raw_search)
+        min_probe_z = min(min_probe_z, raw_probe_z)
+        max_feed = max(max_feed, raw_feed, raw_fine)
 
     x_min = _f("x_min", 20.0, 0.0, 500.0)
     x_max = _f("x_max", 185.0, 1.0, 500.0)
@@ -17370,23 +19049,27 @@ def _normalize_bed_mesh_custom_preset(raw: Optional[Dict[str, Any]]) -> Dict[str
         "y_max": y_max,
         "offset_x": _f("offset_x", 0.0, -250.0, 250.0),
         "offset_y": _f("offset_y", 0.0, -250.0, 250.0),
-        "nx": _i("nx", 5, 2, max_nx),
-        "ny": _i("ny", 4, 2, max_ny),
+        "nx": min(max_nx, raw_nx),
+        "ny": min(max_ny, raw_ny),
         "max_nx": max_nx,
         "max_ny": max_ny,
-        "probe_min_z": _f("probe_min_z", -3.0, min_probe_z, 0.0),
+        "probe_min_z": max(min_probe_z, raw_probe_z),
         "min_probe_z": min_probe_z,
-        "search_depth_mm": _f("search_depth_mm", 30.0, 3.0, max_search),
+        "search_depth_mm": min(max_search, raw_search),
         "max_search_depth_mm": max_search,
-        "feed": _f("feed", 60.0, 5.0, max_feed),
+        "feed": min(max_feed, raw_feed),
         "max_feed": max_feed,
         "hop_z": _f("hop_z", 2.0, 0.5, 10.0),
-        "fine_feed": _f("fine_feed", 25.0, 5.0, max_feed),
+        "fine_feed": min(max_feed, raw_fine),
         "retract_mm": _f("retract_mm", 0.6, 0.1, 5.0),
         "probe_method": "switch" if pm == "switch" else "conductive",
         "double_tap": bool(r.get("double_tap", True)),
         "zero_on_first": bool(r.get("zero_on_first", True)),
         "skip_homing": bool(r.get("skip_homing", True)),
+        "respect_holders": bool(r.get("respect_holders", True)),
+        "show_grid": bool(r.get("show_grid", True)),
+        "high_spot_boost_mm": _f("high_spot_boost_mm", 0.08, 0.0, 0.40, ndigits=4),
+        "z_offset_mm": _f("z_offset_mm", -0.02, -0.30, 0.20, ndigits=4),
         "updated_at": str(r.get("updated_at") or ""),
     }
 
@@ -17403,9 +19086,12 @@ def load_ui_config(cfg_path: str = "ui_config.json") -> Dict[str, Any]:
         "skip_workpiece_homing": True,
         "pcb_thickness_mm": 1.6,
         "z_switch_above_bed_mm": 5.5,
+        "hm_high_spot_boost_mm": 0.08,
+        "hm_z_offset_mm": -0.02,
         "cnc_transport": "auto",
         "cnc_serial_port": "auto",
         "cnc_baudrate": 115200,
+        "active_hm_preset": "safe_area",
         "bed_mesh_custom_preset": _normalize_bed_mesh_custom_preset({}),
     }
     if os.path.isfile(cfg_path):
@@ -17415,6 +19101,8 @@ def load_ui_config(cfg_path: str = "ui_config.json") -> Dict[str, Any]:
             default_ui.update(data)
         except Exception:
             pass
+    p_mode = str(default_ui.get("active_hm_preset") or "safe_area").strip().lower()
+    default_ui["active_hm_preset"] = p_mode if p_mode in ("safe_area", "fit_pcb", "fit_bed", "custom") else "safe_area"
     default_ui["bed_mesh_custom_preset"] = _normalize_bed_mesh_custom_preset(default_ui.get("bed_mesh_custom_preset"))
     return default_ui
 
@@ -17466,8 +19154,39 @@ def _render_switch_probe_macro(
     )
 
 
+def _render_conductive_z_zero_macro(cur: Dict[str, Any]) -> str:
+    """Render a 2-tap conductive copper G38.2 Z-zero calibration macro."""
+    cp = cur.get("bed_mesh_custom_preset") if isinstance(cur.get("bed_mesh_custom_preset"), dict) else {}
+    search_depth = round(max(15.0, min(60.0, float(cp.get("search_depth_mm", 30.0) or 30.0))), 3)
+    fast_feed = round(max(20.0, min(100.0, float(cp.get("feed", 60.0) or 60.0))), 1)
+    fine_feed = round(max(5.0, min(fast_feed, float(cp.get("fine_feed", 25.0) or 25.0))), 1)
+    raw_retract = float(cp.get("retract_mm", 1.5) or 1.5)
+    retract_mm = round(max(1.0, min(3.0, raw_retract if raw_retract >= 1.0 else 1.5)), 3)
+    fine_depth = round(retract_mm + 3.0, 3)
+    return (
+        "; === PCB Conductive Copper Z-Zero Calibration Macro (2-Tap G38.2) ===\n"
+        "; Electrical continuity method: Tool/Bit = GND, PCB Copper = Probe Trigger\n"
+        "; Probes bare copper at current XY and sets PCB top copper surface as G54 Z=0.000\n"
+        "G21 ; Millimeters\n"
+        "G90 ; Absolute positioning\n"
+        "M5 ; Ensure spindle is OFF before conductive probing\n"
+        "S0 ; Ensure spindle RPM is zero\n"
+        "G53 G0 Z10.000 ; Retract spindle to machine top safe Z\n"
+        "(MSG, Position XY over bare copper, clip Bit to GND & Copper to Probe, confirm Spindle OFF)\n"
+        "M0 (Verify XY over bare copper, GND+Probe clips connected, Spindle OFF)\n"
+        "G91 ; Incremental probing moves\n"
+        f"G38.2 Z-{search_depth:.3f} F{fast_feed:.1f} ; Fast conductive search until bit touches bare copper\n"
+        f"G0 Z{retract_mm:.3f} ; Back off clear of copper contact\n"
+        f"G38.2 Z-{fine_depth:.3f} F{fine_feed:.1f} ; Slow precision second tap\n"
+        "G90 ; Restore absolute positioning\n"
+        "G10 L20 P1 Z0.000 ; Set exact conductive copper touch surface as G54 Z=0.000\n"
+        "G53 G0 Z10.000 ; Retract safely to machine top Z (remove clips before milling!)\n"
+        "(MSG, Conductive Copper Z=0 complete! Remove alligator clips BEFORE starting spindle)\n"
+    )
+
+
 def _sync_z_zero_macros(cur: Dict[str, Any], macros_dir: str = "macros") -> None:
-    """Keep Bed Z-zero, PCB-mounted switch Z-zero, and PCB-thickness Z-zero macros synced."""
+    """Keep Bed Z-zero, PCB switch/thickness Z-zero, and Conductive copper Z-zero macros synced."""
     t_mm = float(cur.get("pcb_thickness_mm", 1.6))
     sw_mm = float(cur.get("z_switch_above_bed_mm", 5.5))
     pcb_sw_z = sw_mm - t_mm
@@ -17515,10 +19234,12 @@ def _sync_z_zero_macros(cur: Dict[str, Any], macros_dir: str = "macros") -> None
         "G53 G0 Z10.000 ; Retract safely to machine top safe Z\n"
         f"(MSG, PCB Top Z=0 calibrated for {t_mm:.3f}mm board)\n"
     )
+    conductive_macro = _render_conductive_z_zero_macro(cur)
     for fname, content in (
         ("z_tool_zero.gcode", bed_macro),
         ("pcb_z_zero_switch.gcode", pcb_switch_macro),
         ("pcb_z_zero_thickness.gcode", thickness_macro),
+        ("pcb_z_zero_conductive.gcode", conductive_macro),
     ):
         with open(os.path.join(macros_dir, fname), "w", encoding="utf-8") as mf:
             mf.write(content)
@@ -17528,13 +19249,23 @@ def save_ui_config(updates: Dict[str, Any], cfg_path: str = "ui_config.json") ->
     cur = load_ui_config(cfg_path)
     for k in ("touch_probe_enabled", "show_macros_in_dispatch", "enable_homing_btn",
               "enable_unlock_btn", "enable_zero_work_btn", "enable_pcb_z_offset",
-              "enable_heightmap_leveling"):
+              "enable_heightmap_leveling", "skip_workpiece_homing"):
         if k in updates:
             cur[k] = bool(updates[k])
     if "pcb_thickness_mm" in updates:
         cur["pcb_thickness_mm"] = round(float(updates["pcb_thickness_mm"]), 3)
     if "z_switch_above_bed_mm" in updates:
         cur["z_switch_above_bed_mm"] = round(float(updates["z_switch_above_bed_mm"]), 3)
+    if "hm_high_spot_boost_mm" in updates:
+        try:
+            cur["hm_high_spot_boost_mm"] = round(max(0.0, min(0.40, float(updates["hm_high_spot_boost_mm"]))), 4)
+        except (TypeError, ValueError):
+            pass
+    if "hm_z_offset_mm" in updates:
+        try:
+            cur["hm_z_offset_mm"] = round(max(-0.30, min(0.20, float(updates["hm_z_offset_mm"]))), 4)
+        except (TypeError, ValueError):
+            pass
     if "cnc_transport" in updates:
         t = str(updates["cnc_transport"]).lower().strip()
         if t in ("auto", "ws", "usb", "telnet"):
@@ -17543,11 +19274,15 @@ def save_ui_config(updates: Dict[str, Any], cfg_path: str = "ui_config.json") ->
         cur["cnc_serial_port"] = str(updates["cnc_serial_port"]).strip() or "auto"
     if "cnc_baudrate" in updates:
         cur["cnc_baudrate"] = int(updates["cnc_baudrate"])
+    if "active_hm_preset" in updates:
+        p_mode = str(updates.get("active_hm_preset") or "").strip().lower()
+        if p_mode in ("safe_area", "fit_pcb", "fit_bed", "custom"):
+            cur["active_hm_preset"] = p_mode
     if "bed_mesh_custom_preset" in updates and isinstance(updates["bed_mesh_custom_preset"], dict):
         merged = dict(cur.get("bed_mesh_custom_preset") or {})
         merged.update(updates["bed_mesh_custom_preset"])
         merged["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S+05:30")
-        cur["bed_mesh_custom_preset"] = _normalize_bed_mesh_custom_preset(merged)
+        cur["bed_mesh_custom_preset"] = _normalize_bed_mesh_custom_preset(merged, expand_limits=True)
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cur, f, indent=2)
     _sync_z_zero_macros(cur)
@@ -17738,7 +19473,7 @@ def should_skip_heightmap_for_file(filename: str, is_macro: bool = False) -> boo
         return True
     if fname in (
         "edge_4pt_align.gcode", "z_tool_zero.gcode", "bed_height_scan.gcode",
-        "pcb_z_zero_thickness.gcode", "pcb_z_zero_switch.gcode", "change_tool.gcode",
+        "pcb_z_zero_thickness.gcode", "pcb_z_zero_switch.gcode", "pcb_z_zero_conductive.gcode", "change_tool.gcode",
     ):
         return True
     if "_Step0P_" in fname or "_Step0V_" in fname or "_Step2_" in fname or "Silkscreen_TODO" in fname:
@@ -17746,8 +19481,35 @@ def should_skip_heightmap_for_file(filename: str, is_macro: bool = False) -> boo
     return False
 
 
+def _fit_heightmap_plane(pts_xy: List[Tuple[float, float, float]]) -> Tuple[float, float, float]:
+    """Fit global plane dz ≈ a*x + b*y + c across probed points via ridge-guarded least squares."""
+    n = len(pts_xy)
+    if n < 2:
+        return 0.0, 0.0, (pts_xy[0][2] if n == 1 else 0.0)
+    mx = sum(p[0] for p in pts_xy) / n
+    my = sum(p[1] for p in pts_xy) / n
+    mz = sum(p[2] for p in pts_xy) / n
+    sxx = sum((p[0] - mx) ** 2 for p in pts_xy)
+    syy = sum((p[1] - my) ** 2 for p in pts_xy)
+    sxy = sum((p[0] - mx) * (p[1] - my) for p in pts_xy)
+    sxz = sum((p[0] - mx) * (p[2] - mz) for p in pts_xy)
+    syz = sum((p[1] - my) * (p[2] - mz) for p in pts_xy)
+    det = sxx * syy - sxy * sxy
+    if det > 1e-6:
+        a = (syy * sxz - sxy * syz) / det
+        b = (sxx * syz - sxy * sxz) / det
+    else:
+        a = (sxz / sxx) if sxx > 1e-6 else 0.0
+        b = (syz / syy) if syy > 1e-6 else 0.0
+    c = mz - a * mx - b * my
+    return a, b, c
+
+
 def _build_heightmap_interpolator(hm_data: Optional[Dict[str, Any]]):
-    """Build a continuous hybrid Bilinear (border-clamped) + IDW surface offset evaluator f(qx, qy) -> dz_mm."""
+    """
+    Build a continuous hybrid Bilinear + IDW surface offset evaluator f(qx, qy) -> dz_mm
+    that extrapolates outer sheet edges smoothly along the measured local + global copper slope.
+    """
     if not hm_data:
         return None
     raw_pts = [p for p in hm_data.get("points", []) if not p.get("skipped")]
@@ -17774,6 +19536,13 @@ def _build_heightmap_interpolator(hm_data: Optional[Dict[str, Any]]):
 
     xs = sorted(xs_set)
     ys = sorted(ys_set)
+    plane_a, plane_b, _ = _fit_heightmap_plane(pts_xy)
+    dz_min_all = min(p[2] for p in pts_xy)
+    dz_max_all = max(p[2] for p in pts_xy)
+    span_x = (xs[-1] - xs[0]) if len(xs) >= 2 else 0.0
+    span_y = (ys[-1] - ys[0]) if len(ys) >= 2 else 0.0
+    inward_hx = min(max(5.0, span_x * 0.25), span_x) if span_x > 1e-6 else 0.0
+    inward_hy = min(max(5.0, span_y * 0.25), span_y) if span_y > 1e-6 else 0.0
 
     def _find_bracket(vals: List[float], v: float) -> Optional[int]:
         if len(vals) < 2:
@@ -17787,10 +19556,7 @@ def _build_heightmap_interpolator(hm_data: Optional[Dict[str, Any]]):
                 return idx
         return None
 
-    def _interp_dz(qx: float, qy: float) -> float:
-        # Clamp query onto scanned boundary box so outer traces transition cleanly without IDW steps
-        cx = min(max(float(qx), xs[0]), xs[-1])
-        cy = min(max(float(qy), ys[0]), ys[-1])
+    def _eval_inside(cx: float, cy: float) -> float:
         ix = _find_bracket(xs, cx)
         iy = _find_bracket(ys, cy)
         if ix is not None and iy is not None:
@@ -17822,6 +19588,47 @@ def _build_heightmap_interpolator(hm_data: Optional[Dict[str, Any]]):
             den += w
         return (num / den) if den > 0 else 0.0
 
+    def _interp_dz(qx: float, qy: float) -> float:
+        fx = float(qx)
+        fy = float(qy)
+        cx = min(max(fx, xs[0]), xs[-1])
+        cy = min(max(fy, ys[0]), ys[-1])
+        base_dz = _eval_inside(cx, cy)
+        dx_out = fx - cx
+        dy_out = fy - cy
+        if abs(dx_out) < 1e-9 and abs(dy_out) < 1e-9:
+            return base_dz
+
+        # Extrapolate past outer scanned borders along blended local edge slope + sheet plane tilt
+        slope_x = 0.0
+        if abs(dx_out) >= 1e-9:
+            if inward_hx > 1e-6:
+                if dx_out < 0.0:
+                    x_in = min(xs[-1], xs[0] + inward_hx)
+                    slope_loc_x = (_eval_inside(x_in, cy) - base_dz) / (x_in - xs[0])
+                else:
+                    x_in = max(xs[0], xs[-1] - inward_hx)
+                    slope_loc_x = (base_dz - _eval_inside(x_in, cy)) / (xs[-1] - x_in)
+                slope_x = 0.70 * slope_loc_x + 0.30 * plane_a
+            else:
+                slope_x = plane_a
+
+        slope_y = 0.0
+        if abs(dy_out) >= 1e-9:
+            if inward_hy > 1e-6:
+                if dy_out < 0.0:
+                    y_in = min(ys[-1], ys[0] + inward_hy)
+                    slope_loc_y = (_eval_inside(cx, y_in) - base_dz) / (y_in - ys[0])
+                else:
+                    y_in = max(ys[0], ys[-1] - inward_hy)
+                    slope_loc_y = (base_dz - _eval_inside(cx, y_in)) / (ys[-1] - y_in)
+                slope_y = 0.70 * slope_loc_y + 0.30 * plane_b
+            else:
+                slope_y = plane_b
+
+        extrap = base_dz + dx_out * slope_x + dy_out * slope_y
+        return max(dz_min_all - 1.25, min(dz_max_all + 1.25, extrap))
+
     return _interp_dz
 
 
@@ -17832,13 +19639,39 @@ def transform_gcode_with_heightmap(
     apply_alignment: bool = True,
     source_filename: str = "",
     segment_len_mm: float = 2.0,
+    high_spot_boost_mm: Optional[float] = None,
+    z_offset_mm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Generate mesh-leveled G-code from flat G-code + bed heightmap data.
     Subdivides long G1/G2/G3 cutting paths into `<= segment_len_mm` segments and applies
-    border-continuous bilinear (+ IDW fallback) Z surface compensation while guarding against
-    double-leveling and low-retract peck collisions on positive-warped copper zones.
+    border-continuous bilinear (+ IDW fallback) Z surface compensation with optional
+    positive-warp bow flex compensation (`high_spot_boost_mm`) and Z trim (`z_offset_mm`).
     """
+    ui_cfg_hm = load_ui_config() if (high_spot_boost_mm is None or z_offset_mm is None) else {}
+    boost_mm = max(
+        0.0,
+        min(
+            0.40,
+            float(
+                ui_cfg_hm.get("hm_high_spot_boost_mm", 0.08)
+                if high_spot_boost_mm is None
+                else high_spot_boost_mm
+            ),
+        ),
+    )
+    z_trim_mm = max(
+        -0.30,
+        min(
+            0.20,
+            float(
+                ui_cfg_hm.get("hm_z_offset_mm", -0.02)
+                if z_offset_mm is None
+                else z_offset_mm
+            ),
+        ),
+    )
+
     flat_sha256 = hashlib.sha256((gcode_text or "").encode("utf-8", "replace")).hexdigest()[:16]
     if "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===" in (gcode_text or ""):
         raw_lines = gcode_text.splitlines()
@@ -17859,6 +19692,8 @@ def transform_gcode_with_heightmap(
                 "z_offset_avg_mm": 0.0,
                 "flat_z_min_mm": 0.0,
                 "leveled_z_min_mm": 0.0,
+                "hm_high_spot_boost_mm": round(boost_mm, 4),
+                "hm_z_offset_mm": round(z_trim_mm, 4),
                 "alignment_applied": False,
             },
         }
@@ -17883,9 +19718,25 @@ def transform_gcode_with_heightmap(
                 "z_offset_avg_mm": 0.0,
                 "flat_z_min_mm": 0.0,
                 "leveled_z_min_mm": 0.0,
+                "hm_high_spot_boost_mm": round(boost_mm, 4),
+                "hm_z_offset_mm": round(z_trim_mm, 4),
                 "alignment_applied": bool(apply_alignment and alignment_data and alignment_data.get("enabled")),
             },
         }
+
+    raw_hm_pts = [p for p in (hm_data or {}).get("points", []) if not p.get("skipped")]
+    dz_vals = [float(p["dz"]) for p in raw_hm_pts if p.get("dz") is not None]
+    pos_ref_dz = max(0.25, max([v for v in dz_vals if v > 0.0], default=0.0))
+
+    def _effective_cut_dz(qx: float, qy: float) -> Tuple[float, float]:
+        raw_dz = interp_fn(qx, qy)
+        flex_drop = (
+            boost_mm * min(1.0, max(0.0, raw_dz) / pos_ref_dz)
+            if (boost_mm > 0.0 and raw_dz > 0.0)
+            else 0.0
+        )
+        eff_dz = raw_dz - flex_drop + z_trim_mm
+        return eff_dz, raw_dz
 
     cur_x, cur_y, cur_z = 0.0, 0.0, 5.0
     is_abs = True
@@ -17979,7 +19830,7 @@ def transform_gcode_with_heightmap(
                     sx = nx if s_idx == n_steps else (cx + r * math.cos(ang))
                     sy = ny if s_idx == n_steps else (cy + r * math.sin(ang))
                     sz_base = cur_z + (nz - cur_z) * t
-                    dz = interp_fn(sx, sy)
+                    dz, _ = _effective_cut_dz(sx, sy)
                     adj_z = sz_base + dz
                     dz_samples.append(dz)
                     flat_cut_zs.append(sz_base)
@@ -17995,7 +19846,7 @@ def transform_gcode_with_heightmap(
                 out_lines.append(raw)
                 cur_x, cur_y, cur_z = nx, ny, nz
                 continue
-            dz = interp_fn(nx, ny)
+            dz, _ = _effective_cut_dz(nx, ny)
             adj_z = nz + dz
             dz_samples.append(dz)
             flat_cut_zs.append(nz)
@@ -18016,7 +19867,7 @@ def transform_gcode_with_heightmap(
             sx = nx if s_idx == n_steps else (cur_x + (nx - cur_x) * t)
             sy = ny if s_idx == n_steps else (cur_y + (ny - cur_y) * t)
             sz_base = cur_z + (nz - cur_z) * t
-            dz = interp_fn(sx, sy)
+            dz, _ = _effective_cut_dz(sx, sy)
             adj_z = sz_base + dz
             dz_samples.append(dz)
             flat_cut_zs.append(sz_base)
@@ -18030,7 +19881,7 @@ def transform_gcode_with_heightmap(
         "; === KiBlocks Mesh-Bed Height-Map Leveled G-Code ===",
         f"; Source Flat G-Code : {source_filename or 'step.gcode'}",
         f"; Height-Map Mesh ID : {hm_id} ({hm_data.get('nx', 0)}x{hm_data.get('ny', 0)} grid, range {hm_data.get('range_mm', 0.0)} mm)",
-        f"; Segmented Paths <= {seg_step:.1f}mm | Z Delta [{min(dz_samples) if dz_samples else 0.0:+.4f} .. {max(dz_samples) if dz_samples else 0.0:+.4f}] mm",
+        f"; Segmented Paths <= {seg_step:.1f}mm | Z Delta [{min(dz_samples) if dz_samples else 0.0:+.4f} .. {max(dz_samples) if dz_samples else 0.0:+.4f}] mm | FlexBoost {boost_mm:.2f}mm Trim {z_trim_mm:+.2f}mm",
     ]
     leveled_text = "\n".join(hdr + out_lines) + "\n"
     return {
@@ -18049,6 +19900,8 @@ def transform_gcode_with_heightmap(
             "z_offset_avg_mm": round(sum(dz_samples) / len(dz_samples), 4) if dz_samples else 0.0,
             "flat_z_min_mm": round(min(flat_cut_zs), 4) if flat_cut_zs else 0.0,
             "leveled_z_min_mm": round(min(leveled_cut_zs), 4) if leveled_cut_zs else 0.0,
+            "hm_high_spot_boost_mm": round(boost_mm, 4),
+            "hm_z_offset_mm": round(z_trim_mm, 4),
             "alignment_applied": bool(apply_alignment and alignment_data and alignment_data.get("enabled")),
         },
     }
@@ -18654,6 +20507,28 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(json.dumps({"success": True, "scan_state": snap}).encode("utf-8"))
             return
 
+        if parsed.path == "/api/gcode/relevel_all":
+            try:
+                hm = load_saved_heightmap()
+                if not hm or _build_heightmap_interpolator(hm) is None:
+                    self.send_response(400)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"success": False, "needs_scan": True, "error": "No valid Bed Height-Map found. Scan Bed first."}).encode("utf-8"))
+                    return
+                re_cnt = relevel_gcode_directory("manufacture_gcode", "manufacture_gcode_leveled", hm, alignment_data=load_board_alignment())
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": True, "re_leveled_count": re_cnt, "heightmap_id": hm.get("heightmap_id", "")}).encode("utf-8"))
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
+
         if parsed.path == "/api/gcode/apply_heightmap":
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
@@ -18680,6 +20555,8 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                     apply_alignment=bool(req_data.get("apply_alignment", True)),
                     source_filename=fname,
                     segment_len_mm=float(req_data.get("segment_len_mm", 2.0)),
+                    high_spot_boost_mm=(float(req_data["high_spot_boost_mm"]) if req_data.get("high_spot_boost_mm") is not None else None),
+                    z_offset_mm=(float(req_data["z_offset_mm"]) if req_data.get("z_offset_mm") is not None else None),
                 )
                 os.makedirs("manufacture_gcode_leveled", exist_ok=True)
                 lev_p = os.path.join("manufacture_gcode_leveled", fname)
@@ -18751,11 +20628,43 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 ip = req_data.get("ip", "192.168.8.109").strip() or "192.168.8.109"
                 cmd = req_data.get("cmd", "?").strip()
-                ok, msg = send_fluidnc_plain_cmd(ip, cmd)
+                mid = req_data.get("machine_id")
+                br = _pick_bridge(machine_id=mid, ip=ip)
+                ok, msg = send_fluidnc_plain_cmd(ip, cmd, machine_id=br.machine_id)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
-                self.wfile.write(json.dumps({"success": ok, "message": msg}).encode("utf-8"))
+                self.wfile.write(json.dumps({
+                    "success": ok,
+                    "message": msg,
+                    "error": None if ok else msg,
+                    "cnc_error": br.get_last_cnc_error(),
+                    "bridge": br.get_status_snapshot(probe_if_idle=False),
+                    "machine_id": br.machine_id,
+                }).encode("utf-8"))
+                return
+            except Exception as e:
+                self.send_response(500)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"success": False, "error": str(e)}).encode("utf-8"))
+                return
+
+        if parsed.path == "/api/fluidnc_error_clear":
+            try:
+                content_length = int(self.headers.get("Content-Length", 0))
+                req_data = json.loads(self.rfile.read(content_length).decode("utf-8")) if content_length > 0 else {}
+                ip = str(req_data.get("ip", "") or "").strip()
+                br = _pick_bridge(machine_id=req_data.get("machine_id"), ip=ip or None)
+                br.clear_cnc_error(broadcast=True)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    "success": True,
+                    "bridge": br.get_status_snapshot(probe_if_idle=False),
+                    "machine_id": br.machine_id,
+                }).encode("utf-8"))
                 return
             except Exception as e:
                 self.send_response(500)
@@ -18769,6 +20678,12 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length", 0))
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
                 ucfg = save_ui_config(req_data)
+                if any(k in req_data for k in ("enable_heightmap_leveling", "hm_high_spot_boost_mm", "hm_z_offset_mm")):
+                    hm_cur = load_saved_heightmap()
+                    if ucfg.get("enable_heightmap_leveling", True) and hm_cur and os.path.isdir("manufacture_gcode"):
+                        relevel_gcode_directory("manufacture_gcode", "manufacture_gcode_leveled", hm_cur, alignment_data=load_board_alignment())
+                    elif not ucfg.get("enable_heightmap_leveling", True) and os.path.isdir("manufacture_gcode_leveled"):
+                        shutil.rmtree("manufacture_gcode_leveled", ignore_errors=True)
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -18902,7 +20817,11 @@ class ChecklistHandler(http.server.SimpleHTTPRequestHandler):
             try:
                 content_length = int(self.headers.get("Content-Length", 0))
                 req_data = json.loads(self.rfile.read(content_length).decode("utf-8"))
-                res_obj = fluidnc_stream_action(req_data.get("action", "continue"), ip=req_data.get("ip", "192.168.8.109"))
+                res_obj = fluidnc_stream_action(
+                    req_data.get("action", "continue"),
+                    ip=req_data.get("ip", "192.168.8.109"),
+                    machine_id=req_data.get("machine_id"),
+                )
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.end_headers()
@@ -19187,7 +21106,7 @@ def main():
         if cli_tool_params.get("cutout_depth") is not None and args.tool_config != "tool_config.json":
             c_dep = float(cli_tool_params["cutout_depth"])
             if c_dep < 0:
-                ts_cfg["milling_cut_depth_per_side_mm"] = max(-2.5, min(-0.25, round(c_dep * (0.85 / 1.8), 3)))
+                ts_cfg["milling_cut_depth_per_side_mm"] = max(-3.5, min(-0.25, round(c_dep * (0.85 / 1.8), 3)))
 
     sheet_w = float(cfg.get("copper_sheet", {}).get("sheet_width_mm", 210.0))
     sheet_h = float(cfg.get("copper_sheet", {}).get("sheet_height_mm", 297.0))
@@ -19248,6 +21167,10 @@ def main():
         "mask_label": pipeline.mask_tool_label,
         "mask_dia": pipeline.mask_tool_dia,
         "cutout_label": pipeline.iso_tool_label if pipeline.vbit_only_cutout else pipeline.cutout_tool_label,
+        "drill_depth": pipeline.drill_depth,
+        "max_drill_depth": pipeline.max_drill_depth,
+        "drill_feed": pipeline.drill_feed,
+        "drill_rpm": pipeline.drill_spindle_rpm,
     }
     generate_html_dashboard(
         sheets, holder_mgr, generated_files,

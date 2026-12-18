@@ -117,6 +117,8 @@ class MachineService:
                 "y_split_threshold_mm": float(cnc.get("y_split_threshold_mm", 165.0)),
                 "safe_z_mm": 5.0,
                 "spindle_max_rpm": 10000,
+                "max_drill_depth_mm": float(cnc.get("max_drill_depth_mm", -5.0)),
+                "drill_overcut_mm": max(0.0, float(cnc.get("drill_overcut_mm", 0.0))),
             },
             "z_probe": {
                 "enabled": bool(zsw.get("enabled", True)),
@@ -182,11 +184,23 @@ class MachineService:
             except (TypeError, ValueError):
                 return default
 
+        def _neg_depth(src: Dict[str, Any], fallback_src: Dict[str, Any], k: str, default: float, min_lim: float = -10.0, max_lim: float = -0.5) -> float:
+            val = src.get(k, fallback_src.get(k, default))
+            try:
+                f = float(val)
+                if f > 0:
+                    f = -abs(f)
+                return round(max(min_lim, min(max_lim, f)), 3)
+            except (TypeError, ValueError):
+                return default
+
         bx = _f(wa_in, wa_base, "bed_travel_x_mm", 275.0, 20.0)
         by = _f(wa_in, wa_base, "bed_travel_y_mm", 170.0, 20.0)
         mx = min(bx, _f(wa_in, wa_base, "bed_milling_x_mm", bx - 15.0, 10.0))
         my = min(by, _f(wa_in, wa_base, "bed_milling_y_mm", by - 5.0, 10.0))
         ys = min(by, _f(wa_in, wa_base, "y_split_threshold_mm", my, 10.0))
+        max_drill_z = _neg_depth(wa_in, wa_base, "max_drill_depth_mm", -5.0, -10.0, -0.5)
+        drill_overcut = min(3.0, _f(wa_in, wa_base, "drill_overcut_mm", 0.0, 0.0))
 
         zp_in = raw.get("z_probe") if isinstance(raw.get("z_probe"), dict) else {}
         zp_base = base.get("z_probe") if isinstance(base.get("z_probe"), dict) else {}
@@ -271,6 +285,8 @@ class MachineService:
                 "y_split_threshold_mm": ys,
                 "safe_z_mm": _f(wa_in, wa_base, "safe_z_mm", 5.0, 1.0),
                 "spindle_max_rpm": int(wa_in.get("spindle_max_rpm", wa_base.get("spindle_max_rpm", 10000)) or 10000),
+                "max_drill_depth_mm": max_drill_z,
+                "drill_overcut_mm": drill_overcut,
             },
             "z_probe": {
                 "enabled": bool(zp_in.get("enabled", zp_base.get("enabled", True))),
@@ -321,6 +337,16 @@ class MachineService:
             if not d.get("process_plan_id"):
                 needs_patch["process_plan_id"] = "PLAN-0001"
                 d["process_plan_id"] = "PLAN-0001"
+            wa_cur = dict(d.get("work_area") or {})
+            wa_upd = {}
+            if "max_drill_depth_mm" not in wa_cur:
+                wa_upd["max_drill_depth_mm"] = -5.0
+            if "drill_overcut_mm" not in wa_cur:
+                wa_upd["drill_overcut_mm"] = 0.0
+            if wa_upd:
+                wa_cur.update(wa_upd)
+                needs_patch["work_area"] = wa_cur
+                d["work_area"] = wa_cur
             if not isinstance(d.get("kinematics"), dict):
                 k_def = dict(DEFAULT_KINEMATICS)
                 needs_patch["kinematics"] = k_def

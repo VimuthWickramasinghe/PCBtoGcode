@@ -603,100 +603,187 @@ class ExcellonParser:
             lines = f.readlines()
 
         in_header = True
+        zero_mode = "TZ"
+        int_places = 3
+        raw_tools = {}
         cur_tool = None
         cur_x = 0.0
         cur_y = 0.0
+        absolute_mode = True
         is_slot = False
         slot_start = None
 
         all_x = []
         all_y = []
 
-        for line in lines:
-            line = line.strip()
+        def parse_coord(val_str):
+            if "." in val_str:
+                return float(val_str)
+            if zero_mode == "LZ":
+                sign = -1.0 if val_str.startswith("-") else 1.0
+                digits = val_str.lstrip("+-")
+                target_len = int_places + self.dec_places
+                if len(digits) < target_len:
+                    digits = digits.ljust(target_len, "0")
+                return sign * (float(digits) / (10.0 ** self.dec_places))
+            return float(val_str) / (10.0 ** self.dec_places)
+
+        def finalize_header_tools():
+            for tid, rdia in raw_tools.items():
+                self.tools[tid] = rdia * self.unit_scale
+
+        for raw_line in lines:
+            line = raw_line.strip()
             if not line:
                 continue
-            if line == "%":
-                in_header = False
+            if line in ("%", "M95"):
+                if in_header:
+                    finalize_header_tools()
+                    in_header = False
                 continue
 
             if in_header:
                 if line.startswith(";"):
-                    m_ff = re.search(r"FILE_FORMAT=\d+:(\d+)", line)
+                    m_ff = re.search(r"FILE_FORMAT=(\d+):(\d+)", line, re.I)
                     if m_ff:
-                        self.dec_places = int(m_ff.group(1))
+                        int_places = int(m_ff.group(1))
+                        self.dec_places = int(m_ff.group(2))
                     continue
 
-                if "INCH" in line:
+                u_line = line.upper()
+                if "INCH" in u_line or u_line in ("M72", "G70"):
                     self.unit_scale = 25.4
                     self.dec_places = 4
-                elif "METRIC" in line:
+                    int_places = 2
+                elif "METRIC" in u_line or u_line in ("M71", "G71"):
                     self.unit_scale = 1.0
 
-                m_fmt = re.search(r"(\d+)\.(\d+)", line)
+                if re.search(r"\bLZ\b", u_line):
+                    zero_mode = "LZ"
+                elif re.search(r"\bTZ\b", u_line):
+                    zero_mode = "TZ"
+
+                m_fmt = re.search(r"(?:^|,)(\d+)\.(\d+)(?:$|,)", line)
                 if m_fmt:
+                    int_places = len(m_fmt.group(1))
                     self.dec_places = len(m_fmt.group(2))
 
-                m_t = re.match(r"T(\d+)C([\d\.]+)", line)
+                m_t = re.match(r"^T(\d+)[^C\r\n]*C([\d\.]+)", u_line)
                 if m_t:
                     t_id = int(m_t.group(1))
+                    raw_tools[t_id] = float(m_t.group(2))
                     self.tools[t_id] = float(m_t.group(2)) * self.unit_scale
-            else:
-                if line.startswith(";"):
                     continue
 
-                m_sel = re.match(r"^T(\d+)$", line)
-                if m_sel:
-                    cur_tool = int(m_sel.group(1))
+                # Auto-transition out of headerless Excellon files on body opcodes / coords
+                if (
+                    u_line in ("G90", "G91", "G05", "M15")
+                    or re.match(r"^T(\d+)(?:[FS][\d\.]+)*$", u_line)
+                    or "X" in u_line
+                    or "Y" in u_line
+                ):
+                    finalize_header_tools()
+                    in_header = False
+                else:
                     continue
-                if line == "M15":
-                    is_slot = True
+
+            if line.startswith(";"):
+                continue
+
+            u_line = line.upper()
+            if u_line == "M71":
+                self.unit_scale = 1.0
+                continue
+            if u_line == "M72":
+                self.unit_scale = 25.4
+                continue
+
+            # Inline tool definition + selection or tool select with optional F/S modifiers
+            m_tdef = re.match(r"^T(\d+)[^C\r\n]*C([\d\.]+)", u_line)
+            if m_tdef:
+                t_id = int(m_tdef.group(1))
+                self.tools[t_id] = float(m_tdef.group(2)) * self.unit_scale
+                if t_id > 0:
+                    cur_tool = t_id
+                continue
+
+            m_sel = re.match(r"^T(\d+)(?:[FSH][\d\.]+)*$", u_line)
+            if m_sel:
+                t_id = int(m_sel.group(1))
+                if t_id > 0:
+                    cur_tool = t_id
+                continue
+
+            if u_line == "M15":
+                is_slot = True
+                slot_start = (cur_x, cur_y)
+                continue
+            if u_line == "M16":
+                is_slot = False
+                slot_start = None
+                continue
+            if u_line == "G90":
+                absolute_mode = True
+                continue
+            if u_line == "G91":
+                absolute_mode = False
+                continue
+            if u_line.startswith(("G05", "G90", "G91")) and "X" not in u_line and "Y" not in u_line:
+                continue
+            if u_line.startswith("M30") or u_line == "M00":
+                break
+
+            if "G85" in u_line:
+                left, right = u_line.split("G85", 1)
+                mx1 = re.search(r"X([\+\-]?[0-9\.]+)", left)
+                my1 = re.search(r"Y([\+\-]?[0-9\.]+)", left)
+                if absolute_mode:
+                    x1 = parse_coord(mx1.group(1)) * self.unit_scale if mx1 else cur_x
+                    y1 = parse_coord(my1.group(1)) * self.unit_scale if my1 else cur_y
+                else:
+                    x1 = cur_x + (parse_coord(mx1.group(1)) * self.unit_scale if mx1 else 0.0)
+                    y1 = cur_y + (parse_coord(my1.group(1)) * self.unit_scale if my1 else 0.0)
+
+                mx2 = re.search(r"X([\+\-]?[0-9\.]+)", right)
+                my2 = re.search(r"Y([\+\-]?[0-9\.]+)", right)
+                if absolute_mode:
+                    x2 = parse_coord(mx2.group(1)) * self.unit_scale if mx2 else x1
+                    y2 = parse_coord(my2.group(1)) * self.unit_scale if my2 else y1
+                else:
+                    x2 = x1 + (parse_coord(mx2.group(1)) * self.unit_scale if mx2 else 0.0)
+                    y2 = y1 + (parse_coord(my2.group(1)) * self.unit_scale if my2 else 0.0)
+
+                all_x.extend([x1, x2])
+                all_y.extend([y1, y2])
+                self.slots.append((cur_tool, x1, y1, x2, y2))
+                cur_x, cur_y = x2, y2
+                continue
+
+            m_inline_t = re.match(r"^T(\d+)", u_line)
+            if m_inline_t and ("X" in u_line or "Y" in u_line):
+                t_id = int(m_inline_t.group(1))
+                if t_id > 0:
+                    cur_tool = t_id
+
+            mx = re.search(r"X([\+\-]?[0-9\.]+)", u_line)
+            my = re.search(r"Y([\+\-]?[0-9\.]+)", u_line)
+            if mx:
+                vx = parse_coord(mx.group(1)) * self.unit_scale
+                cur_x = vx if absolute_mode else (cur_x + vx)
+            if my:
+                vy = parse_coord(my.group(1)) * self.unit_scale
+                cur_y = vy if absolute_mode else (cur_y + vy)
+
+            if mx or my:
+                all_x.append(cur_x)
+                all_y.append(cur_y)
+
+                if is_slot and slot_start:
+                    self.slots.append((cur_tool, slot_start[0], slot_start[1], cur_x, cur_y))
                     slot_start = (cur_x, cur_y)
-                    continue
-                if line == "M16":
-                    is_slot = False
-                    slot_start = None
-                    continue
-                if line.startswith("G05") or line.startswith("G90") or line.startswith("G91"):
-                    continue
-                if line.startswith("M30"):
-                    break
-
-                def parse_coord(val_str):
-                    if "." in val_str:
-                        return float(val_str)
-                    else:
-                        return float(val_str) / (10.0 ** self.dec_places)
-
-                m_g85 = re.search(r"X([\+\-]?[0-9\.]+)Y([\+\-]?[0-9\.]+)G85X([\+\-]?[0-9\.]+)Y([\+\-]?[0-9\.]+)", line)
-                if m_g85:
-                    x1 = parse_coord(m_g85.group(1)) * self.unit_scale
-                    y1 = parse_coord(m_g85.group(2)) * self.unit_scale
-                    x2 = parse_coord(m_g85.group(3)) * self.unit_scale
-                    y2 = parse_coord(m_g85.group(4)) * self.unit_scale
-                    all_x.extend([x1, x2])
-                    all_y.extend([y1, y2])
-                    self.slots.append((cur_tool, x1, y1, x2, y2))
-                    cur_x, cur_y = x2, y2
-                    continue
-
-                mx = re.search(r"X([\+\-]?[0-9\.]+)", line)
-                my = re.search(r"Y([\+\-]?[0-9\.]+)", line)
-                if mx:
-                    cur_x = parse_coord(mx.group(1)) * self.unit_scale
-                if my:
-                    cur_y = parse_coord(my.group(1)) * self.unit_scale
-
-                if "X" in line or "Y" in line:
-                    all_x.append(cur_x)
-                    all_y.append(cur_y)
-
-                    if is_slot and slot_start:
-                        self.slots.append((cur_tool, slot_start[0], slot_start[1], cur_x, cur_y))
-                        slot_start = (cur_x, cur_y)
-                    else:
-                        if not line.startswith("G00"):
-                            self.holes.append((cur_tool, cur_x, cur_y))
+                else:
+                    if not u_line.startswith("G00"):
+                        self.holes.append((cur_tool, cur_x, cur_y))
 
         if all_x and all_y:
             self.raw_bounds = (min(all_x), min(all_y), max(all_x), max(all_y))
@@ -707,6 +794,123 @@ class ExcellonParser:
             "slots": self.slots,
             "bounds": self.raw_bounds
         }
+
+
+def is_excellon_txt_file(filepath):
+    """Return True if a .txt file begins with an Excellon drill header/tool table."""
+    try:
+        with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+            head = f.read(2048).upper()
+        return ("M48" in head or "FMAT" in head) or bool(re.search(r"T0?\d+[^C\r\n]*C[\d\.]+", head))
+    except Exception:
+        return False
+
+
+def discover_drill_files(search_dirs, base_dir=None, drills_map=None):
+    """Collect all unique Excellon drill file paths from metadata and folder trees."""
+    if isinstance(search_dirs, str):
+        dirs = [search_dirs]
+    else:
+        dirs = [d for d in (search_dirs or []) if d]
+
+    ref_dir = base_dir or (dirs[0] if dirs else "")
+    found = []
+    seen_real = set()
+
+    def _add(fp):
+        if not fp or not os.path.isfile(fp):
+            return
+        fn_l = os.path.basename(fp).lower()
+        if "drl_map" in fn_l or "drill_report" in fn_l:
+            return
+        rp = os.path.realpath(fp)
+        if rp not in seen_real:
+            seen_real.add(rp)
+            found.append(fp)
+
+    if isinstance(drills_map, dict) and ref_dir:
+        for _, v in sorted(drills_map.items()):
+            if isinstance(v, dict) and v.get("file"):
+                _add(os.path.join(ref_dir, v["file"]))
+            elif isinstance(v, str) and v:
+                _add(os.path.join(ref_dir, v))
+
+    for d in dirs:
+        if not d or not os.path.isdir(d):
+            continue
+        for root, _, files in os.walk(d):
+            for fn in sorted(files):
+                fn_l = fn.lower()
+                if "drl_map" in fn_l or "drill_report" in fn_l:
+                    continue
+                fp = os.path.join(root, fn)
+                if fn_l.endswith((".drl", ".xln", ".exc")):
+                    _add(fp)
+                elif fn_l.endswith(".txt") and is_excellon_txt_file(fp):
+                    _add(fp)
+    return found
+
+
+def parse_drill_features(job_dir, drills_map=None):
+    """Parse all Excellon drill files under job_dir into deduped holes, elongated slots, and diameters."""
+    drill_files = discover_drill_files(job_dir, base_dir=job_dir, drills_map=drills_map)
+    holes = []       # [(x, y, dia)]
+    slots = []       # [(x1, y1, x2, y2, dia)]
+    unique_dias = set()
+    seen_holes = set()
+    seen_slots = set()
+    all_x = []
+    all_y = []
+
+    for df in drill_files:
+        try:
+            dp = ExcellonParser(df)
+            dp.parse()
+            for t_dia in dp.tools.values():
+                if t_dia and t_dia > 0:
+                    unique_dias.add(round(float(t_dia), 3))
+
+            for tid, hx, hy in dp.holes:
+                dia = float(dp.tools.get(tid, 0.8) or 0.8)
+                unique_dias.add(round(dia, 3))
+                hkey = (round(hx, 2), round(hy, 2), round(dia, 3))
+                if hkey in seen_holes:
+                    continue
+                seen_holes.add(hkey)
+                holes.append((hx, hy, dia))
+                all_x.append(hx)
+                all_y.append(hy)
+
+            for tid, sx1, sy1, sx2, sy2 in dp.slots:
+                dia = float(dp.tools.get(tid, 0.8) or 0.8)
+                unique_dias.add(round(dia, 3))
+                length = math.hypot(sx2 - sx1, sy2 - sy1)
+                if length <= max(0.05, dia * 0.08):
+                    cx, cy = 0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2)
+                    hkey = (round(cx, 2), round(cy, 2), round(dia, 3))
+                    if hkey not in seen_holes:
+                        seen_holes.add(hkey)
+                        holes.append((cx, cy, dia))
+                        all_x.append(cx)
+                        all_y.append(cy)
+                else:
+                    skey = (round(sx1, 2), round(sy1, 2), round(sx2, 2), round(sy2, 2), round(dia, 3))
+                    if skey not in seen_slots:
+                        seen_slots.add(skey)
+                        slots.append((sx1, sy1, sx2, sy2, dia))
+                        all_x.extend((sx1, sx2))
+                        all_y.extend((sy1, sy2))
+        except Exception:
+            pass
+
+    bounds = (min(all_x), min(all_y), max(all_x), max(all_y)) if (all_x and all_y) else None
+    return {
+        "files": drill_files,
+        "holes": holes,
+        "slots": slots,
+        "diameters": sorted(unique_dias),
+        "bounds": bounds,
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -1154,14 +1358,16 @@ def generate_slot_drill_points(sx1, sy1, sx2, sy2, dia):
     """
     Computes pure vertical plunge drill coordinates along a slot centerline.
     No lateral feed is performed with the drill bit, preventing bit breakage.
-    Peck/chain drilling with overlap (spacing ~ 0.5 * dia).
+    Micro-slots (e.g. EasyEDA rounded/oblong pad artifacts < 0.05 mm) collapse
+    to a single centered plunge; longer slots use overlapping peck chain plunges.
     """
     dx = sx2 - sx1
     dy = sy2 - sy1
     length = math.hypot(dx, dy)
-    if length < 1e-4:
-        return [(sx1, sy1)]
-    step = max(dia * 0.5, 0.2)
+    eff_dia = float(dia or 0.8)
+    if length <= max(0.05, eff_dia * 0.08):
+        return [(0.5 * (sx1 + sx2), 0.5 * (sy1 + sy2))]
+    step = max(eff_dia * 0.5, 0.2)
     num_steps = max(1, int(math.ceil(length / step)))
     points = []
     for i in range(num_steps + 1):
@@ -1175,7 +1381,7 @@ def generate_slot_drill_points(sx1, sy1, sx2, sy2, dia):
 class DrillGcodeWriter:
     """Writes standard CNC drilling G-code (both single drill bit and multi-tool programs)."""
     def __init__(self, output_path, master_bounds, drill_data=None, tools=None, holes=None, slots=None,
-                 drill_depth=-1.8, drill_feed=150.0, safe_z=5.0, tool_change_z=20.0,
+                 drill_depth=-2.0, drill_feed=150.0, safe_z=5.0, tool_change_z=20.0,
                  spindle_speed=10000, mirror_x=False, margin=0.0,
                  source_filename="", single_dia=None):
         self.output_path = output_path
@@ -1458,7 +1664,7 @@ class SlotMillingGcodeWriter:
     endmill that can safely handle lateral cutting and multi-pass stepdown along the slot.
     """
     def __init__(self, output_path, master_bounds, slots, slot_dia=None,
-                 tool_dia=None, cut_depth=-1.8, feed_rate=200.0, plunge_rate=80.0,
+                 tool_dia=None, cut_depth=-2.0, feed_rate=200.0, plunge_rate=80.0,
                  passes=2, safe_z=5.0, spindle_speed=10000, mirror_x=False, margin=0.0,
                  source_filename=""):
         self.output_path = output_path
@@ -1575,7 +1781,7 @@ class SlotMillingGcodeWriter:
 class CutoutGcodeWriter:
     """Writes multi-pass board cutout contour G-code."""
     def __init__(self, output_path, edge_paths, master_bounds,
-                 cutout_depth=-1.8, passes=3, feed_rate=150.0, plunge_rate=60.0,
+                 cutout_depth=-2.0, passes=3, feed_rate=150.0, plunge_rate=60.0,
                  safe_z=2.0, spindle_speed=10000, tool_dia=1.0,
                  mirror_x=False, margin=0.0, source_filename=""):
         self.output_path = output_path
@@ -2511,7 +2717,7 @@ def main():
                         help="Do not engrave board edge outline onto Front and Back copper")
 
     # Drilling Parameters
-    parser.add_argument("--drill-depth", type=float, default=cfg_params.get("drill_depth", -1.8),
+    parser.add_argument("--drill-depth", type=float, default=cfg_params.get("drill_depth", -2.0),
                         help="Through-hole drill depth Z in mm")
     parser.add_argument("--drill-feed", type=float, default=cfg_params.get("drill_feed", 150.0),
                         help="Z plunge feed rate for drilling in mm/min")
@@ -2523,7 +2729,7 @@ def main():
     # Slot Milling Parameters (for non-circular holes / slots)
     parser.add_argument("--slot-milling-dia", type=float, default=cfg_params.get("slot_milling_tool_dia", None),
                         help="Endmill diameter for slot milling (defaults to slot width)")
-    parser.add_argument("--slot-milling-depth", type=float, default=cfg_params.get("slot_milling_depth", -1.8),
+    parser.add_argument("--slot-milling-depth", type=float, default=cfg_params.get("slot_milling_depth", -2.0),
                         help="Total depth Z for slot milling in mm")
     parser.add_argument("--slot-milling-feed", type=float, default=cfg_params.get("slot_milling_feed", 200.0),
                         help="XY feed rate for slot milling in mm/min")

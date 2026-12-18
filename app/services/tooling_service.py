@@ -887,21 +887,28 @@ class ToolingService:
 
         wa = (machine_profile or {}).get("work_area") or {}
         max_rpm = int(wa.get("spindle_max_rpm") or 60000)
+        max_drill_z = _clamp_float(-abs(float(wa.get("max_drill_depth_mm", -5.0) or -5.0)), -5.0, -10.0, -0.5)
+        drill_overcut = _clamp_float(wa.get("drill_overcut_mm", 0.0), 0.0, 0.0, 3.0)
         board_thick = float(hints.get("thickness_mm") or 1.6)
         min_thru_depth = -round(board_thick + 0.25, 3)
 
-        def _thru_depth(tool_doc: Dict[str, Any]) -> float:
-            d = float(tool_doc.get("cut_depth_mm", -1.8))
+        def _thru_depth(tool_doc: Dict[str, Any], role: str = "drilling") -> float:
+            d = float(tool_doc.get("cut_depth_mm", -2.0))
+            if d > 0:
+                d = -abs(d)
             if board_thick > abs(d) - 0.15:
-                return min(d, min_thru_depth)
-            return d
+                d = min(d, min_thru_depth)
+            if role == "drilling" and drill_overcut > 0.0:
+                d = round(d - drill_overcut, 4)
+            # Respect machine's configured Max Drill Depth ceiling (never hardcoded at -1.8mm)
+            return round(max(d, max_drill_z), 4)
 
         def _rpm(val: Any) -> int:
             return min(max_rpm, max(0, int(val or 10000))) if max_rpm > 0 else int(val or 10000)
 
         def _eff_cut_params(t: Dict[str, Any], role: str) -> Dict[str, Any]:
             is_vbit_adapt = (adapted_from.get(role) == "isolation")
-            depth_val = _thru_depth(t) if role in ("drilling", "slot_milling", "cutout") else float(t.get("cut_depth_mm", -0.04))
+            depth_val = _thru_depth(t, role) if role in ("drilling", "slot_milling", "cutout") else float(t.get("cut_depth_mm", -0.04))
             feed_val = float(t.get("feed_rate_mm_min", 300.0))
             plunge_val = float(t.get("plunge_rate_mm_min", 80.0))
             passes_val = int(t.get("passes", 1))
@@ -983,13 +990,16 @@ class ToolingService:
         drl_sec = out.setdefault("drilling", {})
         if drl_t:
             drl_sec.update({
-                "drill_depth": _thru_depth(drl_t),
+                "drill_depth": _thru_depth(drl_t, "drilling"),
                 "drill_feed": float(drl_t["feed_rate_mm_min"]),
                 "plunge_rate": float(drl_t["plunge_rate_mm_min"]),
                 "peck_step": float(drl_t.get("peck_step_mm", 0.4)),
                 "safe_z": float(drl_t.get("safe_z_mm", wa.get("safe_z_mm", 5.0))),
                 "tool_change_z": max(15.0, float(drl_t.get("safe_z_mm", 5.0)) + 15.0),
                 "spindle_speed": _rpm(drl_t["spindle_rpm"]),
+                "max_drill_depth_mm": max_drill_z,
+                "drill_overcut_mm": drill_overcut,
+                "machine_overcut_applied": True,
             })
         elif has_equipped_subset:
             out.pop("drilling", None)
@@ -1088,6 +1098,8 @@ class ToolingService:
             "smart_tool_select": smart_enabled,
             "equipped_count": len(equipped_tools),
             "drill_bit_count": len(drilling_catalog),
+            "max_drill_depth_mm": max_drill_z,
+            "drill_overcut_mm": drill_overcut,
             "v_bit_only_cutout": vbit_only_cutout,
             "v_bit_only_clearing": vbit_only_clearing,
             "adapted_roles": adapted_from,

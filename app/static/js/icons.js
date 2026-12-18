@@ -200,9 +200,17 @@ const Icons = {
     const tm = toolMeta || {};
     const dc = Array.isArray(drillingCatalog) ? drillingCatalog : [];
     const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const drlDepths = dc
+      .map(d => Number(d.cut_depth_mm))
+      .filter(v => Number.isFinite(v));
+    const drlDepthTxt = drlDepths.length
+      ? (Math.min(...drlDepths) === Math.max(...drlDepths)
+        ? ` @ ${Math.min(...drlDepths)}mm`
+        : ` @ ${Math.max(...drlDepths)}..${Math.min(...drlDepths)}mm`)
+      : (tm.drilling?.cut_depth_mm !== undefined ? ` @ ${tm.drilling.cut_depth_mm}mm` : '');
     const drlTxt = dc.length > 1
-      ? `${dc.length} sizes (${dc.map(d => `${d.tool_dia_mm}mm`).join(', ')})`
-      : (tm.drilling ? `${tm.drilling.name} (${tm.drilling.tool_dia_mm}mm)` : 'None');
+      ? `${dc.length} sizes (${dc.map(d => `${d.tool_dia_mm}mm`).join(', ')})${drlDepthTxt}`
+      : (tm.drilling ? `${tm.drilling.name} (${tm.drilling.tool_dia_mm}mm)${drlDepthTxt}` : 'None');
     const roleTxt = (t) => {
       if (!t || !t.name) return '--';
       return t.adapted_from ? `${t.name} (Adapted)` : t.name;

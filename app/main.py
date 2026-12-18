@@ -301,6 +301,56 @@ def _sync_heightmap_and_relevel_job(
     return re_count
 
 
+def _relevel_jobs_with_active_heightmap(
+    mod,
+    bucket_fs_obj,
+    jobs_col_obj=None,
+    target_job_id: Optional[str] = None,
+    hm_id: Optional[str] = None,
+    machine_id: Optional[str] = None,
+    machine_name: str = "",
+) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """Rebuild leveled G-code files for `target_job_id` (or all jobs in bucket) using the active heightmap."""
+    total_re = 0
+    used_hm = None
+    pkg_root = bucket_fs_obj.buckets.get("gcode_packages", "")
+    job_ids: List[str] = []
+    if target_job_id:
+        job_ids = [target_job_id]
+    elif pkg_root and os.path.isdir(pkg_root):
+        job_ids = [
+            jid for jid in sorted(os.listdir(pkg_root))
+            if os.path.isdir(os.path.join(pkg_root, jid, "gcode"))
+        ]
+
+    for jid in job_ids:
+        eff_mid = machine_id
+        eff_mname = machine_name
+        if not eff_mid and jobs_col_obj is not None:
+            jdoc = jobs_col_obj.find_one({"_id": jid}) or jobs_col_obj.find_one({"job_id": jid})
+            if isinstance(jdoc, dict):
+                eff_mid = str(jdoc.get("assigned_machine_id") or "").strip() or None
+                eff_mname = str(jdoc.get("assigned_machine_name") or eff_mname or "")
+        hm = _resolve_active_heightmap(mod, bucket_fs_obj, hm_id=hm_id, machine_id=eff_mid, job_id=jid)
+        if _has_valid_heightmap_points(hm):
+            if used_hm is None:
+                used_hm = hm
+            total_re += _sync_heightmap_and_relevel_job(
+                mod, bucket_fs_obj, hm, machine_id=eff_mid, machine_name=eff_mname, job_id=jid
+            )
+        else:
+            bucket_fs_obj.clear_leveled_gcodes(jid)
+    return total_re, used_hm
+
+
+def _active_level_params(mod) -> Dict[str, float]:
+    ucfg = mod.load_ui_config() if hasattr(mod, "load_ui_config") else {}
+    return {
+        "hm_high_spot_boost_mm": round(float(ucfg.get("hm_high_spot_boost_mm", 0.08)), 4),
+        "hm_z_offset_mm": round(float(ucfg.get("hm_z_offset_mm", -0.02)), 4),
+    }
+
+
 def _ensure_leveled_gcode_for_request(
     mod,
     bucket_fs_obj,
@@ -315,6 +365,8 @@ def _ensure_leveled_gcode_for_request(
     segment_len_mm: float = 2.0,
     save_to_bucket: bool = True,
     force_regenerate: bool = False,
+    high_spot_boost_mm: Optional[float] = None,
+    z_offset_mm: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Return validated fresh leveled G-code (regenerating automatically if cached copy is stale or missing)."""
     hm = _resolve_active_heightmap(mod, bucket_fs_obj, hm_id=hm_id, machine_id=machine_id, job_id=job_id)
@@ -334,9 +386,14 @@ def _ensure_leveled_gcode_for_request(
             "regenerated": False,
         }
 
+    lparams = _active_level_params(mod)
+    if high_spot_boost_mm is not None:
+        lparams["hm_high_spot_boost_mm"] = round(float(high_spot_boost_mm), 4)
+    if z_offset_mm is not None:
+        lparams["hm_z_offset_mm"] = round(float(z_offset_mm), 4)
     if not force_regenerate:
         is_fresh, _, cached_meta = bucket_fs_obj.check_leveled_gcode_freshness(
-            job_id or None, fname, hm_data=hm, flat_path=flat_path
+            job_id or None, fname, hm_data=hm, flat_path=flat_path, level_params=lparams
         )
         if is_fresh:
             if job_id:
@@ -378,6 +435,8 @@ def _ensure_leveled_gcode_for_request(
         apply_alignment=apply_alignment,
         source_filename=fname,
         segment_len_mm=segment_len_mm,
+        high_spot_boost_mm=high_spot_boost_mm,
+        z_offset_mm=z_offset_mm,
     )
     stats = res_hm.get("stats") or {}
     applied = bool(res_hm.get("applied"))
@@ -1131,11 +1190,27 @@ def _detect_gerber_layers(files: List[str]) -> Dict[str, Any]:
 
 def _detect_drill_files(files: List[str]) -> Dict[str, Any]:
     drills = {}
-    for fn in files:
+    ordered = sorted(
+        files,
+        key=lambda f: (
+            1 if any(k in f.lower() for k in ("via", "slot")) else 0,
+            0 if f.lower().endswith((".drl", ".xln", ".exc")) else 1,
+            f.lower(),
+        ),
+    )
+    for fn in ordered:
         fn_l = fn.lower()
-        if fn_l.endswith((".drl", ".xln")) or ("drill" in fn_l and fn_l.endswith(".txt")):
-            role = "npth" if "npth" in fn_l else "pth"
-            drills[role] = {"file": fn, "plated": (role == "pth")}
+        if "drl_map" in fn_l or "drill_report" in fn_l:
+            continue
+        if fn_l.endswith((".drl", ".xln", ".exc")) or ("drill" in fn_l and fn_l.endswith(".txt")):
+            is_npth = any(k in fn_l for k in ("npth", "non_plated", "nonplated"))
+            base_role = "npth" if is_npth else "pth"
+            role = base_role
+            idx = 2
+            while role in drills:
+                role = f"{base_role}_{idx}"
+                idx += 1
+            drills[role] = {"file": fn, "plated": (base_role == "pth")}
     return drills
 
 
@@ -1164,6 +1239,10 @@ def _sync_existing_orders_from_gerbers():
             continue
         lmap = _detect_gerber_layers(all_files)
         dmap = _detect_drill_files(all_files)
+        pf_cur = dict(ord_doc.get("pcb_files") or {})
+        if dmap and pf_cur.get("drills") != dmap:
+            pf_cur["drills"] = dmap
+            orders_col.update_one({"_id": oid}, {"$set": {"pcb_files": pf_cur}})
         parsed = _parse_outline_dimensions(order_dir, lmap, dmap)
         if not parsed:
             continue
@@ -2783,6 +2862,10 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 or next((m for m in machines if m.get("is_default")), machines[0] if machines else None)
             )
             mprof = dict(base_m or {})
+            if isinstance(state.get("work_area"), dict):
+                merged_wa = dict(mprof.get("work_area") or {})
+                merged_wa.update(state["work_area"])
+                mprof["work_area"] = merged_wa
             if isinstance(state.get("equipped_tool_ids"), list):
                 mprof["equipped_tool_ids"] = list(state["equipped_tool_ids"])
             if "smart_tool_select" in state:
@@ -3005,7 +3088,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json(200, {
                     "heightmap": hm,
                     "saved_heightmaps": bucket_fs.list_heightmaps(machine_id=br.machine_id),
-                    "leveled_files": bucket_fs.list_leveled_gcodes(job_id, active_hm=hm) if job_id else {},
+                    "leveled_files": bucket_fs.list_leveled_gcodes(job_id, active_hm=hm, level_params=_active_level_params(mod)) if job_id else {},
                     "scan_state": br.get_heightmap_scan_snapshot(),
                     "defaults": defaults,
                 })
@@ -3031,7 +3114,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 fname = os.path.basename((query.get("filename", [""])[0]).strip())
                 flat_p, is_macro = cnc_bridge.resolve_gcode_path(fname, bucket_fs, job_id=job_id or None, prefer_leveled=False)
                 active_hm = _resolve_active_heightmap(mod, bucket_fs, machine_id=eff_mid, job_id=job_id or None)
-                leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm) if job_id else {}
+                leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm, level_params=_active_level_params(mod)) if job_id else {}
                 l_meta = leveled_map.get(fname)
                 self._send_json(200, {
                     "success": bool(flat_p),
@@ -3067,8 +3150,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
         cnc_paths = {
             "/api/macros_save", "/api/macros_run", "/api/heightmap_scan", "/api/heightmap_scan/abort",
             "/api/heightmap/select", "/api/heightmap/save", "/api/heightmap/delete",
-            "/api/heightmap/probe_test", "/api/gcode/apply_heightmap", "/api/gcode/inspect",
-            "/api/fluidnc_cmd", "/api/ui_config", "/api/board_alignment_save", "/api/board_alignment_probe",
+            "/api/heightmap/probe_test", "/api/gcode/apply_heightmap", "/api/gcode/relevel_all", "/api/gcode/inspect",
+            "/api/fluidnc_cmd", "/api/fluidnc_error_clear", "/api/ui_config", "/api/board_alignment_save", "/api/board_alignment_probe",
             "/api/cnc_connect", "/api/fluidnc_stream_start", "/api/fluidnc_stream_action",
             "/api/fluidnc_stream", "/api/printer_config", "/api/printer_test",
             "/api/printer_print", "/api/send_existing_gcode",
@@ -3195,6 +3278,26 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 })
                 return True
 
+            if path == "/api/gcode/relevel_all":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                hm_id = str(req_data.get("heightmap_id") or "").strip() or None
+                re_cnt, used_hm = _relevel_jobs_with_active_heightmap(
+                    mod, bucket_fs, jobs_col_obj=jobs_col,
+                    target_job_id=job_id or None, hm_id=hm_id,
+                    machine_id=br.machine_id, machine_name=br.name,
+                )
+                if not _has_valid_heightmap_points(used_hm):
+                    self._send_json(400, {"success": False, "needs_scan": True, "error": "No valid bed heightmap found in bucket."})
+                    return True
+                leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=used_hm, level_params=_active_level_params(mod)) if job_id else {}
+                self._send_json(200, {
+                    "success": True,
+                    "re_leveled_count": re_cnt,
+                    "heightmap_id": (used_hm or {}).get("heightmap_id", ""),
+                    "leveled_files": leveled_map,
+                })
+                return True
+
             if path == "/api/gcode/apply_heightmap":
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 fname = os.path.basename(req_data.get("filename", ""))
@@ -3203,6 +3306,13 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 if not flat_p or not os.path.isfile(flat_p):
                     self._send_json(404, {"success": False, "error": f"Flat G-code file '{fname}' not found."})
                     return True
+                ui_patch = {}
+                if req_data.get("high_spot_boost_mm") is not None:
+                    ui_patch["hm_high_spot_boost_mm"] = float(req_data["high_spot_boost_mm"])
+                if req_data.get("z_offset_mm") is not None:
+                    ui_patch["hm_z_offset_mm"] = float(req_data["z_offset_mm"])
+                if ui_patch:
+                    mod.save_ui_config(ui_patch)
                 lev_res = _ensure_leveled_gcode_for_request(
                     mod,
                     bucket_fs,
@@ -3217,6 +3327,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     segment_len_mm=float(req_data.get("segment_len_mm", 2.0)),
                     save_to_bucket=bool(req_data.get("save_to_bucket", True)),
                     force_regenerate=True,
+                    high_spot_boost_mm=ui_patch.get("hm_high_spot_boost_mm"),
+                    z_offset_mm=ui_patch.get("hm_z_offset_mm"),
                 )
                 if not lev_res.get("ok"):
                     self._send_json(400, {
@@ -3279,7 +3391,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 else:
                     with open(flat_p, "r", encoding="utf-8", errors="replace") as gf:
                         gcode_txt = gf.read()
-                    leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm) if job_id else {}
+                    leveled_map = bucket_fs.list_leveled_gcodes(job_id, active_hm=active_hm, level_params=_active_level_params(mod)) if job_id else {}
                     l_meta = leveled_map.get(fname)
                 self._send_json(200, {
                     "success": True,
@@ -3299,11 +3411,38 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 ok, msg = mod.send_fluidnc_plain_cmd(target_ip, req_data.get("cmd", "?").strip(), machine_id=br.machine_id)
-                self._send_json(200, {"success": ok, "message": msg, "machine_id": br.machine_id})
+                self._send_json(200, {
+                    "success": ok,
+                    "message": msg,
+                    "error": None if ok else msg,
+                    "cnc_error": br.get_last_cnc_error(),
+                    "bridge": br.get_status_snapshot(probe_if_idle=False),
+                    "machine_id": br.machine_id,
+                })
+                return True
+
+            if path == "/api/fluidnc_error_clear":
+                br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                br.clear_cnc_error(broadcast=True)
+                self._send_json(200, {
+                    "success": True,
+                    "bridge": br.get_status_snapshot(probe_if_idle=False),
+                    "machine_id": br.machine_id,
+                })
                 return True
 
             if path == "/api/ui_config":
-                self._send_json(200, {"success": True, **mod.save_ui_config(req_data)})
+                updated_cfg = mod.save_ui_config(req_data)
+                re_cnt = 0
+                if any(k in req_data for k in ("enable_heightmap_leveling", "hm_high_spot_boost_mm", "hm_z_offset_mm")):
+                    br_cfg, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                    re_cnt, _ = _relevel_jobs_with_active_heightmap(
+                        mod, bucket_fs, jobs_col_obj=jobs_col,
+                        target_job_id=job_id or None,
+                        machine_id=br_cfg.machine_id if machine_id else None,
+                        machine_name=br_cfg.name if machine_id else "",
+                    )
+                self._send_json(200, {"success": True, "re_leveled_count": re_cnt, **updated_cfg})
                 return True
 
             if path == "/api/board_alignment_save":
@@ -3321,18 +3460,28 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                     with open(os.path.join(BASE_DIR, "macros", "board_alignment.json"), "w", encoding="utf-8") as af:
                         json.dump(cur, af, indent=2)
                     res_obj = cur
-                if job_id:
-                    bucket_fs.clear_leveled_gcodes(job_id)
-                self._send_json(200, {"success": True, **res_obj})
+                br_al, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
+                re_cnt, _ = _relevel_jobs_with_active_heightmap(
+                    mod, bucket_fs, jobs_col_obj=jobs_col,
+                    target_job_id=job_id or None,
+                    machine_id=br_al.machine_id if machine_id else None,
+                    machine_name=br_al.name if machine_id else "",
+                )
+                self._send_json(200, {"success": True, "re_leveled_count": re_cnt, **res_obj})
                 return True
 
             if path == "/api/board_alignment_probe":
                 br, _ = _resolve_bridge_for_request(mod, machine_id=machine_id, ip=raw_ip, job_id=job_id)
                 target_ip = _effective_bridge_ip(br, raw_ip, machine_id)
                 ok, data = mod.probe_4pt_edge_alignment(ip=target_ip, machine_id=br.machine_id)
-                if ok and job_id:
-                    bucket_fs.clear_leveled_gcodes(job_id)
-                self._send_json(200, {"success": ok, **data})
+                re_cnt = 0
+                if ok:
+                    re_cnt, _ = _relevel_jobs_with_active_heightmap(
+                        mod, bucket_fs, jobs_col_obj=jobs_col,
+                        target_job_id=job_id or None,
+                        machine_id=br.machine_id, machine_name=br.name,
+                    )
+                self._send_json(200, {"success": ok, "re_leveled_count": re_cnt, **data})
                 return True
 
             if path == "/api/cnc_connect":
@@ -3670,7 +3819,8 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
                 return key, lbl, cat
         for dk, dv in drills_map.items():
             if isinstance(dv, dict) and dv.get("file") == rel_path:
-                return f"drill_{dk}", "NPTH Drill" if dk == "npth" else "PTH Drill", "drill"
+                is_npth = dk.startswith("npth") or dv.get("plated") is False
+                return f"drill_{dk}", "NPTH Drill" if is_npth else "PTH Drill", "drill"
 
         fn_l = os.path.basename(rel_path).lower()
         if "paste" in fn_l or fn_l.endswith((".gtp", ".gbp")):
@@ -3681,7 +3831,7 @@ class WebAppHandler(http.server.BaseHTTPRequestHandler):
             return "metadata_json", "Project Metadata JSON", "meta"
         if fn_l.endswith((".gbr", ".ger", ".gtl", ".gbl", ".gts", ".gbs", ".gto", ".gbo", ".gko", ".gm1", ".g1", ".g2")):
             return "extra_gerber", "Gerber File", "gerber"
-        if fn_l.endswith((".drl", ".xln")):
+        if fn_l.endswith((".drl", ".xln", ".exc")):
             return "extra_drill", "Drill File", "drill"
         return "other", "Auxiliary File", "other"
 

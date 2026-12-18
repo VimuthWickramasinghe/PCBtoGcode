@@ -8,8 +8,14 @@ Supports two rendering modes:
 """
 import os
 import re
+import sys
 from typing import Dict, Any, List, Optional, Tuple
 from PIL import Image, ImageDraw
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+import gerber_to_gcode
 
 try:
     from pygerber.gerberx3.api.v2 import (
@@ -78,55 +84,45 @@ class GerberRasterRenderer:
     }
 
     @staticmethod
-    def _parse_excellon_holes(job_dir: str, drills_map: Dict[str, Any]) -> List[Tuple[float, float, float]]:
-        holes: List[Tuple[float, float, float]] = []
-        if not drills_map:
-            return holes
-        for _, info in drills_map.items():
-            fn = info.get("file") if isinstance(info, dict) else None
-            if not fn:
-                continue
-            fp = os.path.join(job_dir, fn)
-            if not os.path.isfile(fp):
-                continue
-            try:
-                with open(fp, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                is_inch = True
-                tool_dias: Dict[str, float] = {}
-                curr_dia = 0.8
-                for raw in lines:
-                    line = raw.strip()
-                    if "METRIC" in line or "mm" in line.lower():
-                        is_inch = False
-                    elif "INCH" in line:
-                        is_inch = True
-                    tm = re.search(r"T(\d+)[^C]*C([0-9.]+)", line)
-                    if tm:
-                        d = float(tm.group(2)) * (25.4 if is_inch else 1.0)
-                        tool_dias[tm.group(1)] = d
-                    tsel = re.match(r"^T(\d+)$", line)
-                    if tsel and tsel.group(1) in tool_dias:
-                        curr_dia = tool_dias[tsel.group(1)]
-                    hm = re.match(r"^X(-?[0-9.]+)Y(-?[0-9.]+)", line)
-                    if hm:
-                        vx = float(hm.group(1))
-                        vy = float(hm.group(2))
-                        if is_inch:
-                            # Handle leading/trailing decimal-omitted inch coords if integer
-                            if "." not in hm.group(1) and abs(vx) > 100:
-                                vx /= 10000.0
-                                vy /= 10000.0
-                            vx *= 25.4
-                            vy *= 25.4
-                        else:
-                            if "." not in hm.group(1) and abs(vx) > 500:
-                                vx /= 1000.0
-                                vy /= 1000.0
-                        holes.append((vx, vy, curr_dia))
-            except Exception:
-                pass
+    def _parse_excellon_features(job_dir: str, drills_map: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        return gerber_to_gcode.parse_drill_features(job_dir, drills_map)
+
+    @staticmethod
+    def _parse_excellon_holes(job_dir: str, drills_map: Optional[Dict[str, Any]]) -> List[Tuple[float, float, float]]:
+        feat = GerberRasterRenderer._parse_excellon_features(job_dir, drills_map)
+        holes = list(feat["holes"])
+        for sx1, sy1, sx2, sy2, sd in feat["slots"]:
+            for px, py in gerber_to_gcode.generate_slot_drill_points(sx1, sy1, sx2, sy2, sd):
+                holes.append((px, py, sd))
         return holes
+
+    @staticmethod
+    def _draw_drill_features(
+        draw: ImageDraw.ImageDraw,
+        feat: Dict[str, Any],
+        min_x: float,
+        min_y: float,
+        scale: float,
+        ox: float,
+        oy: float,
+        height_px: int,
+        fill_rgba: Tuple[int, ...],
+        min_radius_px: float = 1.5,
+    ):
+        for hx, hy, hd in feat["holes"]:
+            px = ox + (hx - min_x) * scale
+            py = height_px - (oy + (hy - min_y) * scale)
+            r = max(min_radius_px, (hd / 2.0) * scale)
+            draw.ellipse([px - r, py - r, px + r, py + r], fill=fill_rgba)
+        for sx1, sy1, sx2, sy2, sd in feat["slots"]:
+            p1x = ox + (sx1 - min_x) * scale
+            p1y = height_px - (oy + (sy1 - min_y) * scale)
+            p2x = ox + (sx2 - min_x) * scale
+            p2y = height_px - (oy + (sy2 - min_y) * scale)
+            r = max(min_radius_px, (sd / 2.0) * scale)
+            draw.line([p1x, p1y, p2x, p2y], fill=fill_rgba, width=max(2, int(round(2.0 * r))))
+            draw.ellipse([p1x - r, p1y - r, p1x + r, p1y + r], fill=fill_rgba)
+            draw.ellipse([p2x - r, p2y - r, p2x + r, p2y + r], fill=fill_rgba)
 
     @staticmethod
     def _parse_and_bounds(job_dir: str, layer_map: Dict[str, Any], keys: List[str]) -> Tuple[Dict[str, Any], Tuple[float, float, float, float]]:
@@ -273,8 +269,15 @@ class GerberRasterRenderer:
                 })
 
         # Render Drills overlay aligned to identical bounds
-        holes = GerberRasterRenderer._parse_excellon_holes(job_dir, drills_map)
-        if holes:
+        drill_feat = GerberRasterRenderer._parse_excellon_features(job_dir, drills_map)
+        holes = drill_feat["holes"]
+        slots = drill_feat["slots"]
+        if not parsed_map and drill_feat["bounds"]:
+            bounds = drill_feat["bounds"]
+            min_x, min_y, max_x, max_y = bounds
+            span_x = max(max_x - min_x, 10.0)
+            span_y = max(max_y - min_y, 10.0)
+        if holes or slots:
             out_fn = f"{prefix}_layer_drills.png"
             out_p = os.path.join(output_dir, out_fn)
             drill_img = Image.new("RGBA", (width_px, height_px), (0, 0, 0, 0))
@@ -284,17 +287,17 @@ class GerberRasterRenderer:
             ox = (width_px - span_x * scale) / 2.0
             oy = (height_px - span_y * scale) / 2.0
             rgba = GerberRasterRenderer.KICAD_LAYER_COLORS["drills"]
-            for hx, hy, hd in holes:
-                px = ox + (hx - min_x) * scale
-                py = height_px - (oy + (hy - min_y) * scale)
-                r = max(1.5, (hd / 2.0) * scale)
-                draw.ellipse([px - r, py - r, px + r, py + r], fill=rgba)
+            GerberRasterRenderer._draw_drill_features(
+                draw, drill_feat, min_x, min_y, scale, ox, oy, height_px, rgba, min_radius_px=1.5
+            )
             drill_img.save(out_p, "PNG")
+            drill_names = [os.path.relpath(p, job_dir) for p in drill_feat["files"]]
+            slot_tag = f" + {len(slots)} slots" if slots else ""
             layers_out.append({
                 "key": "drills",
-                "label": f"Drill Holes ({len(holes)})",
+                "label": f"Drill Holes ({len(holes)}{slot_tag})",
                 "side": "both",
-                "file": ", ".join((v.get("file") or "") for v in drills_map.values() if isinstance(v, dict)),
+                "file": ", ".join(drill_names),
                 "color": f"rgb({rgba[0]},{rgba[1]},{rgba[2]})",
                 "url": f"/bucket/thumbnail/{out_fn}",
             })
@@ -520,16 +523,14 @@ class GerberRasterRenderer:
                 os.remove(tmp_layer)
                 canvas = Image.alpha_composite(canvas, l_img)
 
-        # Overlay drilled holes cleanly
-        if drills_map:
-            holes = GerberRasterRenderer._parse_excellon_holes(job_dir, drills_map)
-            if holes:
-                h_draw = ImageDraw.Draw(canvas)
-                for hx, hy, hd in holes:
-                    px = ox + (hx - min_x) * scale
-                    py = height_px - (oy + (hy - min_y) * scale)
-                    r = max(1.4, (hd / 2.0) * scale)
-                    h_draw.ellipse([px - r, py - r, px + r, py + r], fill=canvas_palette["hole"])
+        # Overlay drilled holes and slots cleanly
+        drill_feat = GerberRasterRenderer._parse_excellon_features(job_dir, drills_map)
+        if drill_feat["holes"] or drill_feat["slots"]:
+            h_draw = ImageDraw.Draw(canvas)
+            GerberRasterRenderer._draw_drill_features(
+                h_draw, drill_feat, min_x, min_y, scale, ox, oy, height_px,
+                canvas_palette["hole"], min_radius_px=1.4,
+            )
 
         canvas.convert("RGB").save(output_png_path, "PNG")
         return True

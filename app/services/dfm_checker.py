@@ -9,7 +9,13 @@ Compares imported Gerber & Excellon files against PCB_DESIGN_GUIDELINES.md:
 """
 import os
 import re
+import sys
 from typing import Dict, Any, List
+
+_ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if _ROOT_DIR not in sys.path:
+    sys.path.insert(0, _ROOT_DIR)
+import gerber_to_gcode
 
 
 class DFMAnalyzer:
@@ -34,63 +40,13 @@ class DFMAnalyzer:
             "layers_found": [k for k, v in layer_map.items() if isinstance(v, dict) and v.get("present")],
         }
 
-        # 1. Inspect Excellon Drill Files
-        drill_files: List[str] = []
-        if drills_map:
-            for _, v in drills_map.items():
-                if isinstance(v, dict) and v.get("file"):
-                    drill_files.append(os.path.join(job_dir, v["file"]))
-        if not drill_files and os.path.isdir(job_dir):
-            for fn in os.listdir(job_dir):
-                if fn.lower().endswith((".drl", ".xln")) or ("drill" in fn.lower() and fn.lower().endswith(".txt")):
-                    drill_files.append(os.path.join(job_dir, fn))
-
-        unique_dias = set()
-        small_vias = 0
-        total_holes = 0
-        total_slots = 0
-
-        for df in drill_files:
-            if not os.path.isfile(df):
-                continue
-            try:
-                with open(df, "r", encoding="utf-8", errors="ignore") as f:
-                    lines = f.readlines()
-                is_inch = True
-                tool_dias: Dict[str, float] = {}
-                curr_dia = 0.8
-                for raw in lines:
-                    line = raw.strip()
-                    if "METRIC" in line or "mm" in line.lower():
-                        is_inch = False
-                    elif "INCH" in line:
-                        is_inch = True
-
-                    tm = re.search(r"T(\d+)[^C]*C([0-9.]+)", line)
-                    if tm:
-                        dia = float(tm.group(2))
-                        if is_inch:
-                            dia = round(dia * 25.4, 3)
-                        tool_dias[tm.group(1)] = dia
-                        unique_dias.add(dia)
-
-                    tsel = re.match(r"^T(\d+)$", line)
-                    if tsel and tsel.group(1) in tool_dias:
-                        curr_dia = tool_dias[tsel.group(1)]
-
-                    if re.match(r"^X-?\d+Y-?\d+", line):
-                        total_holes += 1
-                        if curr_dia < 0.60:
-                            small_vias += 1
-                    if "G85" in line:
-                        total_slots += 1
-            except Exception:
-                pass
-
-        sorted_dias = sorted(list(unique_dias))
+        # 1. Inspect Excellon Drill Files (via shared ExcellonParser across all unique files)
+        drill_feat = gerber_to_gcode.parse_drill_features(job_dir, drills_map)
+        small_vias = sum(1 for _, _, hd in drill_feat["holes"] if hd < 0.60)
+        sorted_dias = drill_feat["diameters"]
         metrics["drill_diameters"] = sorted_dias
-        metrics["total_holes"] = total_holes
-        metrics["total_slots"] = total_slots
+        metrics["total_holes"] = len(drill_feat["holes"])
+        metrics["total_slots"] = len(drill_feat["slots"])
         metrics["small_vias_count"] = small_vias
         if sorted_dias:
             metrics["min_drill_dia_mm"] = min(sorted_dias)

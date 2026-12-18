@@ -163,6 +163,14 @@ window.MachinesView = {
         title: 'Max Spindle RPM',
         descHtml: 'Top speed supported by your spindle motor (e.g. <code>10000</code> RPM). KiBlocks uses this ceiling when sending <code>S...</code> speed commands.',
       },
+      m_max_drill_depth: {
+        title: 'Max Drill / Cutout Depth (-mm)',
+        descHtml: 'Deepest negative Z plunge allowed by this machine below copper top (<code>Z = 0</code>), e.g. <code>-2.5</code> to <code>-5.0</code> mm when drilling through 1.6 mm FR-4 into a sacrificial spoilboard. Removes the old <code>-1.8</code> mm ceiling while still protecting your bed below this floor.',
+      },
+      m_drill_overcut: {
+        title: 'Spoilboard Drill Overcut (+mm)',
+        descHtml: 'Optional extra downward plunge added to every drill bit depth (from Tooling) to punch cleanly through bottom copper and into your sacrificial plywood (e.g. <code>0.0</code> uses your Tooling depths verbatim; <code>0.3</code> turns a <code>-2.0</code> mm bit into <code>-2.3</code> mm, capped at Max Drill Depth).',
+      },
       m_z_probe: {
         title: 'Fixed Z-Probe / Tool Length Switch',
         descHtml: 'A stationary push-button touch switch mounted on the CNC bed corner so KiBlocks can automatically measure bit length after tool changes.',
@@ -377,8 +385,8 @@ window.MachinesView = {
             <div class="mono" style="margin-top:2px;">${wa.bed_travel_x_mm || 275}&times;${wa.bed_travel_y_mm || 170} mm (Mill ${wa.bed_milling_x_mm || 260}&times;${wa.bed_milling_y_mm || 165})</div>
           </div>
           <div>
-            <div class="field-hint">Y-Split &middot; Z-Probe</div>
-            <div class="mono" style="margin-top:2px;">${wa.y_split_threshold_mm || 165} mm &middot; ${zp.enabled ? `${zp.x_mm}, ${zp.y_mm} (H=${zp.switch_height_mm})` : 'Disabled'}</div>
+            <div class="field-hint">Y-Split &middot; Z-Probe &middot; Drill Z Limit</div>
+            <div class="mono" style="margin-top:2px;">${wa.y_split_threshold_mm || 165} mm &middot; ${zp.enabled ? `${zp.x_mm}, ${zp.y_mm} (H=${zp.switch_height_mm})` : 'Off'} &middot; Max ${wa.max_drill_depth_mm ?? -5.0}mm${Number(wa.drill_overcut_mm || 0) > 0 ? ` (+${wa.drill_overcut_mm})` : ''}</div>
           </div>
           <div>
             <div class="field-hint">Max Rate &amp; Accel (Time Est.)</div>
@@ -558,6 +566,8 @@ window.MachinesView = {
         y_split_threshold_mm: 165,
         safe_z_mm: 5.0,
         spindle_max_rpm: 10000,
+        max_drill_depth_mm: -5.0,
+        drill_overcut_mm: 0.0,
       },
       z_probe: { enabled: true, x_mm: 272.001, y_mm: 135.002, switch_height_mm: 7.2 },
       kinematics: {
@@ -714,6 +724,16 @@ window.MachinesView = {
             <div class="field-group">
               ${L('m-rpm', 'Max Spindle RPM', 'm_spindle_rpm')}
               <input id="m-rpm" type="number" step="500" min="0" class="input mono" value="${seed.work_area?.spindle_max_rpm ?? 10000}">
+            </div>
+          </div>
+          <div class="grid-2 mt-2">
+            <div class="field-group">
+              ${L('m-max-drill', 'Max Drill / Cut Depth (-mm)', 'm_max_drill_depth')}
+              <input id="m-max-drill" type="number" step="0.1" min="-10" max="-0.5" class="input mono" value="${seed.work_area?.max_drill_depth_mm ?? -5.0}" oninput="MachinesView.refreshModalSmartPreview()">
+            </div>
+            <div class="field-group">
+              ${L('m-drill-extra', 'Spoilboard Drill Overcut (+mm)', 'm_drill_overcut')}
+              <input id="m-drill-extra" type="number" step="0.05" min="0" max="3" class="input mono" value="${seed.work_area?.drill_overcut_mm ?? 0.0}" oninput="MachinesView.refreshModalSmartPreview()">
             </div>
           </div>
         </div>
@@ -1405,12 +1425,19 @@ window.MachinesView = {
     const equipped = this._collectCheckedToolIds();
     const smart = !!document.getElementById('m-smart-select')?.checked;
     const planId = document.getElementById('m-plan-id')?.value || 'PLAN-0001';
+    const rawMaxDrill = Number(document.getElementById('m-max-drill')?.value ?? -5.0);
+    const normMaxDrill = Number.isFinite(rawMaxDrill) && rawMaxDrill !== 0 ? (rawMaxDrill > 0 ? -rawMaxDrill : rawMaxDrill) : -5.0;
+    const rawExtra = Number(document.getElementById('m-drill-extra')?.value ?? 0.0);
     try {
       const res = await fetch('/api/tools/preview_selection', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           machine_id: mid,
+          work_area: {
+            max_drill_depth_mm: Math.max(-10, Math.min(-0.5, normMaxDrill)),
+            drill_overcut_mm: Math.max(0, Math.min(3, Number.isFinite(rawExtra) ? rawExtra : 0.0)),
+          },
           equipped_tool_ids: equipped,
           smart_tool_select: smart,
           assigned_tools: assigned,
@@ -1489,6 +1516,9 @@ window.MachinesView = {
       if (val) assignedTools[r.role] = val;
     });
     const smartSelect = document.getElementById('m-smart-select');
+    const rawMaxDrill = Number(document.getElementById('m-max-drill')?.value ?? -5.0);
+    const normMaxDrill = Number.isFinite(rawMaxDrill) && rawMaxDrill !== 0 ? (rawMaxDrill > 0 ? -rawMaxDrill : rawMaxDrill) : -5.0;
+    const rawDrillExtra = Number(document.getElementById('m-drill-extra')?.value ?? 0.0);
     const payload = {
       machine_id: editId || undefined,
       create_new: !editId,
@@ -1507,6 +1537,8 @@ window.MachinesView = {
         y_split_threshold_mm: Number(document.getElementById('m-ysplit')?.value || 165),
         safe_z_mm: Number(document.getElementById('m-safez')?.value || 5),
         spindle_max_rpm: Number(document.getElementById('m-rpm')?.value || 10000),
+        max_drill_depth_mm: Math.max(-10, Math.min(-0.5, normMaxDrill)),
+        drill_overcut_mm: Math.max(0, Math.min(3, Number.isFinite(rawDrillExtra) ? rawDrillExtra : 0.0)),
       },
       z_probe: {
         enabled: !!document.getElementById('m-zp-en')?.checked,

@@ -35,6 +35,13 @@ macros:
     color: blue
     description: Zero Z on top of copper board by offsetting from Bed Z0 by board thickness (moves clear of switch first).
 
+  - id: pcb_z_zero_conductive
+    name: PCB Z-Zero (Conductive Copper)
+    file: pcb_z_zero_conductive.gcode
+    category: calibration
+    color: emerald
+    description: Probe bare PCB copper via electrical continuity (2-tap G38.2, Bit=GND, Copper=Probe) and set G54 Z0.
+
   - id: change_tool
     name: Change Tool (M5 Park)
     file: change_tool.gcode

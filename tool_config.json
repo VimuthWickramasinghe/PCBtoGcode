@@ -1,21 +1,21 @@
 {
   "isolation": {
     "tool_dia": 0.2,
-    "cut_depth": -0.04,
+    "cut_depth": -0.07,
     "feed_rate": 300.0,
     "plunge_rate": 80.0,
     "spindle_speed": 10000,
     "passes": 1,
     "stepover": 0.55,
     "clear_copper": true,
-    "clear_tool_dia": 1.0,
+    "clear_tool_dia": 0.2,
     "clear_stepover": 0.55,
-    "clear_feed_rate": 450.0,
+    "clear_feed_rate": 300.0,
     "safe_z": 5.0,
     "engrave_edge": true
   },
   "drilling": {
-    "drill_depth": -1.8,
+    "drill_depth": -2.0,
     "drill_feed": 150.0,
     "safe_z": 5.0,
     "tool_change_z": 20.0,
@@ -24,20 +24,20 @@
     "peck_step": 0.4
   },
   "slot_milling": {
-    "tool_dia": 1.0,
-    "cut_depth": -1.8,
-    "feed_rate": 200.0,
-    "plunge_rate": 80.0,
+    "tool_dia": 0.2,
+    "cut_depth": -1.85,
+    "feed_rate": 220.0,
+    "plunge_rate": 70.0,
     "safe_z": 5.0,
     "spindle_speed": 10000,
-    "passes": 2
+    "passes": 6
   },
   "cutout": {
-    "tool_dia": 1.0,
-    "cutout_depth": -1.8,
-    "cutout_passes": 3,
-    "cutout_feed": 200.0,
-    "plunge_rate": 80.0,
+    "tool_dia": 0.2,
+    "cutout_depth": -1.85,
+    "cutout_passes": 6,
+    "cutout_feed": 220.0,
+    "plunge_rate": 70.0,
     "safe_z": 5.0,
     "spindle_speed": 10000
   },
@@ -45,20 +45,39 @@
     "margin": 0.0
   },
   "clearing": {
-    "tool_dia": 1.0,
-    "cut_depth": -0.04,
-    "feed_rate": 450.0,
+    "tool_dia": 0.2,
+    "cut_depth": -0.07,
+    "feed_rate": 300.0,
     "plunge_rate": 80.0,
     "safe_z": 5.0,
     "spindle_speed": 10000,
     "stepover": 0.55
   },
   "mask_clear": {
-    "tool_dia": 0.4,
-    "cut_depth": -0.06,
+    "tool_dia": 0.2,
+    "cut_depth": -0.07,
     "feed_rate": 300.0,
     "plunge_rate": 80.0,
     "safe_z": 5.0,
     "spindle_speed": 10000
-  }
+  },
+  "capabilities": {
+    "native_roles": {
+      "isolation": true,
+      "clearing": false,
+      "drilling": true,
+      "mask_clear": false,
+      "slot_milling": false,
+      "cutout": false
+    },
+    "adapted_roles": {
+      "clearing": "isolation",
+      "mask_clear": "isolation",
+      "slot_milling": "isolation",
+      "cutout": "isolation"
+    },
+    "v_bit_only_cutout": true,
+    "v_bit_only_clearing": true
+  },
+  "recommended_breakaway_mode": "v_bit_only"
 }

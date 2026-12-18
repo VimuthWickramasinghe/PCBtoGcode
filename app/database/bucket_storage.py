@@ -140,6 +140,7 @@ class LocalBucketFS:
         filename: str,
         hm_data: Optional[Dict[str, Any]] = None,
         flat_path: Optional[str] = None,
+        level_params: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """Validate whether cached `leveled/<filename>` matches current flat G-code and active heightmap."""
         safe_fn = os.path.basename((filename or "").strip())
@@ -191,6 +192,14 @@ class LocalBucketFS:
             if active_datum and meta_datum != active_datum:
                 return False, "heightmap_datum_mismatch", meta
 
+        if isinstance(level_params, dict):
+            for pk in ("hm_high_spot_boost_mm", "hm_z_offset_mm"):
+                if pk in level_params:
+                    exp_v = round(float(level_params[pk]), 4)
+                    meta_v = meta.get(pk)
+                    if meta_v is None or abs(float(meta_v) - exp_v) > 1e-4:
+                        return False, "level_params_changed", meta
+
         return True, "fresh", meta
 
     def save_leveled_gcode(
@@ -234,6 +243,7 @@ class LocalBucketFS:
         self,
         job_id: Optional[str],
         active_hm: Optional[Dict[str, Any]] = None,
+        level_params: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """Return saved heightmap-leveled metadata keyed by G-code filename for a job."""
         if not job_id:
@@ -268,6 +278,7 @@ class LocalBucketFS:
                 fn,
                 hm_data=active_hm,
                 flat_path=flat_p if os.path.isfile(flat_p) else None,
+                level_params=level_params,
             )
             meta["is_stale"] = not is_fresh
             meta["stale_reason"] = "" if is_fresh else reason

@@ -229,6 +229,11 @@ const GerberCanvas = {
     ctx.translate(-this.WIDTH / 2, -this.HEIGHT / 2);
   },
 
+  _resolveMirrorX(opts) {
+    if (opts && typeof opts.mirrorX === 'boolean') return opts.mirrorX;
+    return (opts && opts.viewSide) === 'back';
+  },
+
   _drawFinalBoard(ctx, byKey, opts) {
     const isDark = opts.themeMode === 'dark';
     const canvasBg = isDark ? '#1e2024' : '#f4f4f1';
@@ -237,7 +242,7 @@ const GerberCanvas = {
     const silkKey = (opts.silkscreen || 'white').toLowerCase();
     const finishKey = opts.surfaceFinish || 'LeadFree_HASL';
     const side = opts.viewSide === 'back' ? 'back' : 'front';
-    const mirrorX = side === 'back';
+    const mirrorX = this._resolveMirrorX(opts);
 
     ctx.fillStyle = canvasBg;
     ctx.fillRect(0, 0, this.WIDTH, this.HEIGHT);
@@ -313,7 +318,7 @@ const GerberCanvas = {
 
   _drawInspect(ctx, byKey, opts) {
     const side = opts.viewSide === 'back' ? 'back' : (opts.viewSide === 'all' ? 'all' : 'front');
-    const mirrorX = side === 'back';
+    const mirrorX = this._resolveMirrorX(opts);
 
     // Technical dark CAM backdrop + fine grid
     ctx.fillStyle = '#111318';
@@ -369,7 +374,11 @@ const GerberCanvas = {
     ctx.restore();
 
     // Screen-space Inspection HUD
-    const sideLabel = side === 'back' ? 'BACK VIEW (Mirrored X)' : (side === 'front' ? 'FRONT VIEW (Top)' : 'ALL LAYERS');
+    const sideLabel = side === 'back'
+      ? (mirrorX ? 'BACK VIEW (Mirrored X)' : 'BACK VIEW (Unmirrored)')
+      : (side === 'front'
+        ? (mirrorX ? 'FRONT VIEW (Mirrored X)' : 'FRONT VIEW (Top)')
+        : (mirrorX ? 'ALL LAYERS (Mirrored X)' : 'ALL LAYERS'));
     this._drawHudPill(ctx, 12, 12, sideLabel, 'rgba(15,23,42,0.88)', '#e2e8f0');
 
     if (focusKey && byKey[focusKey]?.meta) {
@@ -397,7 +406,7 @@ const GerberCanvas = {
     const cy = ((clientY - rect.top) / rect.height) * this.HEIGHT;
 
     const zoom = opts.zoom || 1;
-    const mirrorX = opts.viewSide === 'back';
+    const mirrorX = this._resolveMirrorX(opts);
     const worldX = ((cx - this.WIDTH / 2 - (opts.panX || 0)) / (zoom * (mirrorX ? -1 : 1))) + this.WIDTH / 2;
     const worldY = ((cy - this.HEIGHT / 2 - (opts.panY || 0)) / zoom) + this.HEIGHT / 2;
 

@@ -529,7 +529,11 @@ class JobPanelizerService:
             wa = machine_profile.get("work_area") or {}
             zp = machine_profile.get("z_probe") or {}
             limits = cfg.setdefault("cnc_limits", {})
-            for k in ("bed_travel_x_mm", "bed_travel_y_mm", "bed_milling_x_mm", "bed_milling_y_mm", "y_split_threshold_mm", "safe_z_mm", "spindle_max_rpm"):
+            for k in (
+                "bed_travel_x_mm", "bed_travel_y_mm", "bed_milling_x_mm", "bed_milling_y_mm",
+                "y_split_threshold_mm", "safe_z_mm", "spindle_max_rpm",
+                "max_drill_depth_mm", "drill_overcut_mm",
+            ):
                 if wa.get(k) is not None:
                     limits[k] = float(wa[k])
             if zp:
@@ -583,7 +587,7 @@ class JobPanelizerService:
                 try:
                     c_depth = float(cut_sec["cutout_depth"])
                     if c_depth < 0:
-                        scaled_half = max(-2.5, min(-0.25, round(c_depth * (0.85 / 1.8), 3)))
+                        scaled_half = max(-3.5, min(-0.25, round(c_depth * (0.85 / 1.8), 3)))
                         tag_strip["milling_cut_depth_per_side_mm"] = scaled_half
                 except (TypeError, ValueError):
                     pass

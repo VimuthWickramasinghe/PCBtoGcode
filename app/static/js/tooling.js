@@ -88,7 +88,7 @@ window.ToolingView = {
 
     App.registerHelpItems({
       tl_dia: { title: 'Tool Diameter (mm)', descHtml: 'Physical cutting width of the endmill, drill bit, or V-bit tip (e.g. <code>0.2</code> mm for trace V-bit, <code>1.0</code> mm for bulk clearing or cutouts).', diagramSvg: svgCutParams },
-      tl_depth: { title: 'Cut Depth (-mm)', descHtml: 'Negative Z depth from copper surface (<code>Z=0</code>). Typical values: <code>-0.04</code> mm for copper isolation, <code>-0.06</code> mm for solder mask, <code>-1.8</code> mm for through-holes/cutouts.', diagramSvg: svgCutParams },
+      tl_depth: { title: 'Cut Depth (-mm)', descHtml: 'Negative Z depth from copper surface (<code>Z=0</code>). Typical values: <code>-0.04</code> mm for copper isolation, <code>-0.06</code> mm for solder mask, <code>-2.0</code> to <code>-2.5</code> mm for through-holes/cutouts with a sacrificial spoilboard (bounded by Machine Settings Max Drill Depth).', diagramSvg: svgCutParams },
       tl_feed: { title: 'XY Feed Rate (mm/min)', descHtml: 'Horizontal speed while cutting. Slower feeds prevent fragile <code>0.2 mm</code> V-bits from snapping; larger clearing endmills can run faster (<code>450</code>+ mm/min).' },
       tl_plunge: { title: 'Z Plunge Rate (mm/min)', descHtml: 'Downward entry speed when lowering the bit into copper or FR-4 fiberglass (typically <code>60–120</code> mm/min).' },
       tl_rpm: { title: 'Spindle Speed (RPM)', descHtml: 'Rotational speed command (<code>M3 S...</code>). Automatically capped to the assigned machine\'s Max Spindle RPM safety limit.' },
